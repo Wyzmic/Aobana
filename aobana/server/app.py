@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 import re
@@ -6,10 +7,12 @@ import threading
 import time
 import uuid
 
+# in UTF-8: open's own default on Windows is the ANSI code page (cp932), where a character it lacks
+# (a name or query with ā, ♡, 😀) raised UnicodeEncodeError and failed the request
 if sys.stdout is None:
-    sys.stdout = open(os.devnull, 'w')
+    sys.stdout = open(os.devnull, 'w', encoding='utf-8')
 if sys.stderr is None:
-    sys.stderr = open(os.devnull, 'w')
+    sys.stderr = open(os.devnull, 'w', encoding='utf-8')
 
 from aobana import paths
 if __name__ == '__main__':
@@ -26,7 +29,7 @@ from aobana.search import furigana, result_cache
 from aobana.search.iplusone import StaleVocabulary
 from aobana.server import library
 from aobana.server import folder_picker
-from aobana.utils import fold_compat, normalize_query, index_busy, media_wanted, outdated_sources, parse_media, RUBY_RE, BOOK_RUBY_RE, MEDIA_NAMES
+from aobana.utils import fold_compat, normalize_query, index_busy, media_wanted, outdated_sources, parse_media, RUBY_RE, BOOK_RUBY_RE, MEDIA_NAMES, MEDIA_TABLES
 
 app = Flask(__name__, template_folder='.', static_folder=os.path.join(paths.BASE_DIR, 'static'))
 
@@ -98,7 +101,7 @@ def service_worker():
 
 BOOT_ID = os.environ.setdefault("AOBANA_BOOT_ID", uuid.uuid4().hex)
 
-VERSION = "3.1"
+VERSION = "3.2"
 RELEASES_URL = "https://github.com/Wyzmic/Aobana/releases/latest"
 RELEASES_API = "https://api.github.com/repos/Wyzmic/Aobana/releases"
 LATEST_API = f"{RELEASES_API}/latest"
@@ -147,21 +150,17 @@ def get_db():
     media = paths.media_state() if 'db_subs' not in g or 'db_epub' not in g else None
     if 'db_subs' not in g:
         subs_path = paths.subs_db()
-        if media["subs"] and os.path.exists(subs_path):
-            g.db_subs = sqlite3.connect(f"file:{subs_path}?mode=ro", uri=True)
+        g.db_subs = paths.open_index(subs_path, MEDIA_TABLES["subs"]) if media["subs"] else None
+        if g.db_subs is not None:
             g.db_subs.row_factory = sqlite3.Row
             g.db_subs.execute("PRAGMA mmap_size = 2147483648;")
-        else:
-            g.db_subs = None
 
     if 'db_epub' not in g:
         epub_path = paths.epub_db()
-        if media["books"] and os.path.exists(epub_path):
-            g.db_epub = sqlite3.connect(f"file:{epub_path}?mode=ro", uri=True)
+        g.db_epub = paths.open_index(epub_path, MEDIA_TABLES["epub"]) if media["books"] else None
+        if g.db_epub is not None:
             g.db_epub.row_factory = sqlite3.Row
             g.db_epub.execute("PRAGMA mmap_size = 536870912;")
-        else:
-            g.db_epub = None
 
     return g.db_subs, g.db_epub
 
@@ -169,27 +168,32 @@ def get_db():
 def get_manga_db():
     if 'db_manga' not in g:
         path = paths.manga_db()
-        if paths.media_enabled("manga") and os.path.exists(path):
-            g.db_manga = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        g.db_manga = paths.open_index(path, MEDIA_TABLES["manga"]) if paths.media_enabled("manga") else None
+        if g.db_manga is not None:
             g.db_manga.row_factory = sqlite3.Row
-        else:
-            g.db_manga = None
     return g.db_manga
 
 
 def get_custom_db():
     if 'db_custom' not in g:
         path = paths.custom_db()
-        if paths.media_enabled('custom') and os.path.exists(path):
-            g.db_custom = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+        g.db_custom = paths.open_index(path, MEDIA_TABLES["custom"]) if paths.media_enabled('custom') else None
+        if g.db_custom is not None:
             g.db_custom.row_factory = sqlite3.Row
-        else:
-            g.db_custom = None
     return g.db_custom
+
+def get_audio_db():
+    if 'db_audio' not in g:
+        path = paths.audio_db()
+        g.db_audio = paths.open_index(path, MEDIA_TABLES["audio"]) if paths.media_enabled('audio') else None
+        if g.db_audio is not None:
+            g.db_audio.row_factory = sqlite3.Row
+    return g.db_audio
+
 
 @app.teardown_appcontext
 def close_db(error):
-    for name in ('db_subs', 'db_epub', 'db_manga', 'db_custom'):
+    for name in ('db_subs', 'db_epub', 'db_manga', 'db_custom', 'db_audio'):
         conn = g.pop(name, None)
         if conn is not None:
             conn.close()
@@ -219,9 +223,10 @@ def _no_known_words():
 
 
 def _search_identity(q, sort, seed, media, exact, folder, file_param, origin="", ruby_only=False, learn=""):
+    from aobana.search.custom import audio_only
     media_content = origin == "media"
     return (q, sort, seed if sort == "random" else None, media, exact,
-            None if q and not media_content else folder, file_param, media_content, ruby_only, learn)
+            None if q and not media_content else folder, file_param, media_content, ruby_only, learn, audio_only())
 
 
 def _interrupt(entries):
@@ -291,13 +296,18 @@ def _media_boot():
     setup = paths.setup_needed()
     return {"on": paths.media_state(), "setup": setup,
             "defaults": {k: paths.default_media_folder(k) for k in paths.MEDIA_KINDS},
-            "folders": {"subs": paths.subs_dir(), "books": paths.books_dir(), "manga": paths.manga_dir(), "custom": paths.custom_dir()},
+            "folders": {"subs": paths.subs_dir(), "books": paths.books_dir(), "manga": paths.manga_dir(), "custom": paths.custom_dir(),
+                        "audio": paths.audio_dir()},
             "picker": folder_picker.available(), "check_asked": library.check_asked(),
-            "subtitle_tags": paths.subtitle_tags()}
+            "subtitle_tags": paths.subtitle_tags(), "search_audio_only": paths.search_audio_only(),
+            "search_own_words": paths.search_own_words(),
+            "line_pause": paths.line_pause(),
+            "ffmpeg": paths.ffmpeg_path() is not None}
 
 
 def _media_connections(db_subs, db_epub):
-    return {"subs": db_subs, "epub": db_epub, "manga": get_manga_db(), "custom": get_custom_db()}
+    return {"subs": db_subs, "epub": db_epub, "manga": get_manga_db(), "custom": get_custom_db(),
+            "audio": get_audio_db()}
 
 
 def _media_unavailable(media, dbs, db_epub=None, db_manga=None):
@@ -333,6 +343,14 @@ def _local_authority(value, port):
 
 
 @app.before_request
+def _work_page_search():
+    # Set on every request, so a thread that served a work page's search never carries it into the next.
+    # The ♪ is the search page's own: Aobana Reibun's requests (client=reibun-…) read every line too
+    from aobana.search.custom import set_work_page_search
+    set_work_page_search(request.args.get("origin") == "media" or request.args.get("client", "").startswith("reibun-"))
+
+
+@app.before_request
 def _check_host():
     port = str(request.environ.get("SERVER_PORT", ""))
     if not _local_authority(request.host or "", port):
@@ -341,6 +359,70 @@ def _check_host():
         origin = request.headers.get("Origin")
         if origin is not None and not (origin.startswith("http://") and _local_authority(origin[7:], port)):
             abort(400)
+
+
+# A value the page never sends answers 400 with a short JSON error here, never an HTTP 500 deeper
+# in: a NUL in the address or in a query value; a whole number SQLite cannot hold, in the address,
+# in a query value the routes read as one (_INT_ARGS), in a list of them (_INT_LIST_ARGS) or in a
+# JSON body; a JSON body that is not an object (every route reads its keys); one nested past what
+# Python reads; a number in a JSON body that is not finite (Infinity, -Infinity, NaN, or 1e309,
+# which Python reads as infinity); and a text or a key in it that holds half a surrogate pair.
+# A body's "prefs" keep their own rule: each bad value falls back to its default (_clamp_prefs).
+_SQLITE_INT_MIN, _SQLITE_INT_MAX = -(2 ** 63), 2 ** 63 - 1
+_INT_ARGS = ("rowid", "seed", "offset", "limit", "at", "before", "after", "seq", "chapter")
+_INT_LIST_ARGS = ("row", "rows")
+
+
+def _bad_value():
+    return jsonify({"error": "bad_value"}), 400
+
+
+def _sqlite_int_ok(value):
+    return isinstance(value, bool) or not isinstance(value, int) or _SQLITE_INT_MIN <= value <= _SQLITE_INT_MAX
+
+
+def _broken_number_in(body):
+    stack = [body]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                return True
+        elif isinstance(value, int):
+            if not _sqlite_int_ok(value):
+                return True
+        elif isinstance(value, str):
+            # Half a surrogate pair is no text: it cannot be saved to a file or a database
+            if not value.isascii() and any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+                return True
+        elif isinstance(value, dict):
+            stack.extend(v for k, v in value.items() if not (value is body and k == "prefs"))
+            stack.extend(value)
+        elif isinstance(value, list):
+            stack.extend(value)
+    return False
+
+
+@app.before_request
+def _refuse_broken_values():
+    nul = chr(0)
+    if nul in request.path or any(nul in v for _, v in request.args.items(multi=True)):
+        return _bad_value()
+    if not all(_sqlite_int_ok(v) for v in (request.view_args or {}).values()):
+        return _bad_value()
+    if not all(_sqlite_int_ok(v) for v in (request.args.get(k, type=int) for k in _INT_ARGS) if v is not None):
+        return _bad_value()
+    # 18 digits fit in SQLite's whole number whatever they are; int() itself refuses past 4,300
+    if any(len(part) > 18 for k in _INT_LIST_ARGS for part in request.args.get(k, "").split(",")
+           if part.isascii() and part.isdigit()):
+        return _bad_value()
+    if request.method not in ("GET", "HEAD", "OPTIONS") and request.is_json:
+        try:
+            body = request.get_json(silent=True)
+        except RecursionError:
+            return _bad_value()
+        if body is not None and (not isinstance(body, dict) or _broken_number_in(body)):
+            return _bad_value()
 
 
 def _require_page():
@@ -355,19 +437,28 @@ def _index_busy(error):
     raise error
 
 
+# A save another program kept from its file past the tries (paths.replace_file): the old file is
+# kept, and the page says so in words (core.js apiPost), never an HTML 500
+@app.errorhandler(paths.FileBusy)
+def _file_busy(error):
+    return jsonify({"error": "file_busy"}), 503
+
+
 DEBUG = paths.debug_mode()
 PORT = paths.server_port()
 app.config['TEMPLATES_AUTO_RELOAD'] = DEBUG
 
 from aobana.server import routes_search, routes_reader, routes_media, routes_library
 from aobana.server import routes_settings, routes_learn, routes_update
+from aobana.server import routes_audiobook
+from aobana.server import routes_export
 
 if __name__ == "__main__":
     from werkzeug.serving import WSGIRequestHandler
 
     class _QuietRequestHandler(WSGIRequestHandler):
         def log_request(self, code="-", size="-"):
-            if str(code) in ("200", "204") and self.path.split("?", 1)[0] in ("/api/activity", "/api/search/progress"):
+            if str(code) in ("200", "204") and self.path.split("?", 1)[0] in ("/api/activity", "/api/search/progress", "/api/update", "/api/alive"):
                 return
             super().log_request(code, size)
 

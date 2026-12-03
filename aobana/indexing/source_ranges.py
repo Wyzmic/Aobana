@@ -10,7 +10,9 @@ def ready(conn):
     try:
         return (conn.execute("SELECT v FROM meta WHERE k='source_ranges_version'").fetchone()[0]
                 == VERSION and conn.execute("SELECT 1 FROM sqlite_master WHERE name='source_ranges'").fetchone() is not None)
-    except (sqlite3.Error, TypeError):
+    except (sqlite3.Error, TypeError) as error:
+        from aobana.utils import reraise_interrupted
+        reraise_interrupted(error)
         return False
 
 _TRIGGERS = tuple(f'_ranges_{table}_{action}' for table in ('sources', 'subtitles_content')

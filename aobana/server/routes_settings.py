@@ -49,6 +49,14 @@ def api_library_set():
         error = library.set_search_workers(body.get("search_workers"))
     elif "console_shown" in body:
         error = library.set_console_shown(body.get("console_shown"))
+    elif "search_audio_only" in body:
+        error = library.set_search_audio_only(body.get("search_audio_only"))
+    elif "search_own_words" in body:
+        error = library.set_search_own_words(body.get("search_own_words"))
+    elif "line_pause" in body:
+        error = library.set_line_pause(body.get("line_pause"))
+    elif "silence_scan" in body:
+        error = library.set_silence_scan(body.get("silence_scan"))
     elif "subtitle_tags" in body:
         error = library.set_subtitle_tags(body.get("subtitle_tags"))
     elif "custom_trim" in body:
@@ -62,7 +70,8 @@ def api_library_set():
     else:
         error = library.set_folders(body.get("subs_dir"), body.get("books_dir"), body.get("manga_dir"),
                                     body.get("custom_dir"), body.get("subs_dirs"), body.get("books_dirs"),
-                                    body.get("manga_dirs"), body.get("custom_dirs"))
+                                    body.get("manga_dirs"), body.get("custom_dirs"), body.get("audio_dirs"),
+                                    body.get("audio_media_dirs"))
     if error:
         return jsonify({"error": error}), 400
     library.save_settings_snapshot(_settings_payload())
@@ -80,7 +89,7 @@ def api_setup():
     body = request.get_json(silent=True) or {}
     media = body.get("media") if isinstance(body.get("media"), dict) else {}
     error = library.finish_setup(media, body.get("subs_dir"), body.get("books_dir"), body.get("manga_dir"),
-                                 body.get("custom_dir"))
+                                 body.get("custom_dir"), body.get("audio_dir"))
     if error:
         return jsonify({"error": error}), 400
     return jsonify({"ok": True})

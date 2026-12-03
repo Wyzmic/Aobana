@@ -12,6 +12,7 @@ _OTHER_CJK_WIN_LANGS = frozenset((0x404, 0x804, 0xC04, 0x1004, 0x1404, 0x412))
 _OTHER_CJK_MAC_LANGS = frozenset((19, 23, 33))
 _JP_DLNG_TAGS = frozenset(("ja", "jpan", "hira", "kana", "hrkt"))
 _NON_JP_REGION_RE = re.compile(r"(?:^|[\s_-])(?:HK|KR|SC|TC|GB|Big5)$")
+_PS_NAME_RE = re.compile(r"[!#$&*+,.0-9:=?@A-Z^_`a-z|~-]{1,63}")
 
 
 def _font_dirs():
@@ -76,7 +77,7 @@ def _names(fh, table):
         if len(rec) < 12:
             break
         plat, enc, lang, nid, ln, so = struct.unpack(">HHHHHH", rec)
-        if nid not in (1, 16):
+        if nid not in (1, 6, 16):
             continue
         raw = data[storage + so:storage + so + ln]
         if plat == 3 or plat == 0:
@@ -97,9 +98,20 @@ def _names(fh, table):
     japanese = pick([(3, 0x411), (1, 11)])
     has_other_cjk = any(
         (plat == 3 and lang in _OTHER_CJK_WIN_LANGS) or (plat == 1 and lang in _OTHER_CJK_MAC_LANGS)
-        for plat, lang, _nid in found
+        for plat, lang, nid in found if nid != 6
     )
-    return english, japanese, has_other_cjk
+    # The PostScript name, Windows records first: a browser still finds the face by it when the
+    # family name is Japanese the Mac record holds in another encoding than it says.
+    ps = next((text for (plat, lang, nid), text in sorted(found.items(), key=lambda kv: (kv[0][0] != 3, kv[0][1] != 0x409))
+               if nid == 6 and _PS_NAME_RE.fullmatch(text)), "")
+    return english, japanese, has_other_cjk, ps
+
+
+def _weight(fh, table):
+    off, length = table
+    if length < 6:
+        return 400
+    return struct.unpack(">H", _read(fh, off + 4, 2))[0]
 
 
 def _design_languages(fh, table):
@@ -193,7 +205,7 @@ def _faces(path):
                 tables = _tables(fh, base)
                 if b"name" not in tables or b"cmap" not in tables:
                     continue
-                english, japanese, has_other_cjk = _names(fh, tables[b"name"])
+                english, japanese, has_other_cjk, ps = _names(fh, tables[b"name"])
                 # Japanese: kana in the font, design languages (when present) include Japanese,
                 # and not a Chinese/Korean regional face.
                 if not english or not _has_char(fh, tables[b"cmap"], 0x3042):
@@ -209,22 +221,29 @@ def _faces(path):
                         continue
                     if _NON_JP_REGION_RE.search(english):
                         continue
-                yield english, japanese
+                weight = _weight(fh, tables[b"OS/2"]) if b"OS/2" in tables else 400
+                yield english, japanese, ps, weight
             except (ValueError, struct.error, OSError):
                 continue
 
 
 def _scan():
     families = {}
+    weights = {}
     for path in _font_files():
         try:
-            for english, japanese in _faces(path):
+            for english, japanese, ps, weight in _faces(path):
                 # A name that starts with a dot is the system's own; the default is listed apart.
                 if english.startswith(".") or english.lower() == "noto sans jp" or english.startswith("@"):
                     continue
                 key = english.lower()
                 if key not in families or (japanese and not families[key]["name_ja"]):
-                    families[key] = {"family": english, "name_ja": japanese if japanese != english else ""}
+                    families[key] = {"family": english, "name_ja": japanese if japanese != english else "",
+                                     "ps": families[key]["ps"] if key in families else ""}
+                # A PostScript name names one face: the family keeps the one nearest a regular weight.
+                if ps and (not families[key]["ps"] or abs(weight - 400) < abs(weights[key] - 400)):
+                    families[key]["ps"] = ps
+                    weights[key] = weight
         except (ValueError, struct.error, OSError):
             continue
     return sorted(families.values(), key=lambda f: f["family"].lower())

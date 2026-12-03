@@ -36,9 +36,9 @@ _LEX = {}
 def sudachi():
     if not _SUDACHI:
         from sudachipy import tokenizer
-        from aobana.utils import sudachi_dictionary
+        from aobana.utils import SudachiTokenizer, sudachi_dictionary
         d = sudachi_dictionary()
-        _SUDACHI.update(dict=d, tok=d.create(), mode=tokenizer.Tokenizer.SplitMode.A)
+        _SUDACHI.update(dict=d, tok=SudachiTokenizer(d.create()), mode=tokenizer.Tokenizer.SplitMode.A)
     return _SUDACHI
 
 

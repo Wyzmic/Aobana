@@ -84,6 +84,15 @@
           setTimeout(function () { document.documentElement.classList.remove('rm-booting'); }, 3000);
         }
       } catch (e) {}
+      try {
+        var back = JSON.parse(sessionStorage.getItem('aobana_search_return') || 'null');
+        var how = (performance.getEntriesByType('navigation')[0] || {}).type;
+        if (back && back.index >= 0 && back.url === location.pathname + location.search
+            && (!back.auto || how === 'back_forward')) {
+          document.documentElement.classList.add('search-return');
+          setTimeout(function () { document.documentElement.classList.remove('search-return'); }, 4000);
+        }
+      } catch (e) {}
     })();
   </script>
   <meta name="darkreader" content="NO-DARKREADER-PLUGIN">
@@ -113,6 +122,7 @@
   <script src="/static/reader_manga.js?v={{ asset_v }}"></script>
   <script src="/static/reader_notes.js?v={{ asset_v }}"></script>
   <script src="/static/saved.js?v={{ asset_v }}"></script>
+  <script src="/static/exports.js?v={{ asset_v }}"></script>
   <script src="/static/custom.js?v={{ asset_v }}"></script>
   <script src="/static/settings.js?v={{ asset_v }}"></script>
   <script src="/static/library.js?v={{ asset_v }}"></script>
@@ -120,6 +130,9 @@
   <script src="/static/notices.js?v={{ asset_v }}"></script>
   <script src="/static/learn.js?v={{ asset_v }}"></script>
   <script src="/static/app.js?v={{ asset_v }}"></script>
+  <link rel="stylesheet" href="/static/player.css?v={{ asset_v }}">
+  <script src="/static/player.js?v={{ asset_v }}"></script>
+  <script src="/static/player-ui.js?v={{ asset_v }}"></script>
 </head>
 <body>
   <header class="topbar">
@@ -168,7 +181,7 @@
         </div>
       </div>
     </div>
-    <button type="button" class="menu-btn" id="menu-btn" onclick="toggleMenu(event)" aria-expanded="false" aria-controls="topbar-menu" data-i18n-title="menu" title="メニュー">
+    <button type="button" class="menu-btn" id="menu-btn" onclick="toggleMenu(event)" aria-expanded="false" aria-controls="topbar-menu" data-i18n-title="menu" title="メニュー" data-i18n-aria="menu" aria-label="メニュー">
       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
     </button>
     <div class="topbar-menu" id="topbar-menu"><nav class="menu-tabs"></nav><div class="topbar-right menu-right"></div></div>
@@ -181,7 +194,8 @@
         <div class="seg" id="media-seg-side"></div>
         <div class="side-row">
           <input id="folder-filter" class="folder-filter" type="text" data-i18n-placeholder="filter_folders" placeholder="作品を検索" spellcheck="false" autocomplete="off">
-          <button type="button" class="sq-btn furi-btn" onclick="toggleFurigana()" data-i18n-title="furigana" title="ふりがな">ふ</button>
+          <button type="button" class="sq-btn audio-only-btn" onclick="toggleAudioOnly()" data-i18n-title="audio_only" title="音声のある文のみ" data-i18n-aria="audio_only" aria-label="音声のある文のみ" aria-pressed="false">♪</button>
+          <button type="button" class="sq-btn furi-btn" onclick="toggleFurigana()" data-i18n-title="furigana" title="ふりがな" data-i18n-aria="sc_furigana" aria-label="ふりがなの表示 / 非表示">ふ</button>
           <div class="media-dd" id="media-dd-side"></div>
           <button type="button" class="sq-btn sheet-close" onclick="closeTitleSheet()" data-i18n-aria="close" aria-label="閉じる">✕</button>
         </div>
@@ -226,7 +240,8 @@
       </form>
       <div class="phone-row">
         <div class="phone-titles dd"><button type="button" class="dd-btn" onclick="openTitleSheet()"><span class="dd-label" id="phone-titles-label"></span><span class="count-badge" hidden></span></button></div>
-        <button type="button" class="sq-btn furi-btn" onclick="toggleFurigana()" data-i18n-title="furigana" title="ふりがな">ふ</button>
+        <button type="button" class="sq-btn audio-only-btn" onclick="toggleAudioOnly()" data-i18n-title="audio_only" title="音声のある文のみ" data-i18n-aria="audio_only" aria-label="音声のある文のみ" aria-pressed="false">♪</button>
+        <button type="button" class="sq-btn furi-btn" onclick="toggleFurigana()" data-i18n-title="furigana" title="ふりがな" data-i18n-aria="sc_furigana" aria-label="ふりがなの表示 / 非表示">ふ</button>
         <div class="media-dd" id="media-dd-phone"></div>
       </div>
 
@@ -260,7 +275,7 @@
       </div>
       <div class="set-tabs saved-tabs" id="saved-tabs" role="tablist"></div>
     </div>
-    <div class="saved-pane" data-saved-pane="favorites"></div>
+    <div class="saved-pane" data-saved-pane="favorites"><div class="saved-toolbar" data-export-bar="favorites" hidden></div></div>
     <div class="saved-pane" data-saved-pane="reading" hidden></div>
     <div class="saved-pane" data-saved-pane="notes" hidden></div>
   </div>
@@ -482,6 +497,7 @@
         <h4 class="sc-group" data-i18n="sc_group_panels"></h4>
         <div class="shortcut-row"><span data-i18n="sc_rm_toc"></span><div class="shortcut-keys"><span class="kbd-key">T</span></div></div>
         <div class="shortcut-row"><span data-i18n="sc_rm_bookmark"></span><div class="shortcut-keys"><span class="kbd-key">B</span></div></div>
+        <div class="shortcut-row"><span data-i18n="sc_rm_search"></span><div class="shortcut-keys"><span class="kbd-key">Q</span> / <span class="kbd-key">Ctrl+F</span></div></div>
         <div class="shortcut-row"><span data-i18n="sc_rm_notes"></span><div class="shortcut-keys"><span class="kbd-key">N</span></div></div>
         <div class="shortcut-row"><span data-i18n="sc_rm_settings"></span><div class="shortcut-keys"><span class="kbd-key">S</span></div></div>
         <div class="shortcut-row"><span data-i18n="sc_rm_furigana"></span><div class="shortcut-keys"><span class="kbd-key">F</span></div></div>

@@ -1,0 +1,518 @@
+const AUDIO_ICONS = {
+  play: '<path d="m9 5 11 7-11 7z"/>', pause: '<path d="M8 5v14M16 5v14"/>',
+  previous: '<path d="M5 5v14m14-14L8 12l11 7z"/>', next: '<path d="M19 5v14M5 5l11 7-11 7z"/>',
+  fullscreen: '<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>',
+  close: '<path d="m6 6 12 12M6 18 18 6"/>', more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+  repeat: '<path d="m16 3 4 4-4 4M4 11V7h16M8 21l-4-4 4-4m12 0v4H4"/>',
+  follow: '<path d="M4 6h16M4 12h9M4 18h9m4-6 3 3-3 3"/>',
+  autoplay: '<path d="M21 12a9 9 0 1 1-2.6-6.4M21 3v5h-5"/><path d="m10 8.5 5 3.5-5 3.5z"/>',
+  replay: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>'
+};
+function audioIcon(name) {
+  return svgIcon(AUDIO_ICONS[name]);
+}
+function audioButton(row, continuous = false, sections = null, book = null) {
+  if (!row.audio || row.media_type !== 'audio') return '';
+  let clips;
+  try { clips = typeof row.audio === 'string' ? JSON.parse(row.audio) : row.audio; } catch (_) { return ''; }
+  if (!Array.isArray(clips) || !clips.length) return '';
+  // An audiobook's line: `book` names what plays on from it, a list of rows or a chapter
+  return `<button type="button" class="icon-btn audio-play" data-audio-media="audio" data-audio-file="${esc(encodeURIComponent(row.file))}" data-audio-row="${row.rowid}" data-audio-book="${book ? esc(Array.isArray(book) ? book.join(',') : JSON.stringify(book)) : ''}" data-continuous="0" aria-label="${esc(t('player_play'))}">${audioIcon('play')}</button>`;
+}
+function audioCopyButton(row, look = 'reveal-btn') {
+  if (!audioButton(row)) return '';
+  const label = esc(t('player_copy_audio'));
+  return `<button type="button" class="${look} audio-copy" data-copy-row="${row.rowid}" data-copy-media="${row.media_type === 'audio' ? 'audio' : ''}" onclick="copyLineAudio(this, event)" aria-label="${label}" title="${label}">${copyIcon('audio')}</button>`;
+}
+async function copyLineAudio(button, event) {
+  event?.preventDefault(); event?.stopPropagation();
+  // The clip is cut by ffmpeg when the link is opened: without it the link holds no audio, so nothing is copied and the reason is said
+  if (typeof MEDIA_BOOT !== 'undefined' && MEDIA_BOOT.ffmpeg === false) {
+    const scope = button.parentElement;
+    scope.querySelector(':scope > .reveal-msg')?.remove();
+    const msg = document.createElement('span');
+    msg.className = 'reveal-msg warn';
+    msg.textContent = t('player_no_ffmpeg');
+    button.after(msg);
+    setTimeout(() => msg.remove(), 9000);
+    return;
+  }
+  if (await copyToClipboard(`${location.origin}/api/audiobook/clip/aobana-book-${button.dataset.copyRow}.ogg`)) copyDone(button, 'audio', 'player_copy_audio');
+}
+if (typeof globalThis !== 'undefined') {
+  globalThis.audioCopyButton = audioCopyButton;
+  globalThis.copyLineAudio = copyLineAudio;
+  globalThis.audioButton = audioButton;
+}
+
+// Seconds with 指定, null with 既定 (Settings, オーディオブック or ゲーム): read at each line's end
+function mediaLinePause(kind) {
+  const p = typeof MEDIA_BOOT === 'undefined' ? null : (MEDIA_BOOT.line_pause || {})[kind];
+  return p && p.mode === 'custom' && Number.isFinite(p.s) && p.s >= 0 ? p.s : null;
+}
+
+let pagePlayer;
+document.addEventListener('DOMContentLoaded', () => {
+  const bar = document.createElement('section');
+  bar.className = 'audio-bar topbar'; bar.hidden = true; bar.setAttribute('aria-label', t('player_playing'));
+  bar.setAttribute('data-rm-overlay-bar', '1');
+  const tips = {follow: 'player_follow_tip', autoplay: 'player_autoplay_tip'};
+  const button = name => `<button type="button" class="icon-btn" data-player="${name}" aria-label="${esc(t('player_' + name))}"${tips[name] ? ` title="${esc(t(tips[name]))}"` : ''}>${audioIcon(name)}</button>`;
+  bar.innerHTML = `<input class="audio-progress" type="range" min="0" max="1000" step="any" value="0" aria-label="${esc(t('player_progress'))}">
+    <div class="audio-caption"><div class="main-sentence audio-current"></div><div class="audio-title"></div><div class="audio-status" role="status"></div></div>
+    <div class="seg audio-transport">${button('previous')}${button('play')}${button('next')}</div>
+    <details class="audio-more page-dd"><summary class="icon-btn" aria-label="${esc(t('player_more'))}">${audioIcon('more')}</summary><div class="audio-options">
+    <div class="audio-speed">
+      <button type="button" class="icon-btn audio-speed-btn" data-player="speed" aria-label="${esc(t('player_speed'))}" aria-expanded="false" title="${esc(t('player_speed'))}">1×</button>
+      <div class="audio-speed-panel">
+        <span class="audio-speed-name">${esc(t('player_speed'))}</span><output class="audio-speed-value">1.00×</output>
+        <div class="audio-speed-row">
+          <button type="button" class="icon-btn" data-rate-step="-1" aria-label="${esc(t('player_slower'))}">−</button>
+          <input type="range" min=".25" max="3" step=".05" value="1" data-setting="rate" aria-label="${esc(t('player_speed'))}">
+          <button type="button" class="icon-btn" data-rate-step="1" aria-label="${esc(t('player_faster'))}">+</button>
+        </div>
+      </div>
+    </div>
+    <label class="audio-volume"><span>${esc(t('player_volume'))}</span><input type="range" min="0" max="1" step=".01" data-setting="volume" aria-label="${esc(t('player_volume'))}"></label>
+    <button type="button" class="icon-btn audio-copy" onclick="copyLineAudio(this, event)" aria-label="${esc(t('player_copy_audio'))}" title="${esc(t('player_copy_audio'))}" disabled>${copyIcon('audio')}</button>
+    ${button('follow')}${button('autoplay')}${button('repeat')}<div class="audio-window">${button('fullscreen')}${button('close')}</div></div></details>`;
+  const overlay = document.createElement('section'); overlay.className = 'audio-study'; overlay.hidden = true;
+  overlay.setAttribute('role', 'dialog'); overlay.setAttribute('aria-modal', 'true'); overlay.tabIndex = -1;
+  overlay.setAttribute('data-rm-overlay-bar', '1');
+  overlay.innerHTML = `<div class="audio-study-header">
+    <div class="audio-study-title-wrap">
+      <span class="audio-study-title"></span>
+      <span class="audio-study-heading"></span>
+    </div>
+    <div class="audio-study-meta">
+      <span class="audio-study-progress-text"></span>
+      <button type="button" class="icon-btn audio-study-restart" data-player="restart" aria-label="${esc(t('player_restart'))}" title="${esc(t('player_restart'))}">${audioIcon('replay')}</button>
+      <button type="button" class="icon-btn audio-study-restart" data-player="fullscreen" aria-label="${esc(t('player_fullscreen'))}" title="${esc(t('player_fullscreen'))}">${audioIcon('fullscreen')}</button>
+    </div>
+    <div class="audio-study-progress-bar"><div class="audio-study-progress-fill"></div></div>
+  </div>
+  <div class="audio-study-lines">
+    <div class="audio-before-2 main-sentence"></div>
+    <div class="audio-before-1 audio-before main-sentence"></div>
+    <div class="audio-current-group">
+      <div class="audio-speaker"></div>
+      <div class="audio-focus main-sentence"></div>
+    </div>
+    <div class="audio-after-1 audio-after main-sentence"></div>
+    <div class="audio-after-2 main-sentence"></div>
+    <div class="audio-choices"></div>
+  </div>`;
+  document.body.append(overlay, bar);
+  const progress = bar.querySelector('.audio-progress');
+  const status = bar.querySelector('.audio-status');
+  let scope, hit, rowKey, choiceKey, menuFocus, priorFocus, priorClick = false, notice = '', programScroll = false, scrollTimer, previewChoices = [];
+  // A step back or on with ← → turns 追従 back on; the step that follows paints it
+  globalThis.audioFollowOn = () => { player.follow = true; };
+  const setHTML = (node, html) => { if (node && node.innerHTML !== html) node.innerHTML = html; };
+  let ticking = false;
+  // The bar is painted every frame while playing: timeupdate alone moves it in jumps.
+  function paintProgress(p) {
+    const bounds = p.bounds(); progress.disabled = !bounds;
+    if (!progress.matches(':active')) progress.value = bounds ? Math.max(0, Math.min(1000, (p.audio.currentTime - bounds.start) / bounds.duration * 1000)) : 0;
+    progress.style.setProperty('--audio-progress', progress.value / 10 + '%');
+  }
+  const speed = bar.querySelector('.audio-speed'), rateInput = speed.querySelector('[data-setting="rate"]');
+  function paintRate(rate) {
+    const short = +rate.toFixed(2) + '×';
+    const speedBtn = speed.querySelector('.audio-speed-btn');
+    // The label is drawn from data-label (hideLabels), so the button's own text reads empty.
+    if (speedBtn.dataset.rate !== short) { speedBtn.dataset.rate = short; speedBtn.textContent = short; }
+    speed.querySelector('.audio-speed-value').textContent = rate.toFixed(2) + '×';
+    if (!rateInput.matches(':active')) rateInput.value = String(rate);
+    rateInput.style.setProperty('--rate-progress', (rate - .25) / 2.75 * 100 + '%');
+  }
+  function closeSpeed() {
+    speed.classList.remove('open');
+    speed.querySelector('.audio-speed-btn').setAttribute('aria-expanded', 'false');
+  }
+  function tick() {
+    if (player.state !== 'playing') { ticking = false; return; }
+    const shown = player.row; player.movieSync();
+    if (player.row !== shown) player.emit(); else paintProgress(player);
+    requestAnimationFrame(tick);
+  }
+  const player = pagePlayer = new AobanaAudio.Player({store, change: render, notice: key => { notice = t('player_' + key); },
+    audio: () => { const audio = document.createElement('audio'); audio.hidden = true; audio.className = 'audio-engine'; bar.append(audio); return audio; }});
+  const phone = matchMedia('(max-width: 720px)');
+  const resizeMenu = () => { bar.querySelector('details').open = !phone.matches; };
+  phone.addEventListener('change', resizeMenu); resizeMenu();
+  let footWatch;
+  function dockBar() {
+    const dlg = document.getElementById('reading-mode');
+    const dock = !!dlg && !dlg.hidden && !player.fullscreen;
+    const host = dock ? dlg : document.body;
+    if (bar.parentElement !== host) host.append(bar);
+    if (!dlg) return;
+    const foot = document.getElementById('rm-footer');
+    if (foot && !footWatch) { footWatch = new ResizeObserver(dockBar); footWatch.observe(foot); }
+    dlg.style.setProperty('--rm-foot-h', (foot && !foot.hidden ? foot.offsetHeight : 0) + 'px');
+    const docked = dock && !bar.hidden;
+    if (dlg.classList.contains('rm-audio-docked') !== docked) {
+      dlg.classList.toggle('rm-audio-docked', docked);
+      // A scrolled horizontal page only grows or shrinks in height, which moves no line: it is not laid
+      // out again, which put back the place from before the first ▶ scrolled to its line
+      if (typeof rmIsVerticalScrollMode === 'function' && rmIsVerticalScrollMode()) { if (typeof rmUpdateProgressUI === 'function') rmUpdateProgressUI(); }
+      else if (typeof rmOnResize === 'function') rmOnResize();
+    }
+  }
+  window.rmAudioBarDock = dockBar;
+  const readerDlg = document.getElementById('reading-mode');
+  if (readerDlg) new MutationObserver(dockBar).observe(readerDlg, {attributes: true, attributeFilter: ['hidden']});
+  // Reading mode's top-bar ▶ is lit while what it started plays, on its own page
+  function markTopPlay(p = player) {
+    const top = document.querySelector('#rm-extra-actions .rm-topbar-play');
+    if (!top) return;
+    let file = '';
+    try { file = decodeURIComponent(top.dataset.audioFile || ''); } catch (e) {}
+    // Lit from its press until the player closes or another ▶ takes over, through ⏸ too
+    const lit = !!p.fromTop && ['loading', 'playing', 'paused'].includes(p.state) && !!file && p.file?.file === file;
+    top.classList.toggle('lit', lit);
+    top.setAttribute('aria-pressed', String(lit));
+  }
+  globalThis.audioMarkTopPlay = () => markTopPlay();
+  function render(p) {
+    markTopPlay(p);
+    const open = p.state !== 'closed'; bar.hidden = !open;
+    document.documentElement.classList.toggle('audio-open', open);
+    overlay.hidden = !p.fullscreen;
+    document.documentElement.classList.toggle('audio-fullscreen', p.fullscreen);
+    dockBar();
+    if (!open) { document.querySelectorAll('.audio-playing, .audio-card-playing').forEach(el => el.classList.remove('audio-playing', 'audio-card-playing')); return; }
+    const playing = p.state === 'playing';
+    const play = bar.querySelector('[data-player="play"]');
+    const glyph = playing || p.state === 'loading' ? 'pause' : 'play';
+    if (play && play.dataset.glyph !== glyph) {
+      play.dataset.glyph = glyph;
+      play.innerHTML = audioIcon(glyph);
+      play.setAttribute('aria-label', t('player_' + glyph));
+    }
+    const prevBtn = bar.querySelector('[data-player="previous"]');
+    const canPrev = !p.canGoBack();
+    if (prevBtn && prevBtn.disabled !== canPrev) prevBtn.disabled = canPrev;
+    const nextBtn = bar.querySelector('[data-player="next"]');
+    const canNext = !p.canGoNext();
+    if (nextBtn && nextBtn.disabled !== canNext) nextBtn.disabled = canNext;
+    ['follow', 'autoplay', 'repeat'].forEach(name => {
+      const btn = bar.querySelector(`[data-player="${name}"]`);
+      if (btn) {
+        const val = Boolean(p[name]);
+        btn.setAttribute('aria-pressed', String(val));
+        btn.classList.toggle('active', val);
+      }
+    });
+    paintRate(p.rate);
+    const copy = bar.querySelector('.audio-copy'), copyRow = p.row?.clip ? String(p.row.rowid) : '';
+    if (copy.dataset.copyRow !== copyRow) { copy.dataset.copyRow = copyRow; copy.disabled = !copyRow; }
+    copy.dataset.copyMedia = p.file?.media === 'audio' ? 'audio' : '';
+    const volInput = bar.querySelector('[data-setting="volume"]');
+    if (volInput) {
+      volInput.value = String(p.volume);
+      volInput.style.setProperty('--vol-progress', (p.volume * 100) + '%');
+    }
+    paintProgress(p);
+    if (playing && !ticking) { ticking = true; requestAnimationFrame(tick); }
+    const message = p.boundary ? t('player_' + p.boundary.reason) : notice;
+    status.textContent = message;
+    if (p.row && !p.pending && rowKey !== p.row.key) {
+      rowKey = p.row.key; choiceKey = null; notice = ''; previewChoices = [];
+      setHTML(bar.querySelector('.audio-current'), p.row.html || esc(p.row.text));
+      bar.querySelector('.audio-title').textContent = p.file.title;
+      overlay.querySelector('.audio-study-title').textContent = p.file.title;
+      overlay.querySelector('.audio-study-heading').textContent = p.row.heading ? ` · ${p.row.heading}` : '';
+      overlay.querySelector('.audio-speaker').textContent = p.row.speaker || '';
+      setHTML(overlay.querySelector('.audio-focus'), p.row.html || esc(p.row.text));
+
+      const lines = p.file?.lines || [];
+      const curIdx = lines.findIndex(r => r.key === p.row.key);
+      const allowed = lines.filter(r => p.allowed(r));
+      const pos = allowed.findIndex(r => r.key === p.row.key);
+      const totalCount = allowed.length || lines.length || 1;
+      const curNum = pos >= 0 ? pos + 1 : (curIdx >= 0 ? curIdx + 1 : 1);
+      overlay.querySelector('.audio-study-progress-text').textContent = `${curNum} / ${totalCount}`;
+      overlay.querySelector('.audio-study-progress-fill').style.width = `${(curNum / totalCount) * 100}%`;
+
+      const prev2 = curIdx >= 2 ? lines[curIdx - 2] : null;
+      const prev1 = curIdx >= 1 ? lines[curIdx - 1] : (p.history[p.history.length - 1] || null);
+      const next1 = curIdx >= 0 && curIdx + 1 < lines.length ? lines[curIdx + 1] : null;
+      const next2 = curIdx >= 0 && curIdx + 2 < lines.length ? lines[curIdx + 2] : null;
+      setHTML(overlay.querySelector('.audio-before-2'), (prev2 && p.allowed(prev2)) ? (prev2.html || esc(prev2.text)) : '');
+      setHTML(overlay.querySelector('.audio-before-1'), (prev1 && p.allowed(prev1)) ? (prev1.html || esc(prev1.text)) : '');
+      setHTML(overlay.querySelector('.audio-after-1'), (next1 && p.allowed(next1)) ? (next1.html || esc(next1.text)) : '');
+      setHTML(overlay.querySelector('.audio-after-2'), (next2 && p.allowed(next2)) ? (next2.html || esc(next2.text)) : '');
+
+      const intent = p.intent;
+      p.cursor?.clone().next().then(result => {
+        if (intent !== p.intent) return;
+        if (result.row && p.allowed(result.row)) {
+          if (!overlay.querySelector('.audio-after-1').textContent) {
+            setHTML(overlay.querySelector('.audio-after-1'), result.row.html || esc(result.row.text));
+          }
+        }
+        previewChoices = result.choices || []; player.emit();
+      });
+      markLine(p);
+    }
+    const choices = p.boundary?.choices || previewChoices;
+    const key = JSON.stringify(choices);
+    if (key !== choiceKey) {
+      choiceKey = key;
+      overlay.querySelector('.audio-choices').innerHTML = choices.map((c, i) => `<button class="btn audio-choice-btn" type="button" data-choice="${esc(c.id)}"><span class="main-sentence">${String.fromCodePoint(0x2460 + i)} ${c.html || esc(c.label || '')}</span></button>`).join('');
+    }
+    document.documentElement.style.setProperty('--audio-bar-height', bar.getBoundingClientRect().height + 'px');
+  }
+  const RESULTS = '.card .src .audio-play[data-audio-row]', HITS = '#custom-list .custom-hit .audio-play[data-audio-row], #media-list .custom-hit .audio-play[data-audio-row]';
+  function resultList(button, selector) {
+    const step = d => { const list = [...document.querySelectorAll(selector)], i = list.indexOf(button); return i < 0 ? null : list[i + d] || null; };
+    const go = d => { const next = step(d); if (next) play(next, true); return !!next; };
+    return {hasNext: () => !!step(1), hasPrevious: () => !!step(-1), next: async () => go(1), previous: async () => go(-1)};
+  }
+  // Reading mode's top ▶ goes on from where the player is in that book, when it is anywhere in it: from
+  // that point in a line, from the next line after one that ended; else from the first line on the screen
+  function placeInFile(action) {
+    if (!action.matches('.rm-topbar-play')) return null;
+    let file = '';
+    try { file = decodeURIComponent(action.dataset.audioFile || ''); } catch (e) {}
+    const row = player.row, clip = row?.clip, audio = player.audio;
+    if (player.state === 'closed' || player.pending || !clip || !file || player.file?.file !== file) {
+      const shown = action.matches('.rm-topbar-play') && typeof rmFirstPlayableOnScreen === 'function' ? rmFirstPlayableOnScreen() : null;
+      return shown ? {rowid: shown} : null;
+    }
+    const at = audio?.currentTime, start = Number(clip.start) || 0, end = clip.end != null ? Number(clip.end) : NaN;
+    const ended = player.waiting || player.holding || player.state === 'stopped' || !!audio?.ended
+      || (Number.isFinite(end) && Number.isFinite(at) && at >= end - .05);
+    if (ended) return {rowid: row.rowid, after: true};
+    return {rowid: row.rowid, offset: Number.isFinite(at) && (player.movie || at >= start) ? at : null};
+  }
+  function play(action, keepFollow = false, place = null) {
+    const query = new URLSearchParams({file: decodeURIComponent(action.dataset.audioFile)});
+    const book = action.dataset.audioMedia === 'audio';
+    rowKey = undefined; scope = action.closest('.card');
+    hit = action.closest('.custom-hit');
+    const selector = scope && action.closest('.src') ? RESULTS : hit && action.matches(HITS) ? HITS : null;
+    const own = !!selector;
+    if (own) query.set('row', action.dataset.audioRow);
+    // An audiobook plays on through what its button names: those rows, that chapter, or the book
+    const span = book && !own ? action.dataset.audioBook : '';
+    if (span) { if (span.startsWith('{')) query.set('chapter', JSON.parse(span).chapter); else query.set('rows', span); }
+    const limit = action.closest('[data-audio-only]');
+    const only = own ? [action.dataset.audioRow] : limit?.dataset.audioOnly.split(',') || null;
+    const fold = action.closest('summary')?.parentElement;
+    if (fold?.tagName === 'DETAILS') fold.open = true;
+    // The pause between an audiobook's lines: in Reading mode the reader's own setting; in Media and
+    // Search the one Settings has (paths.line_pause)
+    const readerPause = book && typeof rmAudioLinePause === 'function' ? rmAudioLinePause : null;
+    player.lineGap = !book ? null : !action.closest('#reading-mode') ? () => mediaLinePause('audio') : readerPause;
+    // Reading mode's whole-book ▶ of an audiobook goes on into the next volume
+    player.playOn = !book && !!action.closest('#reading-mode');
+    player.fromTop = action.classList.contains('rm-topbar-play');
+    player.atEnd = book && action.dataset.audioThen === 'volume' && typeof rmAudioBookEnded === 'function' ? rmAudioBookEnded : null;
+    player.open(async signal => {
+      const response = await fetch('/api/audiobook/player?' + query, {signal});
+      if (!response.ok) throw new Error('Player data unavailable');
+      return response.json();
+    }, action.dataset.audioRow, action.dataset.continuous === '1', action.dataset.audioSections ? JSON.parse(action.dataset.audioSections) : null,
+    action.dataset.audioPage === '1', book ? null : only, own ? resultList(action, selector) : null, keepFollow, action.dataset.audioMovie === '1' || (book && !own),
+    'context_end', place);
+  }
+  const opening = new WeakMap();
+  async function markLine(p) {
+    const key = p.row.key;
+    document.querySelectorAll('.audio-playing, .audio-card-playing').forEach(el => el.classList.remove('audio-playing', 'audio-card-playing'));
+    const rowid = CSS.escape(String(p.row.rowid));
+    const card = scope?.isConnected ? scope : null;
+    // The search card playing is marked as a whole, its text left as it is
+    if (card?.classList.contains('card')) card.classList.add('audio-card-playing');
+    let line;
+    // In Reading mode the reader finds an audiobook's line in its chapter
+    const follow = p.file?.media === 'audio' && typeof isReadingModeOpen === 'function' && isReadingModeOpen()
+      && typeof rmAudioFollowRow === 'function' ? rmAudioFollowRow : null;
+    if (!card && !hit?.isConnected && follow) {
+      follow(p.row.rowid, p.follow && !p.fullscreen, () => {
+        clearTimeout(scrollTimer);
+        const done = () => { clearTimeout(scrollTimer); window.removeEventListener('scrollend', done); programScroll = false; };
+        programScroll = true; window.addEventListener('scrollend', done);
+        scrollTimer = setTimeout(done, 1500);
+      });
+      return;
+    }
+    // An audiobook's line in Media is found by itself: its volume's card is no search card
+    const bookLine = p.file?.media === 'audio' ? document.querySelector(`.audiobook-line[data-rowid="${rowid}"]`) : null;
+    if (bookLine) line = bookLine;
+    else if (card) {
+      const ctx = card.querySelector('.context'), toggle = card.querySelector('[onclick^="toggleContext"]');
+      const shut = !ctx?.dataset.loaded || getComputedStyle(ctx).display === 'none';
+      if (shut && toggle?.dataset.rowid === String(p.row.rowid)) line = card.querySelector('.file-title');
+      else {
+        if (shut && toggle && typeof toggleContext === 'function') {
+          if (!opening.has(card)) opening.set(card, toggleContext(toggle).finally(() => opening.delete(card)));
+          await opening.get(card);
+        }
+        if (p.row?.key !== key) return;
+        line = card.querySelector(`.audio-context-line[data-rowid="${rowid}"]`) || card.querySelector('.file-title');
+      }
+    } else if (hit?.isConnected) line = hit;
+    else line = document.querySelector(`.custom-line[data-rowid="${rowid}"]`);
+    if (!line) return;
+    if (!line.classList.contains('file-title')) line.classList.add('audio-playing');
+    if (!p.fullscreen && p.follow) {
+      for (let parent = line.parentElement; parent; parent = parent.parentElement) if (parent.tagName === 'DETAILS') parent.open = true;
+      // A search card playing is put in the middle, each one, as autoplay or ⏭ reaches it; its own
+      // sentence centres the card.
+      // Lines that follow one another (Media, Custom) go by bands (core.js audioFollowScroll):
+      // a line still in the band moves nothing.
+      const centre = card ? (line.classList.contains('file-title') ? card : line) : null;
+      if (!centre && typeof audioFollowNeeds === 'function' && audioFollowNeeds(line, null) === null) return;
+      clearTimeout(scrollTimer);
+      const done = () => { clearTimeout(scrollTimer); window.removeEventListener('scrollend', done); programScroll = false; };
+      programScroll = true; window.addEventListener('scrollend', done);
+      scrollTimer = setTimeout(done, 1500);
+      const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
+      if (centre && typeof audioCentreScroll === 'function') audioCentreScroll(centre, behavior);
+      else if (centre) centre.scrollIntoView({block: 'center', behavior});
+      else if (typeof audioFollowScroll === 'function') audioFollowScroll(line, null, behavior);
+      else line.scrollIntoView({block: 'center', behavior});
+    }
+  }
+  new ResizeObserver(() => document.documentElement.style.setProperty('--audio-bar-height', bar.getBoundingClientRect().height + 'px')).observe(bar);
+  document.addEventListener('click', event => {
+    if (!speed.contains(event.target)) closeSpeed();
+    const step = event.target.closest('[data-rate-step]');
+    if (step) {
+      event.preventDefault(); event.stopPropagation();
+      player.settings(Math.max(.25, Math.min(3, player.rate + Number(step.dataset.rateStep) * .05)), player.volume);
+      return;
+    }
+    const action = event.target.closest('[data-audio-row]');
+    if (action) {
+      event.preventDefault(); event.stopPropagation();
+      // The top ▶ while lit pauses and resumes what it started, not starting it over
+      if (action.matches('.rm-topbar-play.lit')) player.toggle(); else play(action, false, placeInFile(action));
+      return;
+    }
+    const copyBtn = event.target.closest('.audio-copy[data-copy-row]');
+    if (copyBtn && !copyBtn.getAttribute('onclick')) {
+      copyLineAudio(copyBtn, event);
+      return;
+    }
+    const control = event.target.closest('[data-player]');
+    if (control) {
+      triggerControl(control);
+      return;
+    }
+    const choice = event.target.closest('[data-choice]');
+    if (choice) player.next(choice.dataset.choice);
+    const link = event.target.closest('a[href]');
+    if (link && !action && !link.hash && new URL(link.href, location.href).origin === location.origin) player.navigation();
+  }, true);
+  // Back from the full-screen view the focus returns to the button that opened it, unless a click
+  // had: then it goes nowhere, so no ring shows there and ← and → still step the audio
+  function backFromFullscreen() {
+    if (priorClick) overlay.blur(); else priorFocus?.focus();
+  }
+  function triggerControl(control) {
+    if (!control || control.disabled) return;
+    switch (control.dataset.player) {
+      case 'speed': {
+        const open = !speed.classList.contains('open');
+        speed.classList.toggle('open', open); control.setAttribute('aria-expanded', String(open));
+        if (open) rateInput.focus();
+        break;
+      }
+      case 'play': player.toggle(); break;
+      case 'previous': player.previous(); break;
+      case 'next': player.next(undefined, true, true); break;
+      case 'follow': player.follow = !player.follow; rowKey = undefined; player.emit(); break;
+      case 'repeat':
+        player.repeat = !player.repeat;
+        if (player.repeat && player.row && (player.state === 'paused' || player.state === 'stopped')) player.start(player.row);
+        else player.emit();
+        break;
+      case 'autoplay': player.autoplay = !player.autoplay; store.set('aobana_player_autoplay', player.autoplay ? '1' : '0'); player.emit(); break;
+      case 'fullscreen':
+        player.fullscreen = !player.fullscreen;
+        if (player.fullscreen) {
+          priorFocus = document.activeElement; priorClick = typeof isClickFocus === 'function' && isClickFocus(priorFocus);
+          overlay.hidden = false; overlay.focus();
+        } else backFromFullscreen();
+        bar.querySelector('details').open = !phone.matches; player.emit(); break;
+      case 'restart': player.restart(); break;
+      case 'close': player.close(); priorFocus?.focus(); break;
+    }
+  }
+  bar.addEventListener('input', event => {
+    if (event.target === progress) player.seek(Number(progress.value) / 1000);
+    if (event.target.dataset.setting === 'rate') {
+      paintRate(Number(event.target.value));
+      player.settings(Number(event.target.value), player.volume);
+    }
+    if (event.target.dataset.setting === 'volume') {
+      event.target.style.setProperty('--vol-progress', (Number(event.target.value) * 100) + '%');
+      player.settings(player.rate, Number(event.target.value));
+    }
+  });
+  // A finger's drag or a wheel is the reader's own scroll even while the player's scroll runs: in
+  // Reading mode that one lasts its full 1.5 s, so a swipe between two sentences was not seen and a
+  // tap on 追従 then turned it off
+  for (const name of ['wheel', 'touchmove']) window.addEventListener(name, event => {
+    if (!bar.contains(event.target) && player.follow) { player.follow = false; player.emit(); }
+  }, {passive: true});
+  window.addEventListener('scroll', () => {
+    if (!programScroll && player.follow && player.state !== 'closed') { player.follow = false; player.emit(); }
+  }, {passive: true});
+  document.addEventListener('keydown', event => {
+    const composing = event.isComposing || event.keyCode === 229 || (typeof isComposing !== 'undefined' && isComposing);
+    if (composing) { if (player.fullscreen) event.stopImmediatePropagation(); return; }
+    if (event.key === 'Escape' && speed.classList.contains('open')) {
+      event.preventDefault(); event.stopImmediatePropagation();
+      closeSpeed(); speed.querySelector('.audio-speed-btn').focus();
+      return;
+    }
+    if (!player.fullscreen) {
+      // ← and → step the audio a line back or on while it is open on the page, and Space plays and
+      // pauses it, as in its fullscreen view, instead of scrolling; Reading mode keeps its own keys, a
+      // field, a window or the player's own buttons theirs
+      const space = event.key === ' ';
+      if (space ? !['playing', 'loading', 'paused'].includes(player.state)
+        : (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') || player.state === 'closed') return;
+      // A bar button that a click focused leaves Space, ← and → to the page and lets that focus go, as
+      // any clicked button does; one the keyboard reached keeps them
+      const clicked = typeof isClickFocus === 'function' && isClickFocus(event.target);
+      if ((bar.contains(event.target) || overlay.contains(event.target)) && !clicked) return;
+      if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+      if (typeof isReadingModeOpen === 'function' && isReadingModeOpen()) return;
+      if (typeof topDialog === 'function' && topDialog()) return;
+      if (event.target?.closest?.('input, textarea, select, [contenteditable="true"], [role="textbox"], [role="tab"], [role="slider"], [role="option"], [role="menuitem"], [role="listbox"]')) return;
+      event.preventDefault(); event.stopImmediatePropagation();
+      if (typeof releaseClickFocus === 'function') releaseClickFocus();
+      if (event.repeat) return;
+      if (space) player.toggle();
+      else {
+        player.follow = true;
+        if (event.key === 'ArrowRight') player.next(undefined, true, true);
+        else player.previous();
+      }
+      return;
+    }
+    // ← and → on a button that a click focused move the audio here too, Space plays and pauses, and
+    // that focus lets go
+    const step = !event.ctrlKey && !event.altKey && !event.metaKey && typeof isClickFocus === 'function'
+      && isClickFocus(event.target) && {ArrowLeft: 'previous', ArrowRight: 'next', ' ': 'toggle'}[event.key];
+    const action = step || AobanaAudio.fullscreenKey(event, composing);
+    if (!action) return;
+    event.preventDefault(); event.stopImmediatePropagation();
+    if (step) releaseClickFocus();
+    if (action === 'escape') {
+      const menu = bar.querySelector('details');
+      if (phone.matches && menu.open) { menu.open = false; menuFocus?.focus(); }
+      else { player.fullscreen = false; player.emit(); backFromFullscreen(); }
+    } else if (action === 'next') { player.follow = true; player.next(undefined, true, true); }
+    else { if (action === 'previous') player.follow = true; player[action](); }
+  }, true);
+  bar.querySelector('summary').addEventListener('click', () => { menuFocus = bar.querySelector('summary'); });
+  window.addEventListener('pagehide', () => player.close());
+});

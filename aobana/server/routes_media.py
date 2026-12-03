@@ -69,7 +69,6 @@ def api_custom_file():
 def api_media():
     from aobana.search.media_tab import get_media_library, inner_names_now, media_library_status, media_page
     db_subs, db_epub = server.get_db()
-    db_manga = server.get_manga_db()
     dbs = server._media_connections(db_subs, db_epub)
     status = media_library_status(dbs)
     if not status["ready"]:
@@ -109,7 +108,6 @@ def api_media():
 def api_folder_authors():
     from aobana.search.media_tab import get_media_library, media_library_status
     db_subs, db_epub = server.get_db()
-    db_manga = server.get_manga_db()
     dbs = server._media_connections(db_subs, db_epub)
     if not media_library_status(dbs)["ready"]:
         return jsonify({"ready": False, "authors": {}})

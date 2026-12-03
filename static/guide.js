@@ -4,10 +4,10 @@
         <p class="lead">露草（あおばな）の使い方。</p>
 
         <h2>露草とは</h2>
-        <p>自分の持っている字幕ファイル・電子書籍・漫画・カスタムのテキストから、日本語の例文を検索するアプリです。すべてこのパソコンの中で動き、インターネットには何も送りません（起動時に新しいバージョンがあるかを GitHub に確認し、更新を選んだときだけダウンロードします）。検索は語の活用形や読みにも対応していて、例文はふりがな付きで表示されます。</p>
+        <p>自分の持っている字幕ファイル・電子書籍・漫画・オーディオブック・カスタムのテキストから、日本語の例文を検索するアプリです。すべてこの端末の中で動き、インターネットには何も送りません（起動時に新しいバージョンがあるかを GitHub に確認し、更新を選んだときだけダウンロードします）。検索は語の活用形や読みにも対応していて、例文はふりがな付きで表示されます。</p>
 
         <h2>1. ファイルを入れる</h2>
-        <p>読み込まれるのは <code>.srt</code>・<code>.ass</code>・<code>.ssa</code>（字幕）、<code>.epub</code>（電子書籍）、<code>.mokuro</code>（漫画）、<code>.txt</code>・<code>.md</code>（カスタム）です。<code>.pdf</code> などは無視されます。<code>.ass</code> は日本語の台詞だけを読み込みます（中国語・英語の行、多くの看板、図形は除き、認識できた小さなルビ行は台詞に付けます。特殊な配置ではルビを読み取れないことがあります）。フォルダの場所は<a href="/?tab=settings">設定</a>タブで確認・変更できます。使わないメディアはそこでオフにできます。</p>
+        <p>読み込まれるのは <code>.srt</code>・<code>.ass</code>・<code>.ssa</code>（字幕）、<code>.epub</code>（電子書籍）、<code>.mokuro</code>（漫画）、<code>.srt</code> と <code>.m4b</code>・<code>.mp3</code> などの音声（オーディオブック）、<code>.txt</code>・<code>.md</code>（カスタム）です。<code>.pdf</code> などは無視されます。<code>.ass</code> は日本語の台詞だけを読み込みます（中国語・英語の行、多くの看板、図形は除き、認識できた小さなルビ行は台詞に付けます。特殊な配置ではルビを読み取れないことがあります）。フォルダの場所は<a href="/?tab=settings">設定</a>タブで確認・変更できます。使わないメディアはそこでオフにできます。</p>
         <pre>字幕フォルダ/
 ├─ 作品A/
 │   ├─ 作品A S01E01.srt
@@ -26,6 +26,11 @@
     ├─ シリーズA 01.mokuro
     └─ シリーズA 02.mokuro
 
+オーディオブックフォルダ/
+└─ 作品A/
+    ├─ 作品A 1巻.srt
+    └─ 作品A 1巻.m4b             ← 音声は別の音声フォルダでもOK
+
 カスタムフォルダ/
 └─ 歌詞/                      ← フォルダ名がカテゴリ名になる
     ├─ 曲A.txt
@@ -35,12 +40,13 @@
           <li>話数はファイル名の <code>S01E02</code>、<code>第2話</code>、<code>- 02</code> などから読み取ります。</li>
           <li>書籍の題名と著者は EPUB のメタデータから取ります。メタデータがない場合は、ファイル名 <code>[著者] 書名.epub</code> から取ります。</li>
           <li><b>漫画はシリーズごとにフォルダを作ってください。</b>フォルダ名がシリーズ名、ファイル名が巻の名前になります。<code>.mokuro</code> は <a href="https://github.com/kha-white/mokuro" target="_blank" rel="noopener">mokuro</a> が漫画の画像を OCR して書き出すファイルです。Aobana はその文字だけを読むので、画像はなくても構いません。文字は mokuro が読み取ったままなので、読み間違いや読み落としはそのまま表示されます。</li>
+          <li><b>オーディオブックは、<a href="/?tab=settings">設定</a>タブでオンにすると使えます。</b>音声に合わせた字幕（<code>.srt</code>）をオーディオブックフォルダに入れると、文ごとに検索できます。同じ名前の音声ファイル（<code>.m4b</code>・<code>.mp3</code> など）がオーディオブックフォルダのどこかにあるか、字幕と音声ファイルが同じフォルダに一つずつだけあれば、検索結果の ▶ でその文から再生できます。音声のコピー、音量をそろえること、文の間の休止、音声付きの書き出しには ffmpeg が必要です（再生だけなら要りません）。</li>
           <li><b>カスタムはカテゴリごとにフォルダを作ってください。</b>一番上のフォルダ名がカテゴリ名になります。1行ずつ検索でき、空行は段落（歌詞なら連）の区切りになります。漢字の後ろに書かれたかなの読み（漢字(かな)・漢字（かな）・漢字《かな》、｜で始まる語）はふりがなで表示します。<b>設定</b>タブのカスタムフォルダの下でオフにできます。<code>.md</code> では見出しが区切りになり、強調などの記号、リンク先、画像、表の罫線は除いて文字だけを読みます。表の行と入れ子のリストは1行ずつ読みます。親ページに子ページのリンクが並んでいる場合は、その順番で表示します。</li>
         </ul>
 
         <h2>2. インデックスを作成する</h2>
         <p><a href="/?tab=library">ライブラリ</a>タブで「インデックス作成」を押すと、すべての文を解析して検索用のデータベースを作ります。大きなライブラリでは数分以上かかることがあります。進行状況には処理段階と保存済みのファイル数が表示されます。「中止」しても保存済みの結果は残り、同じ操作を実行すると続きから処理できます。2回目以降は追加・変更・削除されたファイルだけを処理します。ファイルを入れ替えたら、もう一度押してください。</p>
-        <p>1つのメディアだけをインデックスするには、ほかのメディアを設定タブでオフにします。字幕・書籍・カスタムのファイルが増えるときは、作成前にデータベースの大きさと所要時間の見積もりが出ます（漫画だけのときは見積もりなしですぐに始まります）。データベースの合計が 10 GB を超えそうなときは、検索が遅くなるため、始める前に確認が表示されます。同じタブの「点検する」では、字幕・書籍・カスタムから日本語以外のファイルや重複ファイルを探し、選んだものをインデックスから外せます（ファイルは移動も削除もしません）。二か国語の字幕は日本語の部分だけがインデックスされます。</p>
+        <p>1つのメディアだけをインデックスするには、ほかのメディアを設定タブでオフにします。字幕・書籍・オーディオブック・カスタムのファイルが増えるときは、作成前にデータベースの大きさと所要時間の見積もりが出ます（漫画だけのときは見積もりなしですぐに始まります）。データベースの合計が 10 GB を超えそうなときは、検索が遅くなるため、始める前に確認が表示されます。同じタブの「点検する」では、字幕・書籍・カスタムから日本語以外のファイルや重複ファイルを探し、選んだものをインデックスから外せます（ファイルは移動も削除もしません）。二か国語の字幕は日本語の部分だけがインデックスされます。</p>
 
         <p>字幕は UTF-8、BOM 付き UTF-16、Shift-JIS、EUC-JP、ISO-2022-JP に対応し、時刻の小数点はカンマとピリオドの両方を読めます。拡張子が .srt でも ASS の内容を認識します。「点検する」で、一部を読めなかったファイル、読めないファイル、日本語の行がないファイルを確認できます。「次回の対象にする」は一覧の字幕を次の「インデックス作成」で読み直す対象として保存します。押しただけではインデックスは始まりません。「UTF-8 に変換」は元のファイルをバックアップしてから変換し、もう一度点検します。検索への反映には「インデックス作成」が必要です。「最適化する」は、ファイルを読み直さずに検索用の表を準備します。</p>
         <p>重複は組ごとに、残すファイル・「全て残す」・「未選択」のどれかを選びます。「適用」はその組でおすすめのファイルを選び、「おすすめをまとめて適用」は未選択の組すべてで選びます。もう一度押すと、その操作で選んだものだけを取り消します。ほかの一覧では、インデックスに残したいファイルのチェックを外します。最後に「選んだ内容を保存」で保存してください。戻すときは保存済みの一覧で選び、「チェックしたファイルを再び対象にする」で保存します。検索に反映するには、その後「インデックス作成」を実行してください。字幕は双方の台詞の 90% 以上（書籍は文の 50% 以上）が一致するとき、または SubPlz の組か同じ内容のファイルのとき、重複とみなします。おすすめ以外のファイルを残すには、そのファイルが組のすべてのファイルと同じように一致する必要があります。</p>
@@ -49,11 +55,12 @@
           <li><b>語形はまとめて検索されます。</b><code>食べる</code> で「食べた」「食べて」なども見つかります。ひらがなの <code>たべる</code> でも検索できます。</li>
           <li><b>完全一致</b> — 入力した形そのままで探します。<code>"食べて"</code> のように <code>"</code> で囲んでも同じです。</li>
           <li><b>除外</b> — 検索語の前に <code>ー</code>（伸ばし棒）を付けると、その語を含む行を除きます。日本語入力のまま <code>-</code> キーで入力でき、半角の <code>-</code> でも同じです。<code>ー</code> の前にはスペースを入れます。例えば <code>チェーン ーチェーンロック</code> は「チェーンロック」を含む行を除いて検索します。いくつでも重ねられ、<code>食べる ー食べない ー食べたい</code> は「食べない」「食べなかった」「食べたい」などの形を除きます。語を引用符で囲むと（<code>ー"なる"</code>）、書いたとおりの形だけを除き、「なった」などのほかの形は残します。</li>
-          <li><b>読みで検索</b> — 語と読みを <code>＝</code> でつなぐと（半角の <code>=</code> でも可）、その読みの箇所だけを探します（例: <code>好く＝すく</code>。<code>丸＝がん</code> は弾丸の丸も見つかります）。除外にも使えます（<code>ー行く＝ゆく</code>）。ルビのない箇所の読みは Sudachi の推定で、点線の下線が付きます。同じ作品のほかの箇所にルビがあれば、その読みを使います。</li>
+          <li><b>読みで検索</b> — 語と読みを <code>＝</code> でつなぐと（半角の <code>=</code> でも可）、その読みの箇所だけを探します（例: <code>好く＝すく</code>。<code>丸＝がん</code> は弾丸の丸も見つかります）。除外にも使えます（<code>ー行く＝ゆく</code>）。ルビのない箇所の読みは推定で、点線の下線が付きます。同じ作品のほかの箇所にルビがあれば、その読みを使います。</li>
           <li><b>ルビのみ</b> — 読みで検索するとき、ルビで読みが分かる箇所だけを残します。</li>
           <li><b>並べ替え</b> — おすすめ（読みやすい長さ順）、時系列順、長い順、短い順、ランダム。選んだ並べ替えは次回も使われます。</li>
-          <li><b>全て / 字幕 / 書籍 / 漫画 / カスタム</b> — サイドバーの上のボタンで、検索対象を切り替えます。これも記憶されます。オンのメディアが2つのときは「両方」と表示されます。</li>
+          <li><b>全て / 字幕 / 書籍 / 漫画 / オーディオブック / カスタム</b> — サイドバーの上のボタンで、検索対象を切り替えます。これも記憶されます。オンのメディアが2つのときは「両方」と表示されます。</li>
           <li><b>作品で絞り込む</b> — サイドバーの作品名を押すと、その作品の中だけを検索します。いくつでも選べ、もう一度押すと外れます。</li>
+          <li><b>♪ 音声のある文のみ</b> — 検索欄の横のスイッチで、音声ファイルのあるオーディオブックの文だけを残します。オーディオブックがオンのときに表示されます。</li>
         </ul>
 
         <p>検索ページの検索はタブを切り替えても続きます。メディアで新しい本文検索をすると置き換わりますが、作品一覧の閲覧や絞り込みでは止まりません。インデックス作成、表の準備、データベースの移動・削除では検索を停止して更新します。ファイルを読むだけの点検では検索は止まりません。</p>
@@ -65,15 +72,25 @@
         </ul>
         <h2>例文の操作</h2>
         <ul>
-          <li><b>★</b> お気に入りに保存します。<a href="/?tab=saved">保存</a>タブの「お気に入り」で見られます（このブラウザに保存されます）。</li>
+          <li><b>★</b> お気に入りに保存します。開いた枠にメモも書けます（書かずに保存してもかまいません）。Enter で改行し、「保存」か Shift+Enter（Ctrl+Enter、Mac では ⌘+Enter）で保存します。<a href="/?tab=saved">保存</a>タブの「お気に入り」で見られます（このブラウザに保存されます）。</li>
           <li><b>⋯</b> 前後の文脈を表示します。</li>
           <li><b>ふ</b> ふりがなの表示・非表示を切り替えます。</li>
-          <li><b>文をコピー</b>（「メディアで開く」の右）文をコピーします。ふりがなを表示しているときはふりがなも付き、検索した語は太字になります。Anki などにそのまま貼り付けられ、テキストだけの場所では読みが語のあとの（）に入ります。</li>
+          <li><b>読書モードで開く</b>（「メディアで開く」の右）その文の位置から読書モードで開きます。戻ると検索に戻ります。</li>
+          <li><b>▶</b>（オーディオブック）その文から音声を再生し、「自動再生」がオンなら次の結果へ続きます。「音声をコピー」で、Anki に貼ると音声が入るリンクをコピーします。</li>
+          <li><b>文をコピー</b>（「読書モードで開く」の右）文をコピーします。ふりがなを表示しているときはふりがなも付き、検索した語は太字になります。Anki などにそのまま貼り付けられ、テキストだけの場所では読みが語のあとの（）に入ります。</li>
         </ul>
 
         <h2>メディア</h2>
-        <p><a href="/?tab=media">メディア</a>タブには、インデックス済みのすべての作品・書籍・漫画・カスタムのカテゴリが一覧で表示されます。一覧の「本文」は、表示中のタブの全作品の台詞・文を検索し、ヒットを押すとその行から開きます。「タイトル」で絞り込むと、名前が合う話・章・巻、カスタムのフォルダ・ファイルも「作品の中」に表示し、名前の合った部分を太字にします。カスタムのフォルダでは、名前が合うフォルダを先に、ファイルを「フォルダの中」に表示します。作品を開くと、各話・各章・各巻を最初から順に読めます。漫画の文にはページ番号が付きます。ページ番号を押すとそのページが開き、← で次のページ、→ で前のページへ進みます。巻の終わりでは次の巻へ続きます。「← メディア一覧」とブラウザの戻る操作では、並び順、読み込んだ一覧とスクロール位置を復元します。検索語を復元するのはブラウザの戻る・進むと再読み込みだけで、パスや一覧、タブを押して開いたページは検索語なしで表示されます。他のタブから戻ると現在のメディア画面を保ちます。字幕の期はフォルダ名・ファイル名の明確な手掛かりでまとめ、判別できる OVA・スペシャル・劇場版もグループにします。判別できない話は通常の行で表示します。グループが1つなら開き、複数なら閉じた状態で始まります。戻ったときは開閉状態を復元します。上部の選択中のメディア・検索アイコンを押すと、そのページの先頭へ移動できます。</p>
-        <p>字幕・書籍・漫画の作品ページでは「読書モード」で元のファイル（字幕・EPUB・mokuro）をそのまま読めます（元のファイルが読めないときはインデックス済みのテキストを案内付きで表示します）。カスタムでは .txt と .md のフォルダとファイルのページに「読書モード」があり、インデックス済みのテキストを読みます。表示形式（ページ送り・スクロール）は文字方向とは別の設定で、字幕は「スクロール」、ほかは「ページ送り」が既定です。読み進めた位置は作品ごとに自動で保存されます。しおりは100件まで挟めます（B キーで今の位置に挟む・外す）。しおりは「目次」の「しおり」タブと保存タブに並びます。「メモ」（N キー）で今の位置にメモを残せ、先に文を選ぶとその文を引用にします。メモや本文をコピーでき、ふりがなを含めるかやメモを Markdown でコピーするかも選べます。読んだ作品とメモは<a href="/?tab=saved">保存</a>タブの「続きから読む」と「読書メモ」にまとまります。位置・しおり・メモは<a href="/?tab=settings#lib-reader-backup">設定</a>タブの「データ」で書き出し・読み込みできます。表示設定は字幕・書籍・漫画・カスタムで別々で、読書モード内と<a href="/?tab=settings#set-reader">設定</a>タブの「読書モード」の両方から変えられます。</p>
+        <p><a href="/?tab=media">メディア</a>タブには、インデックス済みのすべての作品・書籍・漫画・オーディオブック・カスタムのカテゴリが一覧で表示されます。一覧の「本文」は、表示中のタブの全作品の台詞・文を検索し、ヒットを押すとその行から開きます。「タイトル」で絞り込むと、名前が合う話・章・巻、カスタムのフォルダ・ファイルも「作品の中」に表示し、名前の合った部分を太字にします。カスタムのフォルダでは、名前が合うフォルダを先に、ファイルを「フォルダの中」に表示します。作品を開くと、各話・各章・各巻を最初から順に読めます。漫画の文にはページ番号が付きます。ページ番号を押すとそのページが開き、← で次のページ、→ で前のページへ進みます。巻の終わりでは次の巻へ続きます。パスの ← と →、ブラウザの戻る・進む、再読み込みでは、ページを前回の状態に戻します。検索語、並び順、読み込んだ一覧、スクロール位置も復元します。パスの名前、一覧、タブを押して開いたページは、検索語なしで表示されます。他のタブから戻ると現在のメディア画面を保ちます。字幕の期はフォルダ名・ファイル名の明確な手掛かりでまとめ、判別できる OVA・スペシャル・劇場版もグループにします。判別できない話は通常の行で表示します。グループが1つなら開き、複数なら閉じた状態で始まります。戻ったときは開閉状態を復元します。上部の選択中のメディア・検索アイコンを押すと、そのページの先頭へ移動できます。</p>
+
+        <h2>読書モード</h2>
+        <p>字幕・書籍・漫画の作品ページでは「読書モード」で元のファイル（字幕・EPUB・mokuro）をそのまま読めます（元のファイルが読めないときはインデックス済みのテキストを案内付きで表示します）。カスタムでは .txt と .md のフォルダとファイルのページに「読書モード」があり、インデックス済みのテキストを読みます。オーディオブックでは作品ページの「読書モード」で章ごとに読め、文の前の ▶ でその文から章の終わりまで、上のバーの「ここから最後まで再生」で次の章や巻へ続けて再生できます。検索結果の「読書モードで開く」でも、その文から開けます。「この作品を検索」（Q キー、Ctrl+F、Mac では ⌘F）は、作品の中でその語を含む文を順に一覧し、押した文へ移動します。「完全一致」と「ルビのみ」は検索タブと同じです。表示形式（ページ送り・スクロール）は文字方向とは別の設定で、字幕は「スクロール」、書籍・漫画・カスタムは「ページ送り」が既定です（オーディオブックは横書き・スクロール専用）。読み進めた位置は作品ごとに自動で保存されます。しおりは100件まで挟めます（B キーで今の位置に挟む・外す）。しおりは「目次」の「しおり」タブと保存タブに並びます。「メモ」（N キー）で今の位置にメモを残せ、先に文を選ぶとその文を引用にします（引用だけでも保存できます）。メモや本文をコピーでき、ふりがなを含めるかやメモを Markdown でコピーするかも選べます。読んだ作品とメモは<a href="/?tab=saved">保存</a>タブの「続きから読む」と「読書メモ」にまとまります。位置・しおり・メモは<a href="/?tab=settings#lib-reader-backup">設定</a>タブの「データ」で書き出し・読み込みできます。表示設定は字幕・書籍・漫画・オーディオブック・カスタムで別々で、読書モード内と<a href="/?tab=settings#set-reader">設定</a>タブの「読書モード」の両方から変えられます。</p>
+        <p>ページは ← と →（A と D）で文字方向に合わせて送り、Space と PageDown でも進みます。画面の端のクリック、マウスホイール、タッチ画面のスワイプでも送れ、表示設定で端のクリックとホイールをそれぞれオフにできます。表示設定では本文の幅と高さに加えて、左右と上下の余白（画面の端から本文までの最小の間隔）も決められます。字幕、カスタムのファイル、文字で表示する漫画の縦書きでは、1〜2桁の数字と「!」「?」を1文字分に横に並べ、3桁以上の数字と大文字の略語（NHK など）は1文字ずつ縦向きに組みます。小文字を含む英単語、URL、コードは横倒しのままです。元のファイルから開いた書籍は、そのファイルの組み方のままです。</p>
+        <p>オーディオブックの「文の間の休止」を「指定」にすると、文ごとに設定した時間だけ止まってから次の文を再生します。文ごとに聞き返したり、声に出してまねたりする間が取れます。メディアと検索の分は<a href="/?tab=settings#set-line-pause-audio">設定</a>タブの「メディア」で、読書モードの分は表示設定で決めます。「指定」は本の無音の所で止まるため、<a href="/?tab=library#lib-silence-scan">ライブラリ</a>タブの「音声の無音を調べる」をオンにしてインデックスを作成した本で使えます（音声 100 時間につき約 1〜4 分かかります）。</p>
+
+        <h2>保存と書き出し</h2>
+        <p><a href="/?tab=saved">保存</a>タブの「お気に入り」には ★ を付けた文が並び、メモはその文の下に表示されます。メモは「編集」で直せ、メモのない文には「メモを追加」があります。並び順（新しい順・古い順・作品順・メモ付きを先に）を選べ、2つ以上の作品の文があるときは作品で絞り込めます。「選択」を押すと文を選べ、選んだ文だけを書き出せます。</p>
+        <p>「お気に入り」と「読書メモ」の「書き出す」で、一覧全体または1件をファイルに保存します。「テキストで書き出す」は .txt・.md・.html（音声なし）、「音声付きで書き出す」は音声の入った1つの HTML ページで、インターネットなしでも再生できます（音声があるのはオーディオブックの文です）。お気に入りでは「出典を含める」をオフにすると、作品名と場所を省きます。ファイルはダウンロードされず、書き出しフォルダ（インストール版は <code>Documents/Aobana/Exports</code>、スマートフォンは Aobana フォルダの <code>exports</code>）に保存されます。通知の「開く」で開けます。</p>
 
         <p><b>Q</b> で、検索・メディア・保存・ライブラリの表示中の検索欄や絞り込み欄に移り、入力内容を選択できます。</p>
         <h2>ショートカット</h2>
@@ -81,7 +98,7 @@
 
         <h2 id="reibun">Anki アドオン: Aobana Reibun</h2>
         <!--reibun-->
-        <p>Aobana Reibun（例文）は、Anki のカードに日本語の例文を入れるアドオンです。Aobana を使うと、手持ちの字幕・書籍・漫画・カスタムのファイルから例文を選び、ふりがな、作品名、前後の文脈を、漫画ならそのページの画像も一緒に入れます。Aobana が動いていなければアドオンが起動し、終わったら止めます。</p>
+        <p>Aobana Reibun（例文）は、Anki のカードに日本語の例文を入れるアドオンです。Aobana を使うと、手持ちの字幕・書籍・漫画・オーディオブック・カスタムのファイルから例文を選び、ふりがな、作品名、前後の文脈を、漫画ならそのページの画像、オーディオブックならその文の音声も一緒に入れます。Aobana が動いていなければアドオンが起動し、終わったら止めます。</p>
         <ul>
           <li><b>まとめて入れる</b> — Anki の「ツール → Aobana Reibun → Run」でデッキ全体に、ブラウザでは選んだノートに入れます。フィールドが埋まっているときは、スキップ・置き換え・追加から選べます。</li>
           <li><b>復習中に1枚ずつ</b> — <span class="kbd-key">Ctrl+Shift+W</span> を押すと、今のカードに Aobana の例文が入ります。</li>
@@ -114,10 +131,10 @@
         <p class="lead">How to use Aobana (露草).</p>
 
         <h2>What Aobana is</h2>
-        <p>An app for searching Japanese example sentences in the subtitle files, e-books, manga and text files you own. Everything runs on this computer, and nothing is sent to the internet (at start it asks GitHub whether a newer version exists, and downloads one only when you choose to update). Searches understand conjugations and readings, and sentences are shown with furigana.</p>
+        <p>An app for searching Japanese example sentences in the subtitle files, e-books, manga, audiobooks and text files you own. Everything runs on this device, and nothing is sent to the internet (at start it asks GitHub whether a newer version exists, and downloads one only when you choose to update). Searches understand conjugations and readings, and sentences are shown with furigana.</p>
 
         <h2>1. Add your files</h2>
-        <p>Aobana reads <code>.srt</code>, <code>.ass</code> and <code>.ssa</code> (subtitles), <code>.epub</code> (e-books), <code>.mokuro</code> (manga), and <code>.txt</code> and <code>.md</code> (Custom). Other formats, including <code>.pdf</code>, are ignored. From an <code>.ass</code>, only the Japanese dialogue is read: Chinese and English lines, most signs and drawings are left out; recognized small furigana lines are attached to their dialogue. Unusual layouts may lose ruby. The <a href="/?tab=settings">Settings</a> tab shows where the folders are and lets you change them, or turn off a media you don't use.</p>
+        <p>Aobana reads <code>.srt</code>, <code>.ass</code> and <code>.ssa</code> (subtitles), <code>.epub</code> (e-books), <code>.mokuro</code> (manga), <code>.srt</code> with <code>.m4b</code>, <code>.mp3</code> or other audio (audiobooks), and <code>.txt</code> and <code>.md</code> (Custom). Other formats, including <code>.pdf</code>, are ignored. From an <code>.ass</code>, only the Japanese dialogue is read: Chinese and English lines, most signs and drawings are left out; recognized small furigana lines are attached to their dialogue. Unusual layouts may lose ruby. The <a href="/?tab=settings">Settings</a> tab shows where the folders are and lets you change them, or turn off a media you don't use.</p>
         <pre>Subtitles folder/
 ├─ Show A/
 │   ├─ Show A S01E01.srt
@@ -136,6 +153,11 @@ Manga folder/
     ├─ Series A 01.mokuro
     └─ Series A 02.mokuro
 
+Audiobooks folder/
+└─ Book A/
+    ├─ Book A 01.srt
+    └─ Book A 01.m4b           ← audio can also live in an audio folder
+
 Custom folder/
 └─ Lyrics/                     ← the folder's name becomes the category
     ├─ Song A.txt
@@ -145,12 +167,13 @@ Custom folder/
           <li>Episode numbers are read from file names such as <code>S01E02</code>, <code>第2話</code> or <code>- 02</code>.</li>
           <li>A book's title and author come from the EPUB's metadata, or, when that is missing, from the file name <code>[Author] Title.epub</code>.</li>
           <li><b>Give each manga series its own folder.</b> The folder's name becomes the series' name, and each file's name its volume's. A <code>.mokuro</code> file is what <a href="https://github.com/kha-white/mokuro" target="_blank" rel="noopener">mokuro</a> writes when it runs OCR on manga pages. Aobana reads only its text, so the images are not needed. The text is shown as mokuro read it, misread or missed words included.</li>
+          <li><b>Audiobooks are off until you turn them on in the <a href="/?tab=settings">Settings</a> tab.</b> Put a subtitle timed to the audiobook (<code>.srt</code>) in the audiobooks folder to search it sentence by sentence. With the audio file of the same name anywhere in the audiobooks folder (<code>.m4b</code>, <code>.mp3</code> and others), or the only audio file beside the only subtitle in a folder, ▶ on a result plays from that sentence. Copying audio, the even loudness, the pause between sentences and exports with audio need ffmpeg (playing alone does not).</li>
           <li><b>Give each Custom category its own folder.</b> The top folder's name becomes the category's name. Each line is searchable, and a blank line separates paragraphs (a lyric's verses). A kana reading written after a kanji word (漢字(かな), 漢字（かな）, 漢字《かな》, or a word that starts with ｜) shows as furigana; turn this off under the Custom folder in the <b>Settings</b> tab. In an <code>.md</code> file, headings create sections, and only the text is read: formatting marks, link addresses, images and table borders are left out. Each table row and each item of a nested list is read as one line. When a parent page lists links to its subpages, that order is used.</li>
         </ul>
 
         <h2>2. Build the index</h2>
         <p>Press "Index library" in the <a href="/?tab=library">Library</a> tab. Every sentence is analyzed into a search database; a large library can take much longer than a few minutes. Progress shows the current phase and committed files. Stop keeps completed work; run the same operation again to continue. Later runs only process files that were added, changed or removed, so run it again whenever your files change.</p>
-        <p>To index one media only, turn the others off in the Settings tab. When subtitles, books or Custom files were added, you first see how large the databases will get and how long it will take (manga alone starts at once, with no estimate); past 10 GB in total, Aobana asks before it starts, as searches get slower. "Check library" in the same tab finds subtitles, books and Custom files that are not Japanese, and duplicates, and leaves the ones you tick out of the index (nothing is moved or deleted). Bilingual subtitles are indexed with their Japanese part only.</p>
+        <p>To index one media only, turn the others off in the Settings tab. When subtitles, books, audiobooks or Custom files were added, you first see how large the databases will get and how long it will take (manga alone starts at once, with no estimate); past 10 GB in total, Aobana asks before it starts, as searches get slower. "Check library" in the same tab finds subtitles, books and Custom files that are not Japanese, and duplicates, and leaves the ones you tick out of the index (nothing is moved or deleted). Bilingual subtitles are indexed with their Japanese part only.</p>
 
         <p>Subtitles can be UTF-8, UTF-16 with a BOM, Shift-JIS, EUC-JP or ISO-2022-JP. Times with a comma or a dot are both read, and an ASS file named .srt is still read as ASS. Check library lists files it could not read fully, files it cannot read, and files with no Japanese lines. "Add to next index" marks the listed subtitles to be read again at the next "Index library"; it does not start indexing. "Convert to UTF-8" keeps a copy of each original file, converts it, and checks the library again. Run "Index library" afterwards to update search. "Optimize tables" prepares the search tables without reading your files again.</p>
         <p>For each group of duplicates, choose the file to keep, "Keep all" or "Not chosen". "Apply" chooses the recommended file for its group, and "Apply all recommendations" does so for every group not yet chosen; pressing either again undoes only what that press chose. In the other lists, untick any file you want to keep in the index. Then save with "Save choices". To restore files, select them in the saved list and save with "Include the ticked files again". Run "Index library" afterwards to update search. Two subtitle files are copies when at least 90% of their lines match both ways (books: 50% of sentences), or when they are a SubPlz set or the same file. To keep another copy than the recommended one, it must match every file of its group that way.</p>
@@ -159,11 +182,12 @@ Custom folder/
           <li><b>Search conjugated forms.</b> <code>食べる</code> also finds 食べた, 食べて and so on, and the reading <code>たべる</code> works too.</li>
           <li><b>Exact</b> matches exactly what you typed. Wrapping the query in quotes (<code>"食べて"</code>) does the same.</li>
           <li><b>Exclude</b>: put <code>-</code> before a word, after a space, to exclude lines containing it. With Japanese input on, the same key types <code>ー</code>, the long-vowel mark, and that works too. For example, <code>チェーン -チェーンロック</code> searches for チェーン without チェーンロック. Exclusions stack: <code>食べる -食べない -食べたい</code> leaves out forms such as 食べない, 食べなかった and 食べたい. Put the word in quotes (<code>-"なる"</code>) to leave out only that exact text: なった and other forms stay.</li>
-          <li><b>Search by reading</b>: join a word and its reading with <code>＝</code> or <code>=</code> to find only that reading (<code>好く＝すく</code>; <code>丸＝がん</code> also finds 弾丸). Exclusions take a reading too (<code>-行く＝ゆく</code>). Without ruby, the reading is Sudachi's guess, shown with a dotted underline; if the same work gives the word ruby elsewhere, that reading is used.</li>
+          <li><b>Search by reading</b>: join a word and its reading with <code>＝</code> or <code>=</code> to find only that reading (<code>好く＝すく</code>; <code>丸＝がん</code> also finds 弾丸). Exclusions take a reading too (<code>-行く＝ゆく</code>). Without ruby, the reading is a guess, shown with a dotted underline; if the same work gives the word ruby elsewhere, that reading is used.</li>
           <li><b>Ruby only</b>: in a search by reading, keeps only matches whose reading is in the ruby.</li>
           <li><b>Sort</b>: recommended (easy-to-read lengths first), chronological, longest, shortest, random. Your choice is remembered.</li>
-          <li><b>All / Subs / Books / Manga / Custom</b>: the buttons at the top of the sidebar choose what to search. Also remembered.</li>
+          <li><b>All / Subs / Books / Manga / Audio / Custom</b>: the buttons at the top of the sidebar choose what to search. Also remembered.</li>
           <li><b>Filter by title</b>: click a title in the sidebar to search inside it only. You can pick several; click one again to remove it.</li>
+          <li><b>♪ Only lines with audio</b>: the switch beside the search box keeps only the audiobook sentences whose audio file is there. It shows while Audiobooks is on.</li>
         </ul>
 
         <p>A Search page query keeps running when you change tabs. A new content search in Media replaces it; browsing or filtering the title list does not. Indexing, table preparation and moving or deleting a database interrupt searches so the database can be updated. Check library only reads your files and does not interrupt a search.</p>
@@ -175,15 +199,25 @@ Custom folder/
         </ul>
         <h2>Sentence buttons</h2>
         <ul>
-          <li><b>★</b> saves it to Favorites, in the <a href="/?tab=saved">Saved</a> tab (stored in this browser).</li>
+          <li><b>★</b> saves it to Favorites, with a note if you like, in the box that opens. Enter starts a new line; "Save" or Shift+Enter (Ctrl+Enter, or ⌘+Enter on a Mac) saves. You find them in the <a href="/?tab=saved">Saved</a> tab (stored in this browser).</li>
           <li><b>⋯</b> shows the surrounding context.</li>
           <li><b>ふ</b> shows or hides furigana.</li>
-          <li><b>Copy sentence</b> (right of Open in Media) copies the sentence: with its furigana while furigana is shown, and the searched word in bold. It pastes as it is into Anki and other rich editors; where only text goes, the reading follows its word in （）.</li>
+          <li><b>Open in Reading mode</b> (right of Open in Media) opens Reading mode at the sentence; Back returns to the search.</li>
+          <li><b>▶</b> (audiobooks) plays the audio from the sentence, and on into the next result while Autoplay is on. "Copy audio" copies a link that adds the audio when pasted into Anki.</li>
+          <li><b>Copy sentence</b> (right of Open in Reading mode) copies the sentence: with its furigana while furigana is shown, and the searched word in bold. It pastes as it is into Anki and other rich editors; where only text goes, the reading follows its word in （）.</li>
         </ul>
 
         <h2>Media</h2>
-        <p>The <a href="/?tab=media">Media</a> tab lists every indexed show, book, manga series and Custom category. In the list, "Content" searches the lines of every work on the tab, and a hit opens its work at that line. "Titles" also lists the episodes, chapters, volumes and Custom folders and files whose names match, under "Inside the works", the matching part of each name in bold. In a Custom folder, it lists the matching folders first, then the files under "Inside the folders". Open one to read its episodes, chapters or volumes in order; manga lines carry their page number. Click it to open that page: ← turns to the next page and → to the previous one, on into the next or previous volume. "← All media" and browser Back restore your sort, loaded titles and scrolling position. Only the browser's Back, Forward and reload bring back a search: a page opened by a click (the path, a row, a tab) opens without it. Returning from another app tab keeps the current Media view. Subtitle seasons use explicit folder or filename clues, with OVA, special and film groups when recognized. Unclassified episodes stay as ordinary rows. One group opens by default; multiple groups start collapsed, and your open groups restore on return. Click the active Media or Search icon at the top to scroll that page to the top.</p>
-        <p>On subtitle, book and manga pages, press "Reading mode" to read from the original file (subtitle, EPUB or mokuro); if the file cannot be read, indexed text is shown with a notice. In Custom, folders and files of .txt and .md have "Reading mode" too, and it reads their indexed text. The layout (Paginated or Scroll) is its own setting, apart from the writing direction: subtitles default to "Scroll", the rest to "Paginated". Your reading progress is saved automatically for each work. A work holds up to 100 bookmarks (B adds one at your place, or removes it). They are listed in the "Bookmarks" tab of Contents and in the Saved tab. "Notes" (the N key) keeps a note at your place, with the text you selected first as its quote. Notes and the text can be copied with or without furigana, and notes can be copied as plain text or Markdown. The works you read and their notes are listed under "Continue reading" and "Reading notes" in the <a href="/?tab=saved">Saved</a> tab. Places, bookmarks and notes can be exported and imported under "Data" in <a href="/?tab=settings#lib-reader-backup">Settings</a>. Display options are kept separately for subtitles, books, manga and Custom, and can be changed inside Reading mode or under "Reading mode" in <a href="/?tab=settings#set-reader">Settings</a>.</p>
+        <p>The <a href="/?tab=media">Media</a> tab lists every indexed show, book, manga series, audiobook and Custom category. In the list, "Content" searches the lines of every work on the tab, and a hit opens its work at that line. "Titles" also lists the episodes, chapters, volumes and Custom folders and files whose names match, under "Inside the works", the matching part of each name in bold. In a Custom folder, it lists the matching folders first, then the files under "Inside the folders". Open one to read its episodes, chapters or volumes in order; manga lines carry their page number. Click it to open that page: ← turns to the next page and → to the previous one, on into the next or previous volume. The path's ← and →, the browser's Back and Forward, and reload bring a page back as you left it: its search, sort, loaded titles and scrolling position. A page opened by clicking a name in the path, a row or a tab opens without its search. Returning from another app tab keeps the current Media view. Subtitle seasons use explicit folder or filename clues, with OVA, special and film groups when recognized. Unclassified episodes stay as ordinary rows. One group opens by default; multiple groups start collapsed, and your open groups restore on return. Click the active Media or Search icon at the top to scroll that page to the top.</p>
+
+        <h2>Reading mode</h2>
+        <p>On subtitle, book and manga pages, press "Reading mode" to read from the original file (subtitle, EPUB or mokuro); if the file cannot be read, indexed text is shown with a notice. In Custom, folders and files of .txt and .md have "Reading mode" too, and it reads their indexed text. In Audiobooks, "Reading mode" on a book's page reads it chapter by chapter: ▶ before a sentence plays from it to the chapter's end, and "Play from here to the end" in the top bar plays on through the next chapters and volumes. "Open in Reading mode" on a search result opens it at that sentence. "Search this work" (Q, Ctrl+F, or ⌘F on a Mac) lists, in order, the work's sentences that have a word, and goes to the one you press. "Exact" and "Ruby only" work as in Search. The layout (Paginated or Scroll) is its own setting, apart from the writing direction: subtitles default to "Scroll", books, manga and Custom to "Paginated" (audiobooks are horizontal and scroll-only). Your reading progress is saved automatically for each work. A work holds up to 100 bookmarks (B adds one at your place, or removes it). They are listed in the "Bookmarks" tab of Contents and in the Saved tab. "Notes" (the N key) keeps a note at your place, with the text you selected first as its quote (a quote can also be saved on its own). Notes and the text can be copied with or without furigana, and notes can be copied as plain text or Markdown. The works you read and their notes are listed under "Continue reading" and "Reading notes" in the <a href="/?tab=saved">Saved</a> tab. Places, bookmarks and notes can be exported and imported under "Data" in <a href="/?tab=settings#lib-reader-backup">Settings</a>. Display options are kept separately for subtitles, books, manga, audiobooks and Custom, and can be changed inside Reading mode or under "Reading mode" in <a href="/?tab=settings#set-reader">Settings</a>.</p>
+        <p>← and → (or A and D) turn the page in the direction the text runs, and Space and Page Down go forward. Clicking the screen's edges, the mouse wheel and swiping on a touch screen turn pages too; Display turns the edge clicks and the wheel off separately. Besides the text's width and height, Display sets the side and top-and-bottom margins: the least space between the screen's edge and the text. In vertical subtitles, Custom files and manga shown as text, 1–2 digits and ! or ? sit side by side in one character's space; longer numbers and abbreviations in capitals (NHK) stand upright one character at a time. Words with small letters, URLs and code stay sideways. A book shown from its own file keeps that file's layout.</p>
+        <p>With an audiobook's "Pause between sentences" set to "Custom", the audio stops for the time you set after each sentence, then plays the next: time to repeat each sentence, or to say it aloud. Media and Search take theirs from "Media" in the <a href="/?tab=settings#set-line-pause-audio">Settings</a> tab, and Reading mode from Display. "Custom" stops where the book is silent, so it works for books indexed with "Find silences in the audio" on, in the <a href="/?tab=library#lib-silence-scan">Library</a> tab (about 1 to 4 minutes per 100 hours of audio).</p>
+
+        <h2>Saved and exports</h2>
+        <p>In the <a href="/?tab=saved">Saved</a> tab, "Favorites" lists the sentences you starred, each note under its sentence. "Edit" changes a note, and a sentence without one has "Add a note". You can choose the order (Newest first, Oldest first, By work, With notes first), and pick one work when your favorites come from two or more. "Select" lets you tick sentences and export only those.</p>
+        <p>"Export" in Favorites and Reading notes saves the whole list, or one item, as a file. "Export as text" writes .txt, .md or .html (no audio); "Export with audio" writes one HTML page with the audio inside, which plays without the internet (audiobook sentences have audio). For favorites, turning "Include where it's from" off leaves out each sentence's title and place. Nothing is downloaded: the file goes to the export folder (<code>Documents/Aobana/Exports</code> for the installed app, <code>exports</code> in the Aobana folder on a phone). "Open" in the notice opens it.</p>
 
         <p><b>Q</b> focuses and selects the visible search or filter field on Search, Media, Saved and Library. It is a quick way to start again.</p>
         <h2>Keyboard shortcuts</h2>
@@ -191,7 +225,7 @@ Custom folder/
 
         <h2 id="reibun">Anki add-on: Aobana Reibun</h2>
         <!--reibun-->
-        <p>Aobana Reibun (例文, "example sentences") is an Anki add-on that fills your cards with Japanese example sentences. With Aobana, it picks a sentence from your own subtitles, books, manga and Custom files, with its furigana, the title it comes from, the lines around it, and for manga the page's image. If Aobana is not running, the add-on starts it and stops it when done.</p>
+        <p>Aobana Reibun (例文, "example sentences") is an Anki add-on that fills your cards with Japanese example sentences. With Aobana, it picks a sentence from your own subtitles, books, manga, audiobooks and Custom files, with its furigana, the title it comes from, the lines around it, for manga the page's image, and for an audiobook the sentence's audio. If Aobana is not running, the add-on starts it and stops it when done.</p>
         <ul>
           <li><b>A whole deck at once</b>: "Tools → Aobana Reibun → Run" fills a deck, and the Browser fills the notes you select. When a field is already filled, you choose to skip it, replace it or add to it.</li>
           <li><b>One card while reviewing</b>: <span class="kbd-key">Ctrl+Shift+W</span> puts an Aobana sentence on the current card.</li>
@@ -279,23 +313,6 @@ Custom folder/
         a.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); a.click(); } };
       });
       document.addEventListener('click', e => { if (!nav.contains(e.target)) closeGuideToc(); });
-      // On a touch screen a jump leaves the browser's address bar shown, and it covers the page's
-      // last lines, which only a finger's scroll uncovers. Room below the last section lets it come
-      // to the top like the others, so all of it shows.
-      if (TOUCH_ONLY) {
-        const room = document.createElement('div');
-        room.setAttribute('aria-hidden', 'true');
-        body.append(room);
-        const last = heads[heads.length - 1];
-        const fit = () => {
-          room.style.height = '0px';
-          const section = room.getBoundingClientRect().top - last.getBoundingClientRect().top;
-          const margin = parseFloat(getComputedStyle(last).scrollMarginTop) || 0;
-          room.style.height = Math.max(0, Math.ceil(window.innerHeight - margin - section)) + 'px';
-        };
-        fit();
-        window.addEventListener('resize', fit);
-      }
       let ticking = false;
       window.addEventListener('scroll', () => {
         if (list.hidden || ticking) return;

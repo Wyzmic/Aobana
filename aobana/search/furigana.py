@@ -35,11 +35,12 @@ def _take_tagger():
     with _TAGGER_LOCK:
         if _TAGGER_MADE[0] < _TAGGER_MAX:
             from sudachipy import tokenizer
+            from aobana.utils import SudachiTokenizer
             if _TAGGER_DICT[0] is None:
                 from aobana.utils import sudachi_dictionary
                 _TAGGER_DICT[0] = sudachi_dictionary()
             _TAGGER_MADE[0] += 1
-            return _TAGGER_DICT[0].create(), tokenizer.Tokenizer.SplitMode.A
+            return SudachiTokenizer(_TAGGER_DICT[0].create()), tokenizer.Tokenizer.SplitMode.A
     return _TAGGER_POOL.get()
 
 
@@ -95,7 +96,7 @@ def get_ruby_lexicon():
         rows = []
         for media, db_path, table in _DB_PATHS:
             path = db_path()
-            if not os.path.exists(path):
+            if not paths.is_database(path):
                 continue
             conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
             check = _BUILD_ABORT
@@ -132,7 +133,7 @@ def _lexicon_tables():
         conns, complete, alone = {}, True, {}
         for media, db_path, _ in _DB_PATHS:
             path = db_path()
-            if not os.path.exists(path):
+            if not paths.is_database(path):
                 continue
             conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
             conns[media] = conn
@@ -303,7 +304,7 @@ def spaced_ruby_split(prev, base, furi, work):
 def iter_spaced_ruby_candidates():
     for media, db_path, table in _DB_PATHS:
         path = db_path()
-        if not os.path.exists(path):
+        if not paths.is_database(path):
             continue
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         try:
@@ -329,7 +330,7 @@ def calculate_display_length(line: str, media: str = 'subs') -> int:
     if not line: return 0
     if media == 'subs':
         line = normalize_subtitle_ruby(line, lookup=_sudachi_reading, prefixes=_native_prefixes)
-    processed = line if media == 'custom' else display_ruby_re(media).sub(r'\1\2', line)
+    processed = line if media in ('custom', 'audio') else display_ruby_re(media).sub(r'\1\2', line)
     processed = _DISPLAY_PUNCT_RE.sub('', processed)
     processed = _DISPLAY_NONWORD_RE.sub('', processed)
     return len(processed)
@@ -619,9 +620,9 @@ def drawn_ruby_re(media: str):
 
 
 def display_ruby_re(media: str):
-    if media == 'custom':
+    if media in ('custom', 'audio'):
         from aobana.utils import ruby_re_for
-        return ruby_re_for('custom')
+        return ruby_re_for(media)
     if media == 'epub':
         return _BOOK_DISPLAY_RUBY
     return BOOK_RUBY_RE if media == 'manga' else RUBY_RE
@@ -636,7 +637,7 @@ def token_base(w):
     return base.split('-')[0] if '-' in base else base
 
 
-def line_analysis(text: str, work: tuple = None) -> dict:
+def line_analysis(text: str, work: tuple = None, as_written: bool = False) -> dict:
     if not work or work[0] == 'subs':
         text = normalize_subtitle_ruby(text, lookup=_sudachi_reading, prefixes=_native_prefixes)
 
@@ -695,7 +696,8 @@ def line_analysis(text: str, work: tuple = None) -> dict:
     words_data = []
     idx = 0
     with tagger() as (tokenizer_obj, mode):
-        pieces = [tokenizer_obj.tokenize(piece, mode) for piece in sudachi_pieces(clean_text)]
+        tok = tokenizer_obj.as_written if as_written else tokenizer_obj
+        pieces = [tok.tokenize(piece, mode) for piece in sudachi_pieces(clean_text)]
     for token in (t for toks in pieces for t in toks):
         surface = token.surface()
         start = clean_text.find(surface, idx)
@@ -728,12 +730,12 @@ def line_analysis(text: str, work: tuple = None) -> dict:
     return {'clean_text': clean_text, 'shown_text': shown_text, 'ruby_spans': ruby_spans, 'words': words_data}
 
 
-def highlight_and_furigana(text: str, content_bases: list, q: str, mark: bool = True, bold: bool = False, base_groups: list = None, readings: list = None, work: tuple = None, reading_terms: tuple = None, mark_guessed: bool = False) -> str:
+def highlight_and_furigana(text: str, content_bases: list, q: str, mark: bool = True, bold: bool = False, base_groups: list = None, readings: list = None, work: tuple = None, reading_terms: tuple = None, mark_guessed: bool = False, as_written: bool = False) -> str:
     if not text: return text
     tag = "mark" if mark else "b"
     if bold: tag = "b"
 
-    analysis = line_analysis(text, work)
+    analysis = line_analysis(text, work, as_written)
     clean_text, ruby_spans, words_data = analysis['clean_text'], analysis['ruby_spans'], analysis['words']
     shown_text = analysis['shown_text']
 
@@ -808,6 +810,11 @@ def highlight_and_furigana(text: str, content_bases: list, q: str, mark: bool = 
                 for w in run:
                     w['is_match'] = True
                     w['hl'] = "main"
+
+    if (not as_written and not reading_terms and '～' in clean_text and not exact_matches
+            and not any(w['is_match'] for w in words_data)):
+        return highlight_and_furigana(text, content_bases, q, mark, bold, base_groups, readings, work,
+                                      reading_terms, mark_guessed, as_written=True)
 
     if reading_terms:
         from aobana.search.reading import Overlaps

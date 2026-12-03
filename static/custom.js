@@ -10,11 +10,12 @@
       head.after(loading, results);
       results.classList.add('media-reader', 'custom-reader');
       const key = 'aobana_custom:' + mediaUrl();
-      let saved = {};
-      try { saved = JSON.parse(sessionStorage.getItem(key) || '{}'); } catch (e) {}
+      let saved = readMediaEntry();
+      if (!saved) try { saved = JSON.parse(sessionStorage.getItem(key) || '{}'); } catch (e) {}
+      if (!saved || typeof saved !== 'object') saved = {};
       // Opened at a line: the file as it reads, no search or folds from an earlier visit
       if (at) saved = {};
-      // Opened by a click, not the browser's Back or Forward: the page without its search, at the top
+      // Opened by a click (a part of the path, a row, a tab), not ←, → or Back: the page without its search, at the top
       else if (saved.q && !keepsSearch()) saved = { ...saved, q: '', y: 0, top: null, loaded: 0 };
       const parts = path.split('/').filter(Boolean);
       const parent = file ? (PARAMS.get('custom_return') || path) : parts.slice(0, -1).join('/');
@@ -72,7 +73,9 @@
         const top = pages && (pages.start > 0 || pages.end < pages.total) ? topLine() : null;
         const exact = !!document.getElementById('custom-exact')?.checked, rubyOnly = !!document.getElementById('custom-ruby-only')?.checked;
         const reader = typeof rmCurrentRecipe === 'function' ? rmCurrentRecipe() : null;
-        try { sessionStorage.setItem(key, JSON.stringify({ q: input.value, mode, exact, rubyOnly, y: window.scrollY, top, open, shut, loaded: offset, sort: fileSort, reader })); } catch (e) {}
+        const page = { q: input.value, mode, exact, rubyOnly, y: window.scrollY, top, open, shut, loaded: offset, sort: fileSort, reader };
+        try { sessionStorage.setItem(key, JSON.stringify(page)); } catch (e) {}
+        saveMediaEntry(page);
         store.set(MEDIA_STATE, JSON.stringify({ url: mediaUrl(), open: [], y: window.scrollY }));
       };
       window.customSaveState = save;

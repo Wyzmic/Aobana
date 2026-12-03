@@ -259,7 +259,7 @@ def _write_json(path, data):
         json.dump(data, fh, ensure_ascii=False)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    paths.replace_file(tmp, path)
 
 
 def _read_sources():
@@ -322,13 +322,20 @@ def sources():
 
 
 def remove(sid):
+    return bool(remove_lists([sid]))
+
+
+def remove_lists(ids):
     with _LOCK:
-        path = os.path.join(_sources_dir(), sid + '.json')
-        if not _ID.fullmatch(sid or '') or not os.path.exists(path):
-            return False
-        os.remove(path)
-        rebuild()
-        return True
+        gone = []
+        for sid in ids:
+            path = os.path.join(_sources_dir(), (sid or '') + '.json')
+            if _ID.fullmatch(sid or '') and os.path.exists(path):
+                os.remove(path)
+                gone.append(sid)
+        if gone:
+            rebuild()
+        return gone
 
 
 def rebuild():

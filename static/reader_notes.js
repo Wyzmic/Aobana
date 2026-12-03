@@ -11,6 +11,7 @@ const rmNotesState = {
   workKey: '',
   notes: [],
   scope: 'part',
+  kind: 'memos',
   editingId: '',
   askingId: '',
   draftAnchor: null,
@@ -59,8 +60,7 @@ function rmExtractNodeText(node, includeFurigana) {
     if (n.hasAttribute && n.hasAttribute('data-rm-ui')) return;
     if (n.classList && (n.classList.contains('rm-sent-break') || n.classList.contains('rm-part-nav-end'))) return;
     if (n.classList && n.classList.contains('rm-sub-ts')) {
-      const p = rmGetPrefs();
-      if (!p.sub_timestamps) return;
+      if (!rmTimesShown(rmGetPrefs())) return;
       const ts = labelText(n).trim();
       if (ts) out.push(`[${ts}] `);
       return;
@@ -178,6 +178,7 @@ function rmCaptureNotesSelection() {
     }
   }
   anchor.quote = plain.replace(/\s+/g, ' ').slice(0, 400);
+  anchor.char_total = rmState.totalPlainChars || (rmState.part && rmState.part.char_count) || 0;
   rmNotesState.draftAnchor = anchor;
   rmNotesState.draftQuote = anchor.quote;
   rmNotesState.draftQuoteFuri = rmNotesState.selectedFuri.replace(/\s+/g, ' ').slice(0, 800);
@@ -197,6 +198,7 @@ function rmRefreshNotesDraftAnchor(clearSelection = false) {
     rmNotesState.draftQuoteFuri = '';
     return;
   }
+  anchor.char_total = rmState.totalPlainChars || (rmState.part && rmState.part.char_count) || 0;
   if (rmState.media === 'manga') {
     const txt = rmMangaPageOcrText(anchor.page || rmState.mangaPage).replace(/\s+/g, ' ').slice(0, 120);
     rmNotesState.draftQuote = txt;
@@ -226,11 +228,30 @@ function rmNoteShownQuote(note, includeFurigana = rmNotesState.copyFuri) {
   return (includeFurigana && note.quote_furi) || note.quote || '';
 }
 
+// A note with no text of its own is a quote saved alone; one with text is a memo, its quote shown in it.
+function rmNoteIsQuote(note) {
+  return !!note && !String(note.text || '').trim() && !!rmNoteShownQuote(note, false);
+}
+
+// 保存 needs text or a quote: the selection captured for a new note, or the quote an edited note has.
+function rmNotesCanSave(text) {
+  if (String(text || '').trim()) return true;
+  const editing = rmNotesState.editingId ? rmNotesState.notes.find(n => n.id === rmNotesState.editingId) : null;
+  if (editing) return !!rmNoteShownQuote(editing, false);
+  return !!(rmNotesState.draftSelected && rmNotesState.draftQuote);
+}
+
+function rmNotesSyncSaveBtn() {
+  const btn = document.getElementById('rm-notes-save');
+  const ta = document.getElementById('rm-notes-input');
+  if (btn) btn.disabled = !rmNotesCanSave(ta ? ta.value : '');
+}
+
 function rmUpdateNotesBtn() {
   const btn = document.getElementById('rm-notes-btn');
   if (!btn) return;
   const n = rmNotesState.notes.length;
-  btn.title = n > 0 ? `${t('rm_notes')} (${n})` : t('rm_notes');
+  btn.title = n > 0 ? countLabel(t('rm_notes'), n) : t('rm_notes');
 }
 
 async function rmLoadWorkNotes() {
@@ -253,12 +274,62 @@ async function rmLoadWorkNotes() {
   } catch (e) {}
 }
 
+// A captured quote keeps its own part and place; without one the place is the new part's
 function rmOnNotesPartChange() {
   const panel = document.getElementById('rm-notes-panel');
   if (panel && !panel.hidden) {
-    rmRefreshNotesDraftAnchor(true);
+    rmRefreshNotesDraftAnchor(false);
     rmRenderNotesPanel();
   }
+}
+
+// While the panel is open its place follows the reader (a page turned, a scroll, a new layout),
+// read again at most every 120 ms while it moves and once after it stops. A captured quote keeps
+// the place it was taken at and an edited note its own; their page is worked out again, as a new
+// layout can move it.
+let rmNotesFollowTimer = 0;
+function rmNotesFollowPlace() {
+  const panel = document.getElementById('rm-notes-panel');
+  if (!panel || panel.hidden || rmNotesFollowTimer) return;
+  rmNotesFollowTimer = setTimeout(() => {
+    rmNotesFollowTimer = 0;
+    if (panel.hidden || !rmState.part) return;
+    const editing = rmNotesState.editingId ? rmNotesState.notes.find(n => n.id === rmNotesState.editingId) : null;
+    if (!editing && !rmNotesState.draftSelected) rmRefreshNotesDraftAnchor(false);
+    const el = document.getElementById('rm-notes-anchor-text');
+    if (el) el.textContent = rmNotesPlaceText(editing || rmNotesState.draftAnchor);
+  }, 120);
+}
+
+// A manga strip moves its first page without a new footer page: any scroll outside the panel counts
+function rmNotesOnReaderScroll(e) {
+  const el = e.target;
+  if (el && el.closest && el.closest('#rm-notes-panel')) return;
+  rmNotesFollowPlace();
+}
+
+// The composer's place: a note in another part names that part
+function rmNotesPlaceText(anchor) {
+  if (!anchor) return '';
+  const curFile = rmState.part && rmState.part.file;
+  return rmFormatNoteLocation(anchor, !!anchor.file && anchor.file !== curFile);
+}
+
+// × on a captured quote drops it, and the selection on the page with it: the place is the reader's again
+function rmDropNotesQuote() {
+  rmClearStageSelection();
+  rmRefreshNotesDraftAnchor(true);
+  rmRenderNotesPanel();
+  const ta = document.getElementById('rm-notes-input');
+  if (ta && !rmPhoneLayout()) {
+    try { ta.focus({ preventScroll: true }); } catch (e) {}
+  }
+}
+
+function rmClearStageSelection() {
+  const sel = window.getSelection ? window.getSelection() : null;
+  const stage = document.getElementById('rm-stage');
+  if (sel && stage && sel.rangeCount && stage.contains(sel.getRangeAt(0).commonAncestorContainer)) sel.removeAllRanges();
 }
 
 function rmResetNotesOnClose() {
@@ -267,13 +338,16 @@ function rmResetNotesOnClose() {
   rmNotesState.draftSelected = false;
   rmNotesState.selectedPlain = '';
   rmNotesState.selectedFuri = '';
+  document.removeEventListener('scroll', rmNotesOnReaderScroll, { capture: true });
+  clearTimeout(rmNotesFollowTimer);
+  rmNotesFollowTimer = 0;
   rmUnbindNotesViewport();
 }
 
 function rmSyncNotesViewport() {
   const card = document.getElementById('rm-notes-card');
   if (!card) return;
-  if (window.innerWidth > 720 || !window.visualViewport) {
+  if (!rmPhoneLayout() || !window.visualViewport) {
     card.style.removeProperty('--rm-notes-max-h');
     return;
   }
@@ -312,14 +386,17 @@ function rmToggleNotes(force) {
     if (setp) setp.hidden = true;
     const bmMenu = document.getElementById('rm-bm-menu');
     if (bmMenu) bmMenu.hidden = true;
+    const searchp = document.getElementById('rm-search-panel');
+    if (searchp) searchp.hidden = true;
     rmSetTopbarHidden(false, 'overlay');
     if (rmNotesState.workKey !== rmNotesWorkKey()) rmLoadWorkNotes();
     if (!rmNotesState.editingId) rmRefreshNotesDraftAnchor(false);
+    document.addEventListener('scroll', rmNotesOnReaderScroll, { capture: true, passive: true });
     rmBindNotesViewport();
     rmSyncNotesViewport();
     rmRenderNotesPanel();
     const ta = document.getElementById('rm-notes-input');
-    if (ta && window.innerWidth > 720) {
+    if (ta && !rmPhoneLayout()) {
       try { ta.focus({ preventScroll: true }); } catch (e) {}
     }
   } else {
@@ -327,6 +404,7 @@ function rmToggleNotes(force) {
     rmNotesState.draftSelected = false;
     rmNotesState.selectedPlain = '';
     rmNotesState.selectedFuri = '';
+    document.removeEventListener('scroll', rmNotesOnReaderScroll, { capture: true });
     rmUnbindNotesViewport();
     rmResetTopbarForMode();
     rmFocusStage();
@@ -368,6 +446,16 @@ function rmSetNotesScope(scope) {
   rmRenderNotesPanel();
 }
 
+// The second switch, beside 現在 / 全体 and working with it: the memos, or the quotes saved alone
+function rmNotesOfKind(list, kind) {
+  return kind === 'quotes' ? list.filter(rmNoteIsQuote) : list.filter(n => !rmNoteIsQuote(n));
+}
+
+function rmSetNotesKind(kind) {
+  rmNotesState.kind = kind === 'quotes' ? 'quotes' : 'memos';
+  rmRenderNotesPanel();
+}
+
 // The two copy settings are one for every medium: the Notes panel, the 保存 tab and Settings share them
 function rmSetCopyPref(key, on) {
   const md = key === 'markdown';
@@ -379,8 +467,6 @@ function rmSetCopyPref(key, on) {
   if (savedPane && savedPane._groups && typeof renderSavedNotes === 'function') renderSavedNotes();
   if (typeof renderNotesCopySettings === 'function') renderNotesCopySettings();
 }
-
-function rmSetCopyFuri(on) { rmSetCopyPref('furigana', on); }
 
 // The On / Off rows for the copy settings; withFuri is false where the text has no furigana to copy
 function rmNotesCopyRowsHtml(withFuri = true) {
@@ -412,56 +498,68 @@ function rmRenderNotesPanel() {
   const curFile = rmState.part && rmState.part.file;
   const partNotes = curFile ? rmNotesState.notes.filter(n => n.file === curFile) : [];
   const workNotes = rmNotesState.notes;
-  const shown = rmNotesForScope(rmNotesState.scope);
+  const kind = rmNotesState.kind;
+  const inScope = rmNotesForScope(rmNotesState.scope);
+  const shown = rmNotesOfKind(inScope, kind);
+  // Each switch counts what its button would show with the other switch as it is
+  const kindBtn = (k, label) => `<button type="button" class="seg-btn ${kind === k ? 'active' : ''}" onclick="rmSetNotesKind('${k}')">${esc(countLabel(t(label), rmNotesOfKind(inScope, k).length))}</button>`;
+  const emptyKey = rmNotesState.scope === 'work'
+    ? (kind === 'quotes' ? 'rm_notes_empty_work_quotes' : 'rm_notes_empty_work')
+    : (kind === 'quotes' ? 'rm_notes_empty_part_quotes' : 'rm_notes_empty_part');
   const editing = rmNotesState.editingId ? workNotes.find(n => n.id === rmNotesState.editingId) : null;
   const anchor = editing || rmNotesState.draftAnchor;
   const quoteDisp = editing
     ? rmNoteShownQuote(editing)
     : (rmNotesState.draftSelected ? ((rmNotesState.copyFuri && rmNotesState.draftQuoteFuri) || rmNotesState.draftQuote || '') : '');
-  const anchorMeta = anchor ? rmFormatNoteLocation(anchor, false) : '';
+  const anchorMeta = rmNotesPlaceText(anchor);
   const taValue = editing && !prevDraftText ? (editing.text || '') : prevDraftText;
 
   card.innerHTML = `
     <div class="rm-drawer-head">
-      <span>${esc(t('rm_notes'))}${workNotes.length ? ` (${fmt(workNotes.length)})` : ''}</span>
+      <span>${esc(workNotes.length ? countLabel(t('rm_notes'), workNotes.length) : t('rm_notes'))}</span>
       <button type="button" class="sq-btn" onclick="rmToggleNotes(false)" aria-label="${esc(t('close'))}">✕</button>
     </div>
     <div class="rm-notes-body">
     <div class="rm-notes-copybar">
+      ${rmNotesCopyRowsHtml(!isManga || rmMangaTextOnly(rmState.part))}
       <div class="rm-notes-copy-btns">
-        <button type="button" class="btn" onclick="rmCopyNotes(false)">${esc(t('rm_notes_copy_notes'))}</button>
-        <button type="button" class="btn" onclick="rmCopyNotes(true)" ${shown.some(n => rmNoteShownQuote(n)) ? '' : 'disabled'}>${esc(t('rm_notes_copy_notes_quotes'))}</button>
+        <button type="button" class="btn" onclick="rmCopyNotes('${kind}')" ${shown.length ? '' : 'disabled'}>${esc(t(kind === 'quotes' ? 'rm_notes_copy_quotes' : 'rm_notes_copy_notes'))}</button>
+        <button type="button" class="btn" onclick="rmCopyNotes('all')" ${inScope.length ? '' : 'disabled'}>${esc(t('rm_notes_copy_notes_quotes'))}</button>
         <button type="button" class="btn" onclick="rmCopyFullChapter()">${esc(t('rm_notes_copy_chapter'))}</button>
         <button type="button" class="btn" onclick="rmCopyCurrentPageOrArea()">${esc(pageOrAreaLabel)}</button>
       </div>
-      ${rmNotesCopyRowsHtml(!isManga || rmMangaTextOnly(rmState.part))}
     </div>
     <div class="rm-notes-composer">
       <div class="rm-notes-anchor-bar">
         <div class="rm-notes-anchor-meta">
-          <span>${esc(anchorMeta)}</span>
+          <span id="rm-notes-anchor-text">${esc(anchorMeta)}</span>
           ${!editing && rmNotesState.draftSelected ? `<span class="rm-notes-tag">${esc(t('rm_notes_selected_tag'))}</span>` : ''}
         </div>
-        ${!editing ? `<button type="button" class="btn" style="height:24px;padding:0 7px;font-size:0.9em;" onclick="rmRefreshNotesDraftAnchor(true); rmRenderNotesPanel()">${esc(t('rm_notes_refresh_pos'))}</button>` : ''}
       </div>
-      ${quoteDisp ? `<div class="rm-notes-quote-preview">${esc(quoteDisp)}</div>` : ''}
-      <textarea id="rm-notes-input" class="rm-notes-textarea" placeholder="${esc(t('rm_notes_placeholder'))}" oninput="rmAutoGrowTextarea(this)" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault();rmSaveNote();}">${esc(taValue)}</textarea>
+      ${quoteDisp ? `<div class="rm-notes-quote-row">
+        <div class="rm-notes-quote-preview">${esc(quoteDisp)}</div>
+        ${!editing && rmNotesState.draftSelected ? `<button type="button" class="icon-btn rm-notes-quote-x" onclick="rmDropNotesQuote()" aria-label="${esc(t('rm_notes_quote_drop'))}"><span>×</span></button>` : ''}
+      </div>` : ''}
+      <textarea id="rm-notes-input" class="rm-notes-textarea" placeholder="${esc(t('rm_notes_placeholder'))}" oninput="rmAutoGrowTextarea(this); rmNotesSyncSaveBtn()" onkeydown="if(!event.isComposing&&event.keyCode!==229&&(event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault();rmSaveNote();}">${esc(taValue)}</textarea>
       <div class="rm-notes-comp-actions">
         ${editing ? `<button type="button" class="btn" onclick="rmCancelEditNote()">${esc(t('rm_notes_cancel'))}</button>` : ''}
-        <button type="button" class="btn primary" onclick="rmSaveNote()">${esc(editing ? t('rm_notes_update') : t('rm_notes_save'))}</button>
+        <button type="button" class="btn primary" id="rm-notes-save" onclick="rmSaveNote()" ${rmNotesCanSave(taValue) ? '' : 'disabled'}>${esc(editing ? t('rm_notes_update') : t('rm_notes_save'))}</button>
       </div>
     </div>
     <div class="rm-notes-list-head">
       <div class="seg seg-fit">
-        <button type="button" class="seg-btn ${rmNotesState.scope === 'part' ? 'active' : ''}" onclick="rmSetNotesScope('part')">${esc(t('rm_notes_scope_part'))} (${fmt(partNotes.length)})</button>
-        <button type="button" class="seg-btn ${rmNotesState.scope === 'work' ? 'active' : ''}" onclick="rmSetNotesScope('work')">${esc(t('rm_notes_scope_work'))} (${fmt(workNotes.length)})</button>
+        <button type="button" class="seg-btn ${rmNotesState.scope === 'part' ? 'active' : ''}" onclick="rmSetNotesScope('part')">${esc(countLabel(t('rm_notes_scope_part'), rmNotesOfKind(partNotes, kind).length))}</button>
+        <button type="button" class="seg-btn ${rmNotesState.scope === 'work' ? 'active' : ''}" onclick="rmSetNotesScope('work')">${esc(countLabel(t('rm_notes_scope_work'), rmNotesOfKind(workNotes, kind).length))}</button>
+      </div>
+      <div class="seg seg-fit rm-notes-kind-seg">
+        ${kindBtn('memos', 'rm_notes_kind_memos')}${kindBtn('quotes', 'rm_notes_kind_quotes')}
       </div>
     </div>
     <div class="rm-notes-list">
       ${shown.length ? shown.map(n => {
         const q = rmNoteShownQuote(n);
         const place = rmFormatNoteLocation(n, rmNotesState.scope === 'work');
-        return `<div class="rm-note-item" data-note-id="${esc(n.id)}">
+        return `<div class="rm-note-item${rmNoteIsQuote(n) ? ' is-quote' : ''}" data-note-id="${esc(n.id)}">
           <div class="rm-note-item-head">
             <button type="button" class="rm-note-place" onclick="rmJumpToNote('${esc(n.id)}')">${esc(place)}</button>
             <div class="rm-note-item-actions"${rmNotesState.askingId === n.id ? ' data-asking="1"' : ''}>
@@ -474,9 +572,9 @@ function rmRenderNotesPanel() {
             </div>
           </div>
           ${q ? `<div class="rm-note-item-quote">${esc(q)}</div>` : ''}
-          <div class="rm-note-item-body">${esc(n.text || '')}</div>
+          ${n.text ? `<div class="rm-note-item-body">${esc(n.text)}</div>` : ''}
         </div>`;
-      }).join('') : `<div class="rm-notes-empty">${esc(rmNotesState.scope === 'work' ? t('rm_notes_empty_work') : t('rm_notes_empty_part', { unit: t('rm_unit_' + rmState.media) }))}</div>`}
+      }).join('') : `<div class="rm-notes-empty">${esc(t(emptyKey, { unit: t('rm_unit_' + rmState.media) }))}</div>`}
     </div>
     </div>`;
 
@@ -486,7 +584,8 @@ function rmRenderNotesPanel() {
 }
 
 // A note's box grows with what is written, so no text hides behind a small inner scrollbar.
-// While the end is typed it stays in view in the panel or page that scrolls around it.
+// While the end is typed it stays in view in the panel or page that scrolls around it, with the
+// Save button under it.
 function rmAutoGrowTextarea(el, follow = true) {
   if (!el) return;
   el.style.height = 'auto';
@@ -494,7 +593,8 @@ function rmAutoGrowTextarea(el, follow = true) {
   if (!follow || document.activeElement !== el || el.selectionEnd < el.value.length) return;
   const box = el.closest('.rm-notes-body');
   if (!box) return;
-  const over = el.getBoundingClientRect().bottom - box.getBoundingClientRect().bottom + 8;
+  const actions = el.nextElementSibling?.classList.contains('rm-notes-comp-actions') ? el.nextElementSibling : el;
+  const over = actions.getBoundingClientRect().bottom - box.getBoundingClientRect().bottom + 8;
   if (over > 0) box.scrollTop += over;
 }
 
@@ -504,7 +604,7 @@ async function rmSaveNote() {
   const ta = document.getElementById('rm-notes-input');
   if (!ta || !rmState.part) return;
   const text = ta.value.trim();
-  if (!text) return;
+  if (!rmNotesCanSave(text)) return;
   const wk = rmNotesWorkKey();
   const editing = rmNotesState.editingId ? rmNotesState.notes.find(n => n.id === rmNotesState.editingId) : null;
   let notePayload;
@@ -513,14 +613,16 @@ async function rmSaveNote() {
   } else {
     if (!rmNotesState.draftAnchor) rmRefreshNotesDraftAnchor(false);
     const a = rmNotesState.draftAnchor || rmReadAnchor() || {};
-    const curItem = rmState.files[rmState.partIndex] || {};
+    // A quote captured before the reader moved to another part stays with its own part
+    const file = a.file || rmState.part.file;
+    const item = rmState.files.find(f => f.file === file) || rmState.files[rmState.partIndex] || {};
     notePayload = {
-      file: rmState.part.file,
-      part_title: rmNotesShortTitle(rmState.part.file, curItem.title || rmState.part.file),
+      file,
+      part_title: rmNotesShortTitle(file, item.title || file),
       text,
       anchor_v: 1,
       char_offset: a.char_offset || 0,
-      char_total: rmState.totalPlainChars || rmState.part.char_count || 0,
+      char_total: a.char_total || rmState.totalPlainChars || rmState.part.char_count || 0,
       sec_index: a.sec_index || 0,
       scroll_ratio: a.scroll_ratio || 0,
       page: a.page || (rmState.media === 'manga' ? rmState.mangaPage : (rmState.pageIndex + 1)),
@@ -542,8 +644,13 @@ async function rmSaveNote() {
     if (res && Array.isArray(res.notes)) {
       rmNotesState.notes = res.notes;
       rmNotesState.editingId = '';
+      // A new note turns the list to its kind, so it shows: a quote saved alone to 引用, a memo to メモ;
+      // an edit leaves the list where it is, as 保存 does
+      if (res.note && !editing) rmNotesState.kind = rmNoteIsQuote(res.note) ? 'quotes' : 'memos';
       ta.value = '';
-      rmRefreshNotesDraftAnchor(true);
+      // A new note uses its quote up; an edit leaves a quote captured meanwhile for the next one
+      if (!editing) rmClearStageSelection();
+      rmRefreshNotesDraftAnchor(!editing);
       rmUpdateNotesBtn();
       rmRenderNotesPanel();
       rmToast(t('rm_notes_saved'));
@@ -579,6 +686,7 @@ function rmCancelEditNote() {
   rmNotesState.editingId = '';
   const ta = document.getElementById('rm-notes-input');
   if (ta) ta.value = '';
+  rmRefreshNotesDraftAnchor(false);
   rmRenderNotesPanel();
 }
 
@@ -600,7 +708,7 @@ async function rmDeleteNote(id) {
       headers: { 'Content-Type': 'application/json', ...API_HEADERS },
       body: JSON.stringify({ media: rmState.media, folder: rmState.folder, id }),
     });
-    if (!r.ok) { rmToast(t('error')); return; }
+    if (!r.ok) { rmToast(t('error')); checkFileBusy(r); return; }
     const data = await r.json();
     if (rmNotesWorkKey() !== wk) return;
     if (Array.isArray(data.notes)) {
@@ -677,9 +785,14 @@ function rmFormatNotes(notes, includeFurigana, multiPart, withQuotes = true, ctx
   const name = LANG === 'ja' ? `『${work}』` : work;
   const title = multiPart ? name : `${name} — ${curTitle}`;
   const lines = [markdown ? `# ${title}` : title];
-  notes.forEach((n, i) => {
+  // Memos and quotes saved alone are numbered apart; without quotes a quote saved alone has nothing to copy
+  const shown = notes.filter(n => withQuotes || !rmNoteIsQuote(n));
+  if (!shown.length) return '';
+  const count = { memo: 0, quote: 0 };
+  shown.forEach((n, i) => {
     const loc = ctx ? ctx.place(n) : rmFormatNoteLocation(n, multiPart);
-    const label = LANG === 'ja' ? `メモ ${i + 1}（${loc}）` : `Note ${i + 1} (${loc})`;
+    const kind = rmNoteIsQuote(n) ? 'quote' : 'memo';
+    const label = t(kind === 'quote' ? 'rm_notes_copy_quote_label' : 'rm_notes_copy_memo_label', { n: String(++count[kind]), place: loc });
     if (i) lines.push('');
     lines.push(markdown ? `## ${label}` : label);
     const q = withQuotes ? rmNoteShownQuote(n, includeFurigana) : '';
@@ -689,9 +802,12 @@ function rmFormatNotes(notes, includeFurigana, multiPart, withQuotes = true, ctx
   return lines.join('\n').trim();
 }
 
-function rmCopyNotes(withQuotes) {
-  const list = rmNotesForScope(rmNotesState.scope);
-  const md = rmFormatNotes(list, rmNotesState.copyFuri, rmNotesState.scope === 'work', !!withQuotes);
+// what: 'memos' (their text), 'quotes' (the quotes saved alone), or 'all' (memos with their quotes,
+// and the quotes, whichever switch is on); 現在 / 全体 chooses where from
+function rmCopyNotes(what) {
+  const inScope = rmNotesForScope(rmNotesState.scope);
+  const list = what === 'all' ? inScope : rmNotesOfKind(inScope, what);
+  const md = rmFormatNotes(list, rmNotesState.copyFuri, rmNotesState.scope === 'work', what !== 'memos');
   return rmCopyTextToClipboard(md);
 }
 
@@ -780,7 +896,7 @@ function rmGetVisiblePaginatedText(root, scroller, includeFurigana) {
     if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'SVG' || tag === 'RT' || tag === 'RP') return;
     if (n.classList && (n.classList.contains('rm-sent-break') || n.classList.contains('rm-part-nav-end'))) return;
     if (n.classList && n.classList.contains('rm-sub-ts')) {
-      if (!rmGetPrefs().sub_timestamps) return;
+      if (!rmTimesShown(rmGetPrefs())) return;
       if (rectVis(n.getBoundingClientRect())) {
         const ts = labelText(n).trim();
         if (ts) out.push(`[${ts}] `);

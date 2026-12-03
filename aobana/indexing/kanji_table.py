@@ -42,7 +42,9 @@ def ready(conn, table):
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (name(table),)).fetchone() is None:
             return False
         return _top(conn, table) == _top(conn, name(table))
-    except sqlite3.Error:
+    except sqlite3.Error as error:
+        from aobana.utils import reraise_interrupted
+        reraise_interrupted(error)
         return False
 
 

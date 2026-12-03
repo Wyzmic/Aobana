@@ -1,9 +1,13 @@
 // Aobana's page for a tab that loads while Aobana is not running (app.js registers it, app.py
 // serves it at /sw.js so it covers every page). The browser's own error page never loads again by
 // itself: a phone's browser shows it for a tab it reopens after Termux was closed, and the next
-// start then showed that error page instead of Aobana. This page asks once a second while it is on
-// screen and loads the address again as soon as Aobana answers. Only a page load that fails is
-// answered here; nothing is kept, so a new version of Aobana is never served from a cache.
+// start then showed that error page instead of Aobana. This page asks every 0.2 s while it is on
+// screen and loads the address again as soon as Aobana answers: a start waits 1.5 s for an open tab
+// to answer before it opens another (launcher.py KEPT_TAB_WAIT), so asking once a second could miss
+// it. Only a page load that fails is answered here; nothing is kept, so a new version of Aobana is
+// never served from a cache. No navigation preload: when a preloaded load fails, Firefox for Android
+// shows its own error page and never takes this worker's answer. A worker that turned preload on is
+// replaced by this one, which turns it off.
 const TEXT = {
   ja: ['Aobana は起動していません', 'Aobana を起動すると、このページを読み込みます。'],
   en: ['Aobana is not running', 'When you start Aobana, this page loads by itself.'],
@@ -47,7 +51,7 @@ ask();
 self.addEventListener('install', () => self.skipWaiting());
 
 self.addEventListener('activate', e => e.waitUntil((async () => {
-  if (self.registration.navigationPreload) await self.registration.navigationPreload.enable();
+  if (self.registration.navigationPreload) await self.registration.navigationPreload.disable();
   await self.clients.claim();
 })()));
 
@@ -55,7 +59,7 @@ self.addEventListener('fetch', e => {
   if (e.request.mode !== 'navigate') return;
   e.respondWith((async () => {
     try {
-      return (await e.preloadResponse) || await fetch(e.request);
+      return await fetch(e.request);
     } catch (err) {
       return new Response(page(), { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } });
     }

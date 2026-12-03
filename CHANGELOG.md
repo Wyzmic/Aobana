@@ -1,5 +1,127 @@
 # Changelog
 
+## 3.2: Audiobooks, notes on favorites and exports, and Reading mode from a result
+
+### Enhancements
+
+- **Audiobooks.** Aobana reads audiobooks as a fifth media, beside subtitles, books, manga and Custom. A subtitle timed to an audiobook (`.srt`) is searched sentence by sentence, and with its audio file (`.m4b`, `.mp3` and others) **▶** plays a result from that sentence, then the next. An audiobook also reads in Reading mode, chapter by chapter, with its audio. Audiobooks are off until turned on in the **Settings** tab.
+- **Notes on favorites, and exports.** **★** opens a box where a note can go with the sentence, and **Saved** shows each note under its sentence. **Export** saves favorites and reading notes as `.txt`, `.md` or `.html`, or as one page that plays each sentence's audio offline.
+- **Reading mode from a result.** **Open in Reading mode**, beside **Open in Media** on a result, opens the work at that sentence, and **Back** returns to the search. In Reading mode, **Search this work** (**Q**, or **Ctrl+F**; **⌘F** on a Mac) lists every sentence of the work that has a word, in the work's order, and goes to the one you choose.
+
+**Audiobooks**
+
+- An audiobook's audio is the audio file of the same name, beside its subtitle or anywhere in the audiobooks folders, or the only audio file beside the only subtitle in a folder. **Settings → Media → Audiobooks** has **Subtitles folders**, and **Audio folders** for audio kept apart. A subtitle without its audio is searched too, with no **▶**.
+- Each result is a whole sentence, under its book, volume, chapter and time. A quote the subtitle split at a pause is one sentence, and a quote whose timing starts late starts at its first word or cry.
+- The volumes of a series are one title, in the order of their number and part (上 before 下), and chapters are the audio file's own. Where the file gives every chapter the next one's title, each title is put back in its place.
+- Every audiobook plays at the same loudness, measured once from its spoken sentences when it is indexed.
+- Lines are tidied as the book's text: no space after 。、？！ or a closing bracket, `?` and `!` beside Japanese are full-width, and runs of dots or dashes are written `…` and `――`, as subtitles write them. A search is tidied the same way.
+- Lines transcribed from the audio rather than taken from the book carry **＊**. A switch in **Settings → Media → Audiobooks** leaves them out of search results.
+- **Only lines with audio** (**♪**), beside the search box, keeps only the audiobook sentences whose audio file is there.
+- The player's bar has **Previous line**, **Next line**, **Speed**, **Volume**, **Follow text** and **Repeat**, and with **Autoplay** a result plays on into the next. While audio plays, ← and → step a sentence and Space plays and pauses. The card playing is marked and stays in view, and a phone's lock screen and a headset's buttons control the player.
+- **Copy audio** on a sentence copies a link to its clip; pasted into Anki, the card gets the audio.
+- **Quit Aobana** stops the audio, and **Quit and keep tabs** lets it play on.
+- In Reading mode each sentence has **▶**, which plays on to the end of the chapter, and **Play from here to the end** plays on through every chapter and volume. **Sentence timestamps**, off by default, show each sentence's time. Audiobooks have their own display settings.
+- **Pause between sentences**: **Default** plays the audio as it is, and **Custom** waits the time set, 0 to 10 s, after each sentence before the next. It is set for **Search** and **Media**, and apart for Reading mode. **Custom** pauses only where the audio is silent, so no word is cut.
+- **Find silences in the audio**, on the audiobooks card of the **Library** tab and on by default, finds where each book is silent during **Index library**, so that **Custom** can pause there. It reads each book's audio once: about 1 to 4 minutes per 100 hours of audio. Until a book's silences are found, **Custom** is grayed, with the reason.
+- **Check library** lists audiobook subtitles kept with the shows' subtitles. **Move to Audiobooks** moves them with their audio, **Move back** undoes it, and **Keep as shows** leaves them.
+- The first-run setup has an **Audiobooks** switch, and **Index library**'s estimate counts audiobooks: how many, the database's size and the time.
+- **Easiest** and **Hardest** in **Media** sort audiobooks with the rest, by the share of their words you know.
+- Copying audio, the even loudness, the silences, a quote's start and exports with audio need ffmpeg installed. Playing does not.
+- Aobana Reibun reads audiobook sentences only where its **Audiobooks** box is ticked. Aobana Reibun 1.9, which has no such box, gets none.
+
+**Saved**
+
+- In the note box, Enter starts a new line, and **Save**, Shift+Enter or Ctrl+Enter (⌘+Enter on a Mac) saves. Removing **★** from a sentence with a note asks first. In **Favorites**, each note has **Edit**, and a favorite without one has **Add a note**.
+- **Favorites** has an order menu (**Newest first**, **Oldest first**, **By work**, **With notes first**), a menu of works when the favorites come from more than one, and **Select** to tick favorites for an export.
+- **Export** is on each list, on each favorite and note, and on each work in **Reading notes**. **Include where it's from**, when off, leaves out each sentence's title and place. The files go to `Documents/Aobana/Exports` (on a phone, `exports` in the Aobana folder), and a notice opens the file or its folder.
+- The favorites file keeps the notes. An import takes the newer note for a sentence already saved.
+- Reading mode's **Notes** saves a quote without a memo, and the panel and **Reading notes** list notes and quotes apart.
+
+**Reading mode**
+
+- **Side margin** and **Top and bottom margin**, from 0 to 72 px, and **Content width (scroll)** and **Content height (scroll)** apart. A width or height of 10% now gives the text that size.
+- **Paragraph spacing** (books and Custom), **Subtitle line spacing**, and **Card spacing** for manga shown as text, from 0 to 1 line.
+- In vertical subtitles, Custom files and manga shown as text, one or two half-width digits, or `!` and `?`, sit side by side in one character's space, and longer numbers and capital abbreviations (`2010`, `NHK`) stand upright. A book shown from its own file keeps that file's layout.
+- A paragraph's indent is no longer selected or copied.
+- **Quit, and open here next time**, the power button at the top of **Display**, quits Aobana, and the next start opens Reading mode where it was.
+- Manga shown as text has a font list, and the keys of books: ← and → turn the page in vertical text, and A and D move in scroll view.
+- With text selected, the first click or tap at a page edge clears the selection, and the mouse wheel or a swipe turns no page.
+- **Search this work** has **Exact** and **Ruby only**, as Search does.
+- With a mouse, Yomitan reads the chapter titles and volume names in **Contents**. On a touch screen a tap opens the chapter, with no lookup.
+- The top bar's previous and next chapter arrows made room for **Search this work**. **Contents**, the buttons at a part's end, and [ and ] still move between parts.
+- On a phone, page view waits for the browser's address bar to settle before it lays out the page.
+
+**Search and Media**
+
+- A one-word search that matches many lines shows its first page sooner: の, which matches 2.6 million lines, in 1.3 s, and a later page in 0.03 s. Switching between **Recommended**, **Shortest** and **Longest** reads no line again.
+- **Go to this sentence**, on each line of **Content** results in **Media**, opens the line on its own page.
+- **★** is on **Search** cards only: the lines in the **Media** tab no longer have one.
+- An Anki list of known words replaces the other Anki lists of the same decks and note types, and any list whose cards it all counts. The notice says which.
+
+**The app**
+
+- **Settings → Media** shows each media in its own frame, with its folders and settings.
+- The keyboard's focus ring is in the accent color.
+- The Guide has sections on Reading mode and on **Saved** and exports.
+- The menu and furigana buttons have a name for screen readers.
+- On a phone, **Settings** leaves out **Hide top bar (hover top)**, which needs a mouse.
+- The terminal shows fewer lines: no burst of update checks at start, and nothing after quitting.
+
+### Bug Fixes
+
+- A word written with ～ (as Windows types it) and with 〜 (as a Mac types it) gave different results: う～ん and う〜ん were read as different words. Both are now one word in every search, with no re-index: a library indexed before also finds the lines it read the other way.
+- With a title chosen in **Search** and **Subs**, **Books** or **Manga** selected, a new search showed **Something went wrong.** It now shows the results.
+- A search stopped by a newer one could leave every later search slower until Aobana restarted. It no longer does.
+- A common word sorted **Chronological** started over after 5 s. It now runs to the end: の in **All** takes 9 to 12 s, where it took 10 to 16 s.
+- **About … left** under a long search could say a minute for a search of 9 s, and on a phone it could say nothing was left for the last 6 s. It now follows the speed this computer or phone took in its earlier searches, and shows nothing until it can tell. A long search it can't time yet, such as た on a phone, shows how much of it is done, then **Sorting the results...**. **Almost done** also stayed until a long search or index run ended; after 2 s it now says **Taking a little longer...**.
+- The **Media** tab's first count could say about 15 s for a count of 0.2 s, and the count for **Easiest** and **Hardest** jumped to 24 s with 4 s left. Both are now close to the real time.
+- A damaged or empty database made searches show **Something went wrong.** and stopped **Index library** every time. It now reads as no index, and **Index library** builds a new one, keeping the damaged file under another name.
+- On a phone with Aobana in shared storage, **Index library** stopped at once with "Another index writer owns this database." and then did nothing. It now runs. A folder that cannot lock files says so in the run log.
+- A title list put 下 before 上 and 後編 before 前編. They now come in order.
+- Opening a title in **Media** during **Index library** showed it empty after a while. It now says that indexing is running.
+- A **Media** page for a title not in the library, from an old link or a title removed since, was empty. It now says that the title is not in the library.
+- With only manga on, in one folder, the first **Index library** asked **Check the library before indexing?**, and **Check first** then started nothing. It now indexes at once.
+- When most of a Custom folder's files were missing at once, **Index library** kept them, as it should, but their Markdown pages showed their file names in place of their titles until the files came back. They now keep their titles.
+- **Back**, **Forward** and the path's ← and → in **Media** could bring a page back without its search. They now bring it back as you left it, with its search, results and scroll.
+- Two open tabs could drop each other's **★**. A **★** or a note in one tab now shows in the others.
+- On a phone with the keyboard open, the first tap on a button beside a text field only closed the keyboard. One tap now does what the button does.
+- On a phone, tapping a recent search under the search box, or a part's title on a **Media** page, also started a Yomitan lookup. It now only runs the search or opens the part.
+- On a phone, a tapped button stayed lit until the next tap somewhere else. It no longer does.
+- In Firefox, leaving a page while it loaded (a tab, a link, **Back** or a reload) showed **Something went wrong.** for a moment. The page now waits for the next one.
+- After a click on a button, a key that picks another result or turns a page left the focus ring on that button, and Enter pressed it again. The ring now goes, and Enter opens the result picked.
+- **Back** to a search opened the context of the card pressed, open or not, and closed the others. It now opens exactly the contexts that were open, with the card at the same height and no other page flashing first.
+- In **Media**, narrowing the window could show the search row pinned at the top on two lines, or flicker between one and two. What does not fit is now left out at once.
+- In a narrow window, **Exact** and **Ruby only** in **Media** moved to the left when they went under the search box. They now keep the right end, as the sort does.
+- Moving the databases to another folder left empty folders behind. It no longer does.
+- In **Library**, **Use recommended** under **Workers** left the number saved before in the box until the page was reloaded. The box now shows the recommended number at once.
+- On Windows, the installer's last page named the databases' folder as the one that keeps the settings. It now names `%LOCALAPPDATA%\Aobana`.
+- A tab kept by **Quit and keep tabs** went on asking Aobana five times a second after it was back. It stops now.
+- A window opened at a narrow width could name fewer tabs in the top bar than fit. The top bar now names the same tabs however the window came to its width.
+- On a phone, a tab loaded while Aobana was stopped showed Firefox's own error page until **Try Again**. It now shows **Aobana is not running** and loads by itself once Aobana starts.
+- A save while another program held the file showed an error page. It now says to close that program and try again; on Windows the save first retries for a moment.
+- On Windows, a search or an index run with a character the console cannot print could fail. It no longer does.
+- On Linux, Aobana started from the menu with no display exited at once. It now runs.
+- A file named as a manga page could run a script as Aobana's own page: an `.html`, or an SVG. A manga page now opens only as an image, and an SVG loads nothing from another server.
+- In Reading mode, resizing the window could move the place back by thousands of characters. It now keeps the place.
+- In page view, Reading mode's percentage at the bottom fell back on a page that is only a picture: 100% at the end of the text, then 50% on the picture after it. It now keeps the share of the text read.
+- Reading mode opened from a folder inside a Custom work saved its place apart, so the work could have two **Continue reading** rows. It now keeps one.
+- Code in a vertical book ran past the bottom of the page and over the next page's text. It is now a box drawn across, cut between lines so that each part fits a page.
+- A book whose converter left Markdown in a code box showed raw `##` and `**`. Such a box now shows as text, with its headings, bold and lists.
+- A window 720 px wide or less on a computer switched Reading mode to the phone layout. Only a phone's touch screen does now.
+- **Line height** also pushed subtitles apart, and the cards of manga shown as text. It now spaces only the lines of one subtitle, and **Subtitle line spacing** and **Card spacing** space two.
+- In vertical text, a subtitle's timestamp ran into its text. It now keeps a gap.
+- In vertical text, the blank lines between a Custom file's verses were narrower than in horizontal text. They are now half a line in both.
+- With an accent color, the line a jump lands on stayed lit, then went dark at once. It now fades out, sits in the middle of the page below the top bar, and lights again on a second jump to it.
+- With **Scroll to turn page** on, the mouse wheel did not turn manga pages. It now does.
+- A book's own styles could override the margins and **Font weight**. They no longer do.
+- An installed Japanese font whose name macOS cannot read was missing from Reading mode's font list. It is now listed, and draws the text.
+- Reading mode's **Notes** hid **Save** while a long note was typed. It now stays in view.
+- In Reading mode's **Notes**, Ctrl+Enter pressed while a Japanese input method was still converting saved the note half-typed. It no longer saves until the text is entered.
+- On a phone, **Always show** in **Settings → Reading mode** read "Always sh…". Each button is now as wide as its label.
+- On a phone, the Guide left a large empty space below its last section. It no longer does.
+- On a phone, a dialog such as the Welcome card could run past the bottom of the screen and hide its buttons. It now fits the screen.
+- On a phone, the **Filter by title or author** sheet had a line along its sides and bottom too. It now has one along its top only, as Reading mode's **Display** sheet.
+
 ## 3.1: Quit from the page, Yomitan on a phone, and minimized console
 
 ### Enhancements

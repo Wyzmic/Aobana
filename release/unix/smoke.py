@@ -1,6 +1,6 @@
 """Start a built Aobana the way a user does, index a tiny library through the Library tab's API,
-and search it. Exit 0 only if the subtitle, the book, the manga line and both Custom lines (a
-.txt and a .md) all come back.
+and search it. Exit 0 only if the subtitle, the book, the manga line, the audiobook line and both
+Custom lines (a .txt and a .md) all come back.
 
     python release/unix/smoke.py <command that starts Aobana> [args...]
 
@@ -33,6 +33,7 @@ BOOK_LINE = "図書館で古い地図を見つけた。"
 MANGA_LINES = ["その傘は誰のだ？", "駅前で拾ったんだ．．．"]
 TXT_LINE = "庭の桜が満開になった。"
 MD_LINE = "川の向こうに灯台が見える。"
+AUDIO_LINE = "港の朝市で魚を買った。"
 
 
 def make_library(root):
@@ -75,7 +76,12 @@ def make_library(root):
         fh.write(f"{TXT_LINE}\n風が少し冷たい。\n")
     with open(os.path.join(custom, "テスト", "ノート.md"), "w", encoding="utf-8") as fh:
         fh.write(f"# 第一章\n\n{MD_LINE}\n\n夜になると光る。\n")
-    return subs, books, manga, custom
+    audio = os.path.join(root, "media", "オーディオブック")
+    os.makedirs(os.path.join(audio, "テスト朗読"))
+    with open(os.path.join(audio, "テスト朗読", "テスト朗読.srt"), "w", encoding="utf-8") as fh:
+        fh.write(f"1\n00:00:01,000 --> 00:00:04,000\n{AUDIO_LINE}\n\n"
+                 "2\n00:00:05,000 --> 00:00:08,000\n帰りに雨が降り出した。\n")
+    return subs, books, manga, custom, audio
 
 
 def get(path, timeout=10):
@@ -121,15 +127,16 @@ def release_network_available():
 
 def main(cmd):
     root = tempfile.mkdtemp(prefix="aobana-smoke-")
-    subs, books, manga, custom = make_library(root)
+    subs, books, manga, custom, audio = make_library(root)
     env = dict(os.environ, HOME=os.path.join(root, "home"), AOBANA_DATA_DIR=os.path.join(root, "data"),
                SUBS_ROOT_DIR=subs, EPUB_ROOT_DIR=books, MANGA_ROOT_DIR=manga, CUSTOM_ROOT_DIR=custom,
+               AUDIO_ROOT_DIR=audio,
                AOBANA_PORT=str(PORT), AOBANA_DEBUG="0",
                AOBANA_NO_TERMINAL="1", BROWSER="true", PYTHONIOENCODING="utf-8")
     os.makedirs(env["HOME"])
     os.makedirs(env["AOBANA_DATA_DIR"])
     with open(os.path.join(env["AOBANA_DATA_DIR"], "config.json"), "w", encoding="utf-8") as fh:
-        json.dump({"media": {"subs": True, "books": True, "manga": True, "custom": True}}, fh)
+        json.dump({"media": {"subs": True, "books": True, "manga": True, "audio": True, "custom": True}}, fh)
     log = open(os.path.join(root, "server.log"), "w", encoding="utf-8")
     print(f"smoke: {' '.join(cmd)}", flush=True)
     proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -149,14 +156,16 @@ def main(cmd):
         manga_hits = get(f"/api/search?q={q('傘')}&media=manga")["results"]
         txt_hits = get(f"/api/search?q={q('桜')}&media=custom")["results"]
         md_hits = get(f"/api/search?q={q('灯台')}&media=custom")["results"]
+        audio_hits = get(f"/api/search?q={q('朝市')}&media=audio")["results"]
         print(f"smoke: 昼寝 -> {len(subs_hits)} subtitle line(s), 地図 -> {len(book_hits)} book sentence(s), "
-              f"傘 -> {len(manga_hits)} manga line(s), 桜 -> {len(txt_hits)} and 灯台 -> {len(md_hits)} "
-              "Custom line(s)")
+              f"傘 -> {len(manga_hits)} manga line(s), 朝市 -> {len(audio_hits)} audiobook line(s), "
+              f"桜 -> {len(txt_hits)} and 灯台 -> {len(md_hits)} Custom line(s)")
         update = wait_for("the update check", lambda: (lambda u: u if u.get("checked") else None)(
             get("/api/update")), 30)
         print(f"smoke: /api/update current {update['current']}, latest {update['latest']}")
         page = urllib.request.urlopen(BASE + "/", timeout=10).read().decode("utf-8")
-        ok = (bool(subs_hits) and bool(book_hits) and bool(manga_hits) and bool(txt_hits) and bool(md_hits)
+        ok = (bool(subs_hits) and bool(book_hits) and bool(manga_hits) and bool(audio_hits) and bool(txt_hits)
+              and bool(md_hits)
               and "露草" in page)
         network = bool(update.get('latest')) or release_network_available()
         if not update_check_ok(update, network):
@@ -164,7 +173,7 @@ def main(cmd):
             ok = False
         elif not network:
             print('smoke: SKIP latest-release assertion: release endpoint is unreachable')
-        stray = [n for n in ("subs.db", "epub.db", "manga.db", "custom.db")
+        stray = [n for n in ("subs.db", "epub.db", "manga.db", "audio.db", "custom.db")
                  if not os.path.exists(os.path.join(env["AOBANA_DATA_DIR"], "db", n))]
         if stray:
             print(f"smoke: {stray} not in the data folder's db folder: the build does not use the installed layout")

@@ -16,7 +16,7 @@ if hasattr(sys.stderr, 'reconfigure'):
 from sudachipy import tokenizer
 
 from aobana import paths
-from aobana.utils import sudachi_dictionary
+from aobana.utils import sudachi_tokenizer
 BASE_DIR = paths.BASE_DIR
 MANGA_ROOT_DIR = paths.manga_dir()
 DB_PATH = paths.manga_db()
@@ -28,7 +28,7 @@ mode = tokenizer.Tokenizer.SplitMode.A
 def get_tokenizer():
     global _TOKENIZER
     if _TOKENIZER is None:
-        _TOKENIZER = sudachi_dictionary().create()
+        _TOKENIZER = sudachi_tokenizer()
     return _TOKENIZER
 
 

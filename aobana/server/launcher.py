@@ -70,7 +70,22 @@ def take_kept_tab():
         return False
 
 
-def wait_and_open(proc=None, timeout=120.0, after_update=False, kept_tab=False):
+def take_start_place():
+    try:
+        with open(paths.START_PLACE_PATH, encoding="utf-8") as f:
+            at = f.readline().strip()
+        os.remove(paths.START_PLACE_PATH)
+    except (OSError, UnicodeDecodeError):
+        return ""
+    # Only an address of this app, as routes_update _page_address writes it
+    if not at.startswith("/") or at.startswith("//") or len(at) > 1500:
+        return ""
+    if any(ord(c) < 33 or ord(c) == 127 or c in "'\"\\" for c in at):
+        return ""
+    return at[1:]
+
+
+def wait_and_open(proc=None, timeout=120.0, after_update=False, kept_tab=False, start=""):
     end = time.monotonic() + timeout
     tab_wait = UPDATE_TAB_WAIT if after_update else (KEPT_TAB_WAIT if kept_tab else 0.0)
     while time.monotonic() < end and (proc is None or proc.poll() is None):
@@ -85,8 +100,8 @@ def wait_and_open(proc=None, timeout=120.0, after_update=False, kept_tab=False):
                     left = wait_end - time.monotonic()
                     if left <= 0:
                         break
-                    time.sleep(min(0.05, left))
-            webbrowser.open(URL)
+                    time.sleep(min(0.2, left))
+            webbrowser.open(URL + start)
             return True
         time.sleep(0.1)
     return False
@@ -165,13 +180,14 @@ def main():
     from aobana.server import updater
     after_update = updater.after_update() is not None
     kept_tab = take_kept_tab()
+    start = take_start_place()
     os.chdir(HERE)
     minimized = console_minimized()
     if minimized:
         terminal_window(True)
     with subprocess.Popen([console_python(), "-m", "aobana.server.app"], **windows_start_options()) as proc:
         threading.Thread(target=wait_and_open,
-                         kwargs={"proc": proc, "after_update": after_update, "kept_tab": kept_tab},
+                         kwargs={"proc": proc, "after_update": after_update, "kept_tab": kept_tab, "start": start},
                          daemon=True).start()
         try:
             code = proc.wait()

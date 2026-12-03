@@ -729,6 +729,11 @@ def format_manga_title(file_key):
     return res
 
 
+def format_audiobook_title(file_key):
+    title, _, volume = file_key.partition(chr(92))
+    return f"{title}｜{volume}" if volume else title
+
+
 def format_custom_title(file_key):
     from pathlib import PurePosixPath
     if file_key.lower().endswith('.md'):
@@ -746,10 +751,22 @@ def title_of(media_type, file, db_subs=None, db_epub=None):
         return format_book_title(file, db_epub=db_epub)
     if media_type == "manga":
         return format_manga_title(file)
+    if media_type == "audio":
+        return format_audiobook_title(file)
     return get_formatted_title(db_subs, file)
+
+
+# A part mark that ends a name, after a space or in brackets: `… 上`, `…（下）`, `… 後編`. 井上 and
+# 硝子戸の中 end in no part mark.
+_PART_MARK = re.compile(r'(?:[ 　]+[(（［\[〈【]?|[(（［\[〈【])(上|中|下|前編|中編|後編|上巻|中巻|下巻)'
+                        r'[)）］\]〉】]?[ 　]*$')
+_PART_RANK = {'上': 1, '前編': 1, '上巻': 1, '中': 2, '中編': 2, '中巻': 2, '下': 3, '後編': 3, '下巻': 3}
 
 
 def get_sort_key(f):
     from aobana import utils
+    part = _PART_MARK.search(f)
+    if part and part.start():
+        return get_sort_key(f[:part.start()]) + bytes((0, _PART_RANK[part.group(1)]))
     mixed = utils.katakana_to_hiragana(f).replace('ゔ', 'う').lower()
     return mixed.encode('cp932', errors='ignore')

@@ -1,8 +1,9 @@
-    const RM_ENABLED_MEDIA = new Set(['epub', 'subs', 'manga', 'custom']);
-    // A part laid out from HTML sections: a book read from its file, and a Custom .txt or .md,
-    // read from its file or, when the file is missing, from the index
+    const RM_ENABLED_MEDIA = new Set(['epub', 'subs', 'manga', 'custom', 'audio']);
+    // A part laid out from HTML sections: a book read from its file, a Custom .txt or .md, read from
+    // its file or, when the file is missing, from the index, and an audiobook's chapter (rmPrepareAudioPart)
     function rmHtmlPart(part) {
       if (!part) return false;
+      if (part.media === 'audio') return typeof part.html === 'string';
       if (part.media === 'custom') return typeof part.html === 'string' && (part.source === 'file' || part.source === 'db');
       return part.media === 'epub' && part.source === 'file';
     }
@@ -12,10 +13,14 @@
       font_size: 20,
       font_weight: 400,
       line_height: 1.85,
+      para_space: 0.35,
       font_family: '',
       width_pct: 75,
       height_pct: 85,
-      scroll_size_pct: 75,
+      scroll_width_pct: 75,
+      scroll_height_pct: 85,
+      pad_x_px: 32,
+      pad_y_px: 12,
       image_scale: 80,
       furigana: 'on',
       writing_mode: 'auto',
@@ -38,6 +43,76 @@
     function rmRegisterProfile(key, opts = {}) {
       RM_EXTRA_PROFILES[key] = opts;
     }
+    // The pause between an audiobook's sentences while its chapter plays on (player.js lineGap): 既定
+    // plays the book's own silence between them; 指定 makes that pause 0 to 10 s, whatever the book has
+    // 指定 starts at 0.5 s, for the reader and Settings alike
+    const RM_LINE_PAUSE = { min: 0, max: 10, step: 0.1, start: 0.5 };
+    function rmLinePauseSeconds(p) {
+      const v = Number(p && p.line_pause_s);
+      return Number.isFinite(v) && v >= RM_LINE_PAUSE.min && v <= RM_LINE_PAUSE.max ? v : RM_LINE_PAUSE.start;
+    }
+    // Seconds with 指定, null with 既定 (the player then never stops between lines), for a profile
+    // with the setting: an audiobook's, or a registered profile's
+    function rmLinePauseOf(key) {
+      const p = rmGetPrefs(key);
+      return p.line_pause === 'custom' ? rmLinePauseSeconds(p) : null;
+    }
+    function rmAudioLinePause() {
+      return rmLinePauseOf('audio');
+    }
+    function rmLinePauseText(v) {
+      return t('rm_line_pause_s', { n: Number(v).toFixed(1) });
+    }
+    // The time before each line: a subtitle's unless turned off, an audiobook sentence's only when
+    // turned on (its own key, so the subtitles' saved choice is not read for it)
+    function rmTimesShown(p) {
+      return rmPrefsMedia() === 'audio' ? !!(p && p.audio_times) : !!(p && p.sub_timestamps);
+    }
+    function rmAudioTimesHtml(p) {
+      return `<div class="rm-set-row-inline">
+            <span class="rm-set-label">${esc(t('rm_audio_times'))}</span>
+            <div class="seg seg-fit">
+              <button type="button" class="seg-btn ${p.audio_times ? 'active' : ''}" onclick="rmUpdatePrefs({audio_times:true})">${esc(t('lib_cache_on'))}</button>
+              <button type="button" class="seg-btn ${!p.audio_times ? 'active' : ''}" onclick="rmUpdatePrefs({audio_times:false})">${esc(t('lib_cache_off'))}</button>
+            </div>
+          </div>`;
+    }
+    // One row for Reading mode's panel and Settings: 既定 / 指定, and with 指定 its slider under them.
+    // `lock` (audiobook.pause_lock): 指定 greyed, 既定 shown, and under them what 指定 is and why it
+    // cannot be chosen; the choice saved stays
+    function rmLinePauseHtml(p, setJs, rangeEvents, label = 'rm_line_pause', lock = null) {
+      const custom = p.line_pause === 'custom' && !lock;
+      const s = rmLinePauseSeconds(p);
+      const btns = [['default', 'rm_line_pause_default'], ['custom', 'rm_line_pause_custom']].map(([v, key]) =>
+        `<button type="button" class="seg-btn ${(custom ? 'custom' : 'default') === v ? 'active' : ''}" onclick="${setJs(v)}"${lock && v === 'custom' ? ' disabled' : ''}>${esc(t(key))}</button>`).join('');
+      const range = custom ? `<div class="rm-range-row">
+              <input type="range" min="${RM_LINE_PAUSE.min}" max="${RM_LINE_PAUSE.max}" step="${RM_LINE_PAUSE.step}" value="${s}" aria-label="${esc(t(label))}" ${rangeEvents}>
+              <span class="rm-range-val">${esc(rmLinePauseText(s))}</span>
+            </div>` : '';
+      return `<div class="rm-set-row rm-line-pause">
+            <span class="rm-set-label">${esc(t(label))}</span>
+            <div class="seg seg-fit">${btns}</div>${range}${lock ? `<div class="seg-why">${esc(t('line_pause_what'))} ${t('line_pause_locked_' + lock)}</div>` : ''}
+          </div>`;
+    }
+    // Why an audiobook's 指定 cannot be chosen anywhere, for Settings: no book's silence is found and
+    // the Library's switch is off, or no ffmpeg can find it (one found keeps 指定 until the next
+    // Index library removes it)
+    function rmLinePauseLockAll(scan) {
+      if (!scan || scan.found) return null;
+      return !scan.on ? 'off' : scan.ffmpeg === false ? 'ffmpeg' : null;
+    }
+    // An audiobook's chapter reads top to bottom with its player under it:
+    // horizontal and scrolled only; 文の間 spaces its sentences
+    rmRegisterProfile('audio', {
+      defaultLayout: 'continuous',
+      fixed: { writing_mode: 'horizontal', layout: 'continuous' },
+      defaults: { line_pause: 'default', line_pause_s: RM_LINE_PAUSE.start, audio_times: false },
+      linePauseLabel: 'rm_line_pause',
+      paraSpaceLabel: 'rm_para_space_audio',
+      settingsHtml: p => rmAudioTimesHtml(p) + rmLinePauseHtml(p, v => `rmUpdatePrefs({line_pause:'${v}'})`,
+        `oninput="rmLiveRangePref('line_pause_s', Number(this.value), this.nextElementSibling, rmLinePauseText(this.value))" onchange="rmUpdatePrefs({line_pause_s:Number(this.value)}, {rebuildSettings:false, endDrag:true})"`,
+        'rm_line_pause', rmState.part?.media === 'audio' ? rmState.part.pause_lock || null : null),
+    });
     function rmIsValidPrefsKey(m) {
       return RM_ENABLED_MEDIA.has(m) || Object.prototype.hasOwnProperty.call(RM_EXTRA_PROFILES, m);
     }
@@ -52,6 +127,9 @@
       const base = m === 'subs' || (extra && extra.defaultLayout === 'continuous')
         ? { ...RM_DEFAULT_PREFS, layout: 'continuous' }
         : { ...RM_DEFAULT_PREFS };
+      // The gap 段落の間 sets: a book's sentences 0.35lh, Custom's blank line the half line it had,
+      // subtitle lines and manga text cards 0.2lh; a registered profile may set its own
+      if (RM_PARA_SPACE_DEFAULT[m] !== undefined) base.para_space = RM_PARA_SPACE_DEFAULT[m];
       return extra && extra.defaults ? { ...base, ...extra.defaults } : base;
     }
     function rmSetPrefsCache(media, prefs) {
@@ -79,6 +157,22 @@
     function rmFontName(family) {
       return (typeof family === 'string' && family && family !== 'mincho' && family !== 'gothic'
         && !/["'\\;{}<>\u0000-\u001f]/.test(family)) ? family : '';
+    }
+    // The gap between paragraphs, subtitle lines or manga text cards is a setting wherever Aobana
+    // spaces the text itself; manga with page images has no cards to space. A registered profile
+    // shows it by naming its label (paraSpaceLabel).
+    const RM_LH_UNIT = !!(window.CSS && CSS.supports && CSS.supports('margin-block-end', '1lh'));
+    const RM_PARA_SPACE_DEFAULT = { custom: 0.5, subs: 0.2, manga: 0.2, audio: 0.3 };
+    function rmParaSpaceShown(media) {
+      const m = rmPrefsMedia(media);
+      // Settings shows it for manga too (it spaces the cards of text-only manga); the reader only there
+      if (m === 'manga') return !!media || (!!rmState.part && rmMangaTextOnly(rmState.part));
+      return m === 'epub' || m === 'custom' || m === 'subs' || !!(RM_EXTRA_PROFILES[m] && RM_EXTRA_PROFILES[m].paraSpaceLabel);
+    }
+    function rmParaSpaceLabel(media) {
+      const m = rmPrefsMedia(media);
+      const extra = RM_EXTRA_PROFILES[m];
+      return t(extra && extra.paraSpaceLabel ? extra.paraSpaceLabel : m === 'subs' ? 'rm_para_space_subs' : m === 'manga' ? 'rm_para_space_manga' : 'rm_para_space');
     }
     function rmFontStack(family) {
       const f = rmFontName(family);
@@ -156,22 +250,32 @@
       if (defFp) drawnHashes.add(defFp);
       if (serFp) drawnHashes.add(serFp);
       const add = f => {
-        const fam = rmFontName(f && f.family);
-        if (!fam) return;
-        const key = fam.toLowerCase();
+        const name = rmFontName(f && f.family);
+        if (!name) return;
+        const key = name.toLowerCase();
         if (key === 'noto sans jp' || key === 'serif') return;
         const prev = seen.get(key);
         if (prev) {
           if (!prev.name_ja && f.name_ja) prev.name_ja = f.name_ja;
           return;
         }
-        if (!rmFontDrawable(fam)) return;
+        // A family the browser cannot find by name (its Mac name record holds Japanese in another
+        // encoding than it says) is found by its PostScript name: that is the value saved and
+        // drawn, and the family's own name stays its label.
+        let fam = name;
+        if (!rmFontDrawable(fam)) {
+          const ps = rmFontName(f.ps);
+          if (!ps || seen.has(ps.toLowerCase()) || !rmFontDrawable(ps)) return;
+          fam = ps;
+        }
         const fp = rmFontFingerprint(`28px ${rmFontStack(fam)}`);
         if (fp) {
           if (drawnHashes.has(fp)) return;
           drawnHashes.add(fp);
         }
-        seen.set(key, { family: fam, name_ja: f.name_ja || '' });
+        const entry = { family: fam, name_ja: f.name_ja || '' };
+        if (fam !== name) entry.name = name;
+        seen.set(key, entry);
       };
       for (const f of (serverFonts || [])) add(f);
       for (const f of RM_DEVICE_FONTS) add(f);
@@ -180,7 +284,7 @@
       for (const f of seen.values()) if (f.name_ja) jaCount.set(f.name_ja, (jaCount.get(f.name_ja) || 0) + 1);
       for (const f of seen.values()) if (f.name_ja && jaCount.get(f.name_ja) > 1) f.name_ja = '';
       return Array.from(seen.values()).sort((a, b) => {
-        const ak = a.family.toLowerCase(), bk = b.family.toLowerCase();
+        const ak = (a.name || a.family).toLowerCase(), bk = (b.name || b.family).toLowerCase();
         return ak < bk ? -1 : (ak > bk ? 1 : 0);
       });
     }
@@ -224,7 +328,7 @@
         out.push({ value: cur, label: cur });
       }
       for (const f of fonts) {
-        out.push({ value: f.family, label: LANG === 'ja' && f.name_ja ? f.name_ja : f.family });
+        out.push({ value: f.family, label: LANG === 'ja' && f.name_ja ? f.name_ja : (f.name || f.family) });
       }
       return out;
     }
@@ -234,7 +338,8 @@
       if (cur === 'serif') return t('rm_font_serif');
       const list = rmFontList || rmDeviceFontsReady();
       const hit = list.find(f => f.family === cur);
-      return hit && LANG === 'ja' && hit.name_ja ? hit.name_ja : cur;
+      if (!hit) return cur;
+      return LANG === 'ja' && hit.name_ja ? hit.name_ja : (hit.name || cur);
     }
     function rmFontSelectHtml(current, pickerId, media = '') {
       if (!rmFontList) rmLoadFonts();
@@ -505,7 +610,7 @@
     }
     // Settings that leave the text where it is. On wide screens, text edge zones stop at the text
     // hitbox edge while manga leaves RM_EDGE_ROOM so changing the % setting never reflows content.
-    const RM_NO_RELAYOUT_KEYS = new Set(['theme', 'furigana', 'manga_boxes', 'edge_click_width', 'edge_click_nav', 'scroll_turn_page', 'fallback_notice']);
+    const RM_NO_RELAYOUT_KEYS = new Set(['theme', 'furigana', 'manga_boxes', 'edge_click_width', 'edge_click_nav', 'scroll_turn_page', 'fallback_notice', 'line_pause', 'line_pause_s']);
     const RM_EDGE_ROOM = 0.12;
     let rmDragAnchor = null;
     let rmDragActive = false;
@@ -528,6 +633,7 @@
       rmDragEndTick = setTimeout(() => { rmDragEndTick = null; rmFinishRangeDrag(true); }, 0);
     }
     function rmClearDragAnchor() {
+      rmCancelLiveApply();
       clearTimeout(rmDragSettleTimer);
       rmDragSettleTimer = null;
       clearTimeout(rmDragClearTimer);
@@ -541,6 +647,8 @@
     // Finish any partial sentence-break pass once a range drag stops or settles, even if the
     // slider returned to its starting value so onchange never fires.
     function rmFinishRangeDrag(clearAnchor = true) {
+      // A value still waiting out the live gap lands first, so the full pass lays out the last one
+      if (rmLiveTimer) { rmCancelLiveApply(); rmLiveApply(true); }
       const needFull = typeof rmBreaksPartial !== 'undefined' && rmBreaksPartial;
       const anchor = rmDragAnchor;
       clearTimeout(rmDragSettleTimer);
@@ -553,6 +661,7 @@
         rmDragEndTick = null;
         rmUnbindDragUp();
         rmDragAnchor = null;
+        rmFlushLivePrefs(false);
       }
       if (needFull && isReadingModeOpen() && rmState.part && rmState.layout === 'paginated' && rmHtmlPart(rmState.part)) {
         rmMeasurePagination();
@@ -560,10 +669,17 @@
         rmUpdateProgressUI();
       }
     }
+    // The phone layout is a touch screen no wider than 720 px. A narrow window on a computer keeps
+    // the computer's: the same page box, margins and panels however narrow it gets.
+    const RM_PHONE_MQ = window.matchMedia ? window.matchMedia('(hover: none) and (max-width: 720px)') : null;
+    function rmPhoneLayout() {
+      return !!(RM_PHONE_MQ && RM_PHONE_MQ.matches);
+    }
+
     // A touch screen may have no keys: swiping or the page edges always turn pages, so turning
     // off the one still on turns the other back on.
     function rmKeepAPageTurn(patch, current) {
-      const touch = window.innerWidth <= 720 || (window.matchMedia && window.matchMedia('(hover: none)').matches);
+      const touch = !!(window.matchMedia && window.matchMedia('(hover: none)').matches);
       const next = { ...current, ...patch };
       if (!touch || next.scroll_turn_page !== false || next.edge_click_nav !== false) return patch;
       return 'scroll_turn_page' in patch ? { ...patch, edge_click_nav: true } : { ...patch, scroll_turn_page: true };
@@ -590,6 +706,10 @@
       if (opts.endDrag) rmClearDragAnchor();
       const next = { ...rmGetPrefs(m), ...patch };
       rmSetPrefsCache(m, next);
+      if (rmLiveUnsaved && rmLiveUnsaved.media === m) {
+        for (const k of Object.keys(patch)) delete rmLiveUnsaved.prefs[k];
+        if (!Object.keys(rmLiveUnsaved.prefs).length) rmLiveUnsaved = null;
+      }
       if (appliedEndDrag) rmApplyPrefsToDom(needsRelayout, opts.rebuildSettings !== false, anchor);
       let saved = false;
       let serverDiff = false;
@@ -642,11 +762,68 @@
         rmDragClearTimer = setTimeout(() => rmFinishRangeDrag(true), 1200);
       }
       rmSetPrefsCache(rmPrefsMedia(), { ...rmGetPrefs(), [key]: val });
-      if (isReadingModeOpen()) rmApplyPrefsToDom(needsRelayout, false, rmDragAnchor);
+      if (!rmLiveUnsaved || rmLiveUnsaved.media !== rmPrefsMedia()) {
+        rmFlushLivePrefs(false);
+        rmLiveUnsaved = { media: rmPrefsMedia(), prefs: {} };
+      }
+      rmLiveUnsaved.prefs[key] = val;
+      rmLiveKey = key;
+      rmLiveVal = val;
+      if (!needsRelayout || !isReadingModeOpen() || !rmState.part) { rmLiveApply(needsRelayout); return; }
+      // A drag lays the text out again at most once per RM_LIVE_GAP_MS, or twice the last layout's
+      // time if that is longer, so a slow screen stays responsive and the last value always lands
+      if (rmLiveTimer) return;
+      const wait = rmLiveLastEnd + Math.max(RM_LIVE_GAP_MS, 2 * rmLiveLastCost) - performance.now();
+      if (wait <= 0) rmLiveApply(true);
+      else rmLiveTimer = setTimeout(() => { rmLiveTimer = null; rmLiveApply(true); }, wait);
+    }
+    const RM_LIVE_GAP_MS = 100;
+    let rmLiveTimer = null;
+    let rmLiveLastEnd = 0;
+    let rmLiveLastCost = 0;
+    let rmLiveKey = '';
+    let rmLiveVal = null;
+    // A slider saves on its change event, which a drag the browser cancels (a scroll taking the
+    // gesture, the app left mid-drag) never fires: the value dragged to is saved when the drag ends
+    // or the page is hidden, or the next open would bring back the older one from the server.
+    let rmLiveUnsaved = null;
+    function rmFlushLivePrefs(keepalive) {
+      const pending = rmLiveUnsaved;
+      if (!pending || !Object.keys(pending.prefs).length) return;
+      rmLiveUnsaved = null;
+      try {
+        fetch('/api/reading/state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...API_HEADERS },
+          body: JSON.stringify({ media: pending.media, prefs: pending.prefs }),
+          keepalive: !!keepalive,
+        }).then(r => { if (!r.ok) throw new Error(); }).catch(() => {
+          if (!rmLiveUnsaved) rmLiveUnsaved = pending;
+          else if (rmLiveUnsaved.media === pending.media) rmLiveUnsaved.prefs = { ...pending.prefs, ...rmLiveUnsaved.prefs };
+        });
+      } catch (e) {}
+    }
+    window.addEventListener('pagehide', () => rmFlushLivePrefs(true));
+    document.addEventListener('visibilitychange', () => { if (document.hidden) rmFlushLivePrefs(true); });
+    function rmCancelLiveApply() {
+      clearTimeout(rmLiveTimer);
+      rmLiveTimer = null;
+    }
+    function rmLiveApply(needsRelayout) {
+      const key = rmLiveKey, val = rmLiveVal;
+      if (isReadingModeOpen()) {
+        const t0 = performance.now();
+        rmApplyPrefsToDom(needsRelayout, false, rmDragAnchor);
+        if (needsRelayout) {
+          rmLiveLastEnd = performance.now();
+          rmLiveLastCost = rmLiveLastEnd - t0;
+        }
+      }
       if (key === 'edge_click_width') rmPreviewEdgeZones();
-      else if (key === 'width_pct') rmPreviewBoxBounds('x');
-      else if (key === 'height_pct') rmPreviewBoxBounds('y');
-      else if (key === 'scroll_size_pct') rmPreviewBoxBounds(rmState.dir === 'vertical' ? 'y' : 'x');
+      else if (key === 'pad_x_px') rmPreviewBoxBounds('x', val);
+      else if (key === 'pad_y_px') rmPreviewBoxBounds('y', val);
+      else if (key === 'width_pct' || key === 'scroll_width_pct') rmPreviewBoxBounds('x');
+      else if (key === 'height_pct' || key === 'scroll_height_pct') rmPreviewBoxBounds('y');
     }
 
     // While クリック領域の幅 is dragged, both click zones are tinted so their reach shows.
@@ -664,16 +841,39 @@
     // While 本文の幅 / 本文の高さ is dragged, tint the margins outside the text hitbox so its
     // left/right or top/bottom boundary shows clearly.
     let rmBoundPreviewTimer = null;
-    function rmPreviewBoxBounds(axis) {
+    // A margin slider (pad) shows the margin itself, a band at the screen's edges as wide as the
+    // value: the text box stays inside it, and moves only when it reaches it.
+    // Manga text cards: the card nearest the middle of the screen stands for the text box.
+    function rmMangaCardInView(ms) {
+      if (!ms) return null;
+      const sr = ms.getBoundingClientRect();
+      const cx = (sr.left + sr.right) / 2, cy = (sr.top + sr.bottom) / 2;
+      let best = null, bestD = Infinity;
+      for (const c of ms.querySelectorAll('.rm-manga-db-page')) {
+        const r = c.getBoundingClientRect();
+        const d = Math.hypot(Math.max(r.left - cx, 0, cx - r.right), Math.max(r.top - cy, 0, cy - r.bottom));
+        if (d < bestD) { best = c; bestD = d; if (!d) break; }
+      }
+      return best;
+    }
+    function rmPreviewBoxBounds(axis, pad) {
       const dlg = document.getElementById('reading-mode');
       const main = document.getElementById('rm-main');
       if (!dlg || !main) return;
-      const box = rmState.layout === 'paginated'
+      const manga = rmState.media === 'manga';
+      const stage = document.getElementById(manga ? 'rm-manga-stage' : 'rm-stage');
+      const box = manga ? rmMangaCardInView(stage)
+        : rmState.layout === 'paginated'
         ? document.getElementById('rm-scroller')
         : document.getElementById('rm-epub-root');
-      if (!box) return;
+      if (!box || (pad != null && !stage)) return;
       const mr = main.getBoundingClientRect();
-      const br = box.getBoundingClientRect();
+      let br = box.getBoundingClientRect();
+      if (pad != null) {
+        const sr = stage.getBoundingClientRect();
+        const n = Math.max(0, Number(pad) || 0);
+        br = { left: sr.left + n, right: sr.right - n, top: sr.top + n, bottom: sr.bottom - n };
+      }
       if (mr.width <= 0 || mr.height <= 0) return;
       if (axis === 'x') {
         dlg.style.setProperty('--rm-bound-l', Math.max(0, Math.round(br.left - mr.left)) + 'px');

@@ -49,17 +49,20 @@ APP_FILES = [
     "aobana/server/__init__.py", "aobana/server/app.py", "aobana/server/launcher.py",
     "aobana/server/routes_search.py", "aobana/server/routes_reader.py", "aobana/server/routes_media.py",
     "aobana/server/routes_library.py", "aobana/server/routes_settings.py", "aobana/server/routes_learn.py",
-    "aobana/server/routes_update.py",
+    "aobana/server/routes_update.py", "aobana/server/routes_audiobook.py", "aobana/server/audio_cut.py",
+    "aobana/server/routes_export.py",
     "aobana/server/library.py", "aobana/server/check_view.py", "aobana/server/updater.py", "aobana/server/folder_picker.py",
     "aobana/server/system_fonts.py",
     "aobana/server/index.html",
     "aobana/search/__init__.py", "aobana/search/engine.py", "aobana/search/furigana.py",
     "aobana/search/titles.py", "aobana/search/result_cache.py", "aobana/search/media_tab.py", "aobana/search/custom.py",
     "aobana/search/reading.py", "aobana/search/iplusone.py", "aobana/search/known_words.py",
-    "aobana/search/anki_link.py", "aobana/search/coverage.py",
+    "aobana/search/anki_link.py", "aobana/search/coverage.py", "aobana/search/audiobook.py",
+    "aobana/search/lazy_order.py",
     "aobana/indexing/__init__.py", "aobana/indexing/indexer.py", "aobana/indexing/epub_indexer.py",
     "aobana/indexing/manga_indexer.py", "aobana/indexing/custom_indexer.py", "aobana/indexing/manga_fused.py", "aobana/indexing/ass_ruby.py",
     "aobana/indexing/analyser.py", "aobana/indexing/custom_markdown.py",
+    "aobana/indexing/audiobook_indexer.py", "aobana/indexing/audiobook_input.py", "aobana/indexing/audiobook_voice.py",
     "aobana/indexing/source_ranges.py", "aobana/indexing/kanji_table.py", "aobana/indexing/line_repeats.py",
     "aobana/indexing/run_control.py",
     "aobana/indexing/rebuild.py",
@@ -67,14 +70,15 @@ APP_FILES = [
     "aobana/indexing/subtitle_input.py", "aobana/indexing/duplicate_rules.py",
     "aobana/indexing/subtitle_ruby.py",
     "aobana/indexing/repair.py", "aobana/indexing/apply_choices.py",
-    "aobana/indexing/pending_reindex.py", "aobana/indexing/encoding_repair.py",
+    "aobana/indexing/pending_reindex.py", "aobana/indexing/encoding_repair.py", "aobana/indexing/audiobook_move.py",
     "Aobana.bat", "aobana.sh", "requirements.txt", "constraints.txt",
     "data/ruby/ruby.tsv", "data/ruby/kanji_readings.tsv",
     "static/app.css", "static/i18n.js", "static/core.js", "static/search.js", "static/cards.js",
     "static/media.js", "static/reader_prefs.js", "static/reader_anchors.js", "static/reader_core.js",
     "static/reader_layout.js", "static/reader_ui.js", "static/reader_manga.js", "static/reader_notes.js",
-    "static/saved.js", "static/custom.js", "static/settings.js",
+    "static/saved.js", "static/exports.js", "static/custom.js", "static/settings.js",
     "static/library.js", "static/guide.js", "static/notices.js", "static/learn.js", "static/app.js", "static/alive.js", "static/sw.js",
+    "static/player.js", "static/player-ui.js", "static/player.css",
     "static/aobana.svg", "static/fonts/NotoSansJP.ttf", "static/fonts/OFL.txt",
 ]
 NOT_EXPORTED = {
@@ -249,7 +253,7 @@ def check_imports_shipped():
                  f"uninstall only {sorted(lists['uninstall.sh'] - phone)}")
     roots = ["aobana/__main__.py", "aobana/server/app.py", "aobana/indexing/indexer.py",
              "aobana/indexing/epub_indexer.py", "aobana/indexing/manga_indexer.py", "aobana/indexing/custom_indexer.py",
-             "aobana/indexing/analyser.py"]
+             "aobana/indexing/audiobook_indexer.py", "aobana/indexing/analyser.py"]
     seen, todo = set(), list(roots)
     while todo:
         name = todo.pop()
@@ -781,7 +785,8 @@ def smoke(py, exe=None, image=IMAGE):
         sys.exit(f"build: Sudachi smoke test gave {tok!r}")
     print(f"  Sudachi: {tok}")
     mods = ("aobana.paths, aobana.utils, aobana.server.library, aobana.indexing.indexer, "
-            "aobana.indexing.epub_indexer, aobana.indexing.manga_indexer, aobana.indexing.custom_indexer, aobana.search.engine")
+            "aobana.indexing.epub_indexer, aobana.indexing.manga_indexer, aobana.indexing.custom_indexer, "
+            "aobana.indexing.audiobook_indexer, aobana.search.engine")
     subprocess.run([exe, "-c", f"import sys; sys.path.insert(0, sys.argv[1]); import {mods}", image],
                    check=True, env=env, cwd=cwd)
     print(f"  {mods}: import")

@@ -47,12 +47,14 @@ def api_library_outdated():
     db_manga = server.get_manga_db()
     needs = library.table_needs()
     has_database = any(os.path.isfile(p) and os.path.getsize(p) > 0
-                       for p in (paths.subs_db(), paths.epub_db(), paths.manga_db(), paths.custom_db()))
+                       for p in (paths.subs_db(), paths.epub_db(), paths.manga_db(), paths.custom_db(), paths.audio_db()))
     return jsonify({"has_database": has_database,
                     "subs_outdated": _outdated(db_subs, "subs"),
                     "books_outdated": _outdated(db_epub, "epub"),
                     "manga_outdated": _outdated(db_manga, "manga"),
                     "custom_outdated": _outdated(server.get_custom_db(), 'custom'),
+                    "audio_outdated": _outdated(server.get_audio_db(), 'audio'),
+                    "audio_tables": needs.get("audio", []),
                     "subs_tables": needs["subs"], "books_tables": needs["epub"],
                     "manga_tables": needs["manga"], "custom_tables": needs.get("custom", [])})
 
@@ -89,11 +91,11 @@ def api_library_pick():
     server._require_page()
     body = request.get_json(silent=True) or {}
     start = {"subs": paths.subs_dir, "books": paths.books_dir, "manga": paths.manga_dir, "custom": paths.custom_dir,
-             "data": paths.db_dir}.get(body.get("which"))
+             "audio": paths.audio_dir, "data": paths.db_dir}.get(body.get("which") if isinstance(body.get("which"), str) else None)
     try:
         which, index = body.get('which'), body.get('index', 0)
-        if which in paths.MEDIA_KINDS and type(index) is int:
-            roots = paths.media_roots(which)
+        if isinstance(which, str) and which in paths.MEDIA_KINDS + ('audio_media',) and type(index) is int:
+            roots = paths.audio_media_roots() if which == 'audio_media' else paths.media_roots(which)
             start = roots[index] if 0 <= index < len(roots) else None
         else:
             start = start() if start else None
@@ -159,7 +161,8 @@ def api_library_analysis():
     return jsonify({"status": status, "report": report, "filtered": summary["filtered"],
                     "view": summary["view"], "current_roots": roots,
                     "data_dir":paths.db_dir(), "backups_dir": paths.backups_dir('encoding'),
-                    "selection_valid":valid, "findings_asked": library.findings_asked()})
+                    "selection_valid":valid, "findings_asked": library.findings_asked(),
+                    "audiobooks": library.audiobook_move_state()})
 
 
 @app.route("/api/library/analysis/page", methods=["GET"])
@@ -189,7 +192,11 @@ def api_library_filter():
         ids = {int(i) for i in ids}
     except (TypeError, ValueError):
         return jsonify({"error": "bad_ids"}), 400
-    error, result = library.save_choices(ids, body.get('generation'), body.get('choices') or [])
+    choices = body.get('choices') or []
+    # Before save_choices marks the Library as busy: a value it cannot count left that mark on until a restart
+    if not isinstance(choices, list):
+        return jsonify({"error": "bad_value"}), 400
+    error, result = library.save_choices(ids, body.get('generation'), choices)
     if error:
         return jsonify({"error": error}), 400
     return jsonify({"ok": True, **result})
@@ -236,6 +243,48 @@ def api_encoding_repair():
     return jsonify({'started':started, 'status':library.analysis_status()})
 
 
+def _audiobook_rows(body):
+    try:
+        header = library.check_view()
+    except RuntimeError as error:
+        return str(error), None, None
+    report = (header or {}).get('report')
+    if not report or report.get('generation') != body.get('generation'):
+        return 'stale_report', None, None
+    return None, report, library.view_section_rows(header, 'find:subs:audiobook')
+
+
+@app.route('/api/library/audiobooks/move', methods=['POST'])
+def api_library_audiobooks_move():
+    server._require_page()
+    error, report, rows = _audiobook_rows(request.get_json(silent=True) or {})
+    if not error:
+        error, result = library.move_to_audiobooks(dict(report, items=rows))
+    if error:
+        return jsonify({'error': error}), 400
+    return jsonify({'ok': True, **result, 'state': library.audiobook_move_state()})
+
+
+@app.route('/api/library/audiobooks/move-back', methods=['POST'])
+def api_library_audiobooks_move_back():
+    server._require_page()
+    error, result = library.move_audiobooks_back()
+    if error:
+        return jsonify({'error': error}), 400
+    return jsonify({'ok': True, **result, 'state': library.audiobook_move_state()})
+
+
+@app.route('/api/library/audiobooks/keep', methods=['POST'])
+def api_library_audiobooks_keep():
+    server._require_page()
+    error, report, rows = _audiobook_rows(request.get_json(silent=True) or {})
+    if not error:
+        error, result = library.keep_audiobooks_as_shows([row['name'] for row in rows])
+    if error:
+        return jsonify({'error': error}), 400
+    return jsonify({'ok': True, **result})
+
+
 @app.route("/api/library/unfilter", methods=["POST"])
 def api_library_unfilter():
     server._require_page()
@@ -275,9 +324,9 @@ def api_index_start():
     body = request.get_json(silent=True) or {}
     only = body.get("only")
     if isinstance(only, list):
-        if not only or any(not isinstance(st, str) or st not in ("subs", "epub", "manga", "custom") for st in only):
+        if not only or any(not isinstance(st, str) or st not in ("subs", "epub", "manga", "custom", "audio") for st in only):
             return jsonify({"error": "Invalid media selection."}), 400
-    elif only not in ("subs", "epub", "manga", "custom"):
+    elif only not in ("subs", "epub", "manga", "custom", "audio"):
         only = None
     started = library.start_indexing(only, bool(body.get("outdated")),
                                      tables=bool(body.get("tables")), allow_removal=bool(body.get("allow_removal")))

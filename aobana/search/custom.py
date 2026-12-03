@@ -1,14 +1,41 @@
+import contextvars
 import functools
 import html
 from html.parser import HTMLParser
 import json
 import os
+import time
 
 from aobana import paths
 from aobana.search.furigana import highlight_and_furigana, work_key
 from aobana.search.reading import parse_reading_terms, row_matches, ruby_only_cannot_match
 from aobana.search.titles import format_custom_title, get_sort_key
 from aobana.utils import fold_title_filter, load_ruby_trims, name_key, ruby_merge_key
+
+
+@functools.lru_cache(maxsize=2)
+def _audio_only_at(second):
+    # The ♪ is the page's own: a server Aobana Reibun started searches every line (its Req. Audio picks)
+    if os.environ.get('AOBANA_CLIENT') == 'reibun':
+        return False
+    if not paths.search_audio_only():
+        return False
+    # The page has the ♪ only while a media with audio is on: with none on, what it last saved is not read
+    return bool(paths.media_state().get('audio'))
+
+
+# The ♪ is a switch on the search page: a work's own search on its page (origin=media) shows no switch and reads every line
+_WORK_PAGE = contextvars.ContextVar('aobana_work_page_search', default=False)
+
+
+def set_work_page_search(on):
+    _WORK_PAGE.set(bool(on))
+
+
+def audio_only():
+    if _WORK_PAGE.get():
+        return False
+    return _audio_only_at(int(time.monotonic()))
 
 
 def draw_row(row, highlight=None):
@@ -266,8 +293,7 @@ class Stopped(Exception):
 def _excluded_where(phrase):
     from aobana.search.engine import QuotedTerm, excluded_sequence
     sql, args = 'instr(clean_text, ?) = 0 AND instr(line, ?) = 0', [str(phrase), str(phrase)]
-    sequence = None if isinstance(phrase, QuotedTerm) else excluded_sequence(str(phrase), 'custom')
-    if sequence:
+    for sequence in () if isinstance(phrase, QuotedTerm) else excluded_sequence(str(phrase), 'custom'):
         sql, args = f"{sql} AND instr(' ' || base_forms || ' ', ?) = 0", [*args, f' {sequence} ']
     return sql, args
 

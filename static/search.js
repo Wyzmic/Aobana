@@ -91,16 +91,18 @@
         if (err.name !== 'AbortError') {
             console.error("Fetch error:", err);
             if (gen === searchGen) {
+              document.documentElement.classList.remove('search-return');
               document.getElementById('results').innerHTML = `<div class="status-line error-text" style="padding:2em;">${esc(t('error'))}</div>`;
             }
         }
       } finally {
         serverSearchInFlight = Math.max(0, serverSearchInFlight - 1);
-        if (gen === searchGen) {
+        // The page being left keeps its spinner until the next page shows (core.js pageLeaving)
+        if (gen === searchGen && !pageLeaving()) {
           stopSearchEta();
           document.getElementById('results').style.minHeight = '';
         }
-        if (currentSearchController && !currentSearchController.signal.aborted) {
+        if (currentSearchController && !currentSearchController.signal.aborted && !pageLeaving()) {
             document.getElementById('main-loading').style.display = 'none';
         }
       }
@@ -122,7 +124,7 @@
       note.hidden = !show;
     }
 
-    const FOLDER_MEDIA_KEYS = ['subs', 'epub', 'manga', 'custom'];
+    const FOLDER_MEDIA_KEYS = ['subs', 'epub', 'manga', 'custom', 'audio'];
     function splitFolderKey(f) {
       if (typeof f === 'string') {
         for (const m of FOLDER_MEDIA_KEYS) {
@@ -217,7 +219,9 @@
           const p = await fetch(`/api/search/progress?${qs}&seed=${searchSeed}&client=${encodeURIComponent(clientToken)}`).then(r => r.json());
           if (gen !== live() || epoch !== searchEtaGeneration) return;
           if (p.running) {
-            el.textContent = fmtEta(p.remaining);
+            // No time to tell: the share of rows read, then that they are put in order
+            el.textContent = p.remaining == null && p.rows > 0 ? `${Math.min(99, Math.floor(p.read * 100 / p.rows))}%`
+              : p.remaining == null && p.sorting ? t('search_sorting') : fmtEta(p.remaining, 'search');
             const active = document.getElementById('search-workers-active');
             const key = p.delay > 0 ? 'search_workers_active' : 'search_workers_active_now';
             if (active) active.textContent = p.workers > 1 ? t(key, { n: fmt(p.workers) }) : '';
@@ -676,7 +680,7 @@
         visualViewport.addEventListener('resize', fit, { once: true });
         setTimeout(fit, 400);
       });
-      document.addEventListener('focusout', () => document.documentElement.classList.remove('kb-open'));
+      document.addEventListener('focusout', () => setTimeout(keyboardOpen, 600));
     }
 
     function pinSearchBox() {
@@ -835,6 +839,19 @@
       badge.textContent = count == null ? '' : fmt(count);
     }
 
+    function showAudioOnly(on) {
+      // The ♪ is there while a media with audio is on
+      document.documentElement.classList.toggle('no-heard', !MEDIA_ON.audio);
+      document.querySelectorAll('.audio-only-btn').forEach(b => { b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)); });
+    }
+    async function toggleAudioOnly() {
+      const on = !document.querySelector('.audio-only-btn')?.classList.contains('on');
+      const res = await apiPost('/api/library', { search_audio_only: on }).catch(() => ({}));
+      if (res.error || res.ok === false) return;
+      showAudioOnly(on);
+      if (PARAMS.get('q')) location.reload();
+    }
+
     function toggleFurigana() {
       const off = document.documentElement.classList.toggle('no-furigana');
       store.set('furigana', off ? 'off' : 'on');
@@ -860,13 +877,20 @@
     window.addEventListener('resize', queueFit);
     window.addEventListener('load', fitSidebar);
     document.addEventListener('DOMContentLoaded', fitSidebar);
+    let pageW = -1;
     function updateTopbarH() {
       const bar = document.querySelector('.topbar');
       if (!bar) return;
       const slot = bar.classList.contains('has-path') ? document.getElementById('topbar-path') : null;
       document.documentElement.style.setProperty('--bar-h', bar.getBoundingClientRect().height + 'px');
       document.documentElement.style.setProperty('--topbar-h', bar.offsetHeight + (slot ? slot.offsetHeight : 0) + 'px');
-      document.documentElement.style.setProperty('--page-w', document.documentElement.clientWidth + 'px');
+      const w = document.documentElement.clientWidth;
+      if (w === pageW) return false;
+      pageW = w;
+      document.documentElement.style.setProperty('--page-w', w + 'px');
+      fitDockedRow();
+      if (slot) document.documentElement.style.setProperty('--topbar-h', bar.offsetHeight + slot.offsetHeight + 'px');
+      return true;
     }
     document.addEventListener('DOMContentLoaded', () => {
       const bar = document.querySelector('.topbar');
@@ -981,7 +1005,7 @@
       dockLastY = y;
     }
     window.addEventListener('scroll', dockAway, { passive: true });
-    window.addEventListener('resize', fitDockedRow);
+    window.addEventListener('resize', () => { if (!updateTopbarH()) fitDockedRow(); });
     function checkDock() {
       const bar = document.querySelector('.topbar');
       const slot = document.getElementById('topbar-path');

@@ -108,7 +108,7 @@
     }
     function knownError(res) {
       const code = res && res.error;
-      const key = 'known_err_' + code;
+      const key = code === 'file_busy' ? 'file_busy' : 'known_err_' + code;
       const text = I18N.ja[key] ? t(key, (res && res.detail) || {}) : t('error');
       return `<div class="notice err" role="alert">${esc(text)}</div>`;
     }
@@ -422,9 +422,18 @@
         return;
       }
       KNOWN = res;
-      const done = anki.replace ? 'anki_changed' : 'known_imported';
       closeAnkiDialog();
-      renderKnownWords(`<div class="notice ok" role="status">${esc(t(done, { name: res.source.name, words: fmt(res.source.words) }))}</div>`);
+      renderKnownWords(ankiDone(res, anki.replace ? 'anki_changed' : 'known_imported'));
+    }
+    function ankiDone(res, key) {
+      const words = fmt(res.source.words);
+      let text = res.into ? t('anki_into', { name: res.into, big: res.source.name, words })
+        : t(key, { name: res.source.name, words });
+      const removed = res.removed || [];
+      if (removed.length === 1) text += ' ' + t('anki_removed', { name: removed[0] });
+      else if (removed.length) text += ' ' + t('anki_removed_n', { n: fmt(removed.length) });
+      if (res.gone && res.gone.length) text += ' ' + t('anki_gone', { decks: res.gone.join(', ') });
+      return `<div class="notice ok" role="status">${esc(text)}</div>`;
     }
     async function updateAnkiList(id, button) {
       button.disabled = true;
@@ -433,7 +442,6 @@
       button.disabled = false;
       if (res.error) { knownMessage(ankiError(res)); return; }
       KNOWN = res;
-      const gone = res.gone && res.gone.length ? ` ${t('anki_gone', { decks: res.gone.join(', ') })}` : '';
-      renderKnownWords(`<div class="notice ok" role="status">${esc(t('anki_updated', { name: res.source.name, words: fmt(res.source.words) }) + gone)}</div>`);
+      renderKnownWords(ankiDone(res, 'anki_updated'));
     }
 

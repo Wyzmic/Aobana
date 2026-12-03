@@ -38,7 +38,7 @@ say "App files in $AOBANA_DIR"
 if [ -d "$AOBANA_DIR" ]; then
     for f in $PHONE_FILES $OLD_ROOT_FILES; do rm -rf "${AOBANA_DIR:?}/$f"; done
     rmdir "$AOBANA_DIR/data" 2>/dev/null
-    for name in Subtitles Books Manga Custom; do rmdir "$AOBANA_DIR/content/$name" 2>/dev/null; done
+    for name in Subtitles Books Manga Audiobooks Custom; do rmdir "$AOBANA_DIR/content/$name" 2>/dev/null; done
     rmdir "$AOBANA_DIR/content" 2>/dev/null
     if rmdir "$AOBANA_DIR" 2>/dev/null; then
         echo "removed (nothing of yours was in it, so the folder went too)"

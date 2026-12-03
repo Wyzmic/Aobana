@@ -60,7 +60,7 @@ NATIVE_RB_TAIL_RE = re.compile(r'[ぁ-ゖァ-ヺーｰﾞﾟ 　]+')
 
 
 def ruby_re_for(media: str):
-    if media == 'custom':
+    if media in ('custom', 'audio'):
         return re.compile(r'(?!)')
     return BOOK_RUBY_RE if media in ('epub', 'manga') else RUBY_RE
 
@@ -88,7 +88,7 @@ def custom_ruby(line):
     return ''.join(parts), marks, readings
 
 
-MEDIA_NAMES = ('subs', 'epub', 'manga', 'custom')
+MEDIA_NAMES = ('subs', 'epub', 'manga', 'custom', 'audio')
 
 
 def media_connections(dbs, db_epub=None, db_manga=None):
@@ -351,6 +351,40 @@ EPUB_STR_REPLACEMENTS = [
 ]
 
 CUSTOM_STR_REPLACEMENTS = []
+# An audiobook's subtitle is the book's own text, and its list is its own: a rule changes how a
+# line looks and is searched, never what the voice says. No word, bracket, number or reading goes;
+# only a space after a mark that ends a clause, and a mark no one sees. A run of dots or dashes is
+# written one way, as the subtitles write it: …… and longer are …, and two or more dashes, ── ―――
+# ─― alike, are ―― (AUDIO_DASH_RUN). A lone dash stays: it is a hyphen or a long vowel more often
+# (ＡＲＸ─７, 紀尾井町３─２３, メッセ─ジ, ２—１). 〜 and ～ stay as written: every
+# tokenizer reads ～ as 〜, so the words are the same either way.
+# The books' list also drops a space before an opening bracket or before …; an audiobook keeps those
+# (青年　……いや: a speaker's name before his words). audiobook_input.tidy applies it.
+AUDIO_STR_REPLACEMENTS = [
+    ("\u200b", ""), ("\u200c", ""), ("\u200d", ""), ("\u2060", ""), ("\ufeff", ""),
+    ("？　", "？"), ("？ ", "？"), ("！　", "！"), ("！ ", "！"),
+    ("。　", "。"), ("。 ", "。"), (" 。", "。"),
+    ("、　", "、"), ("、 ", "、"), (" 、", "、"),
+    ("」　", "」"), ("」 ", "」"), ("』　", "』"), ("』 ", "』"),
+    ("）　", "）"), ("） ", "）"), ("〉　", "〉"), ("〉 ", "〉"),
+    ("》　", "》"), ("》 ", "》"), ("】　", "】"), ("】 ", "】"),
+    ("……", "…"),
+]
+AUDIO_DASH_RUN = re.compile('[―─—]{2,}')
+# A half-width ? or ! that a Japanese character stands before, or that kana or a kanji follows, is the
+# full-width one (ほんと!?, 言うな!! 」); beside Latin letters it stays (go!, watch?v=, minute?）).
+# The same on a query, so a search typed either way finds it (engine.media_query).
+AUDIO_MARK_RE = re.compile('(?<=[ぁ-ゟァ-ヿー㐀-鿿豈-﫿々〆〇～〜…‥―─、。「」『』（）〈〉《》【】？！])[?!]+'
+                           '|[?!]+(?=[ぁ-ゟァ-ヿー㐀-鿿豈-﫿々〆〇])')
+_AUDIO_MARKS = str.maketrans({"?": "？", "!": "！"})
+
+
+def audio_marks(text):
+    return AUDIO_MARK_RE.sub(lambda m: m.group().translate(_AUDIO_MARKS), text) if ('?' in text or '!' in text) else text
+
+
+def audio_dashes(text):
+    return AUDIO_DASH_RUN.sub('――', text)
 
 
 MANGA_STR_REPLACEMENTS = [
@@ -704,7 +738,7 @@ def drop_ruby_lexicon(conn, source_ids):
     conn.executemany("DELETE FROM ruby_lexicon WHERE source_id = ?", [(s,) for s in source_ids])
 
 
-MEDIA_TABLES = {"subs": "subtitles", "epub": "epubs", "manga": "manga", "custom": "custom"}
+MEDIA_TABLES = {"subs": "subtitles", "epub": "epubs", "manga": "manga", "custom": "custom", "audio": "audio"}
 
 
 def missing_tables(conn, media) -> list:
@@ -983,7 +1017,10 @@ def is_appledouble_name(fname: str) -> bool:
     return fname.startswith('._')
 
 
-MEDIA_EXTS = {"subs": (".srt", ".ass", ".ssa"), "epub": (".epub",), "manga": (".mokuro",), "custom": (".txt", ".md")}
+MEDIA_EXTS = {"subs": (".srt", ".ass", ".ssa"), "epub": (".epub",), "manga": (".mokuro",), "custom": (".txt", ".md"),
+              "audio": (".srt",)}
+# An audiobook's audio beside its subtitle is its own file, not a stray one.
+AUDIO_FILE_EXTS = (".m4b", ".m4a", ".mp3", ".aac", ".ogg", ".opus", ".flac", ".wav")
 
 
 def media_file(fname: str, media: str) -> bool:
@@ -1002,7 +1039,7 @@ def media_walk(root: str, media: str, errors=None):
         for f in filenames:
             if media_file(f, media):
                 kept.append(f)
-            elif not f.startswith('.'):
+            elif not f.startswith('.') and not (media == 'audio' and f.lower().endswith(AUDIO_FILE_EXTS)):
                 other += 1
         yield dirpath, kept, other
 
@@ -1100,9 +1137,11 @@ def _ready_output():
 def emit(kind: str, text: str, quiet: bool = False, **fields):
     if not _OUTPUT_READY:
         _ready_output()
-    if kind == 'phase':
+    if kind in ('phase', 'summary'):
         from aobana.indexing import run_control
-        if run_control.CURRENT:
+        if run_control.CURRENT and kind == 'summary':
+            run_control.CURRENT.end_heartbeat()
+        elif run_control.CURRENT:
             run_control.CURRENT.publish(phase=fields.get('phase', ''),
                 phase_done=fields.get('done',0), phase_total=fields.get('total',0))
     if os.environ.get(_JSONL_ENV) == "1":
@@ -1320,7 +1359,7 @@ def tokenizer_identity(recorded=None) -> dict:
     return ident
 
 
-INDEX_FORMAT = {"subs": 5, "epub": 9, "manga": 2, "custom": 7}
+INDEX_FORMAT = {"subs": 5, "epub": 9, "manga": 2, "custom": 7, "audio": 1}
 FORMAT_SCOPE = {("subs", 3): (".ass", ".ssa"), ("custom", 5): (".json",)}
 
 
@@ -1477,6 +1516,53 @@ def sudachi_dictionary():
     return _SUDACHI_DICTIONARY[0]
 
 
+# The Windows IME types ～ (U+FF5E) and the Mac's 〜 (U+301C), and Sudachi reads them apart: 〜 in a
+# word is a long vowel (う〜ん ううん, あ〜あ ああ), ～ a mark (う～ん うん, あ～あ あっ ～ あっ). So every
+# tokenizer reads ～ as 〜, a line's words and a query's alike. The text is not changed.
+TILDE_FOLD = str.maketrans('～', '〜')
+
+
+class _AsWritten:
+    __slots__ = ('_word', '_text')
+
+    def __init__(self, word, text):
+        self._word, self._text = word, text
+
+    def surface(self):
+        return self._text[self._word.begin():self._word.end()]
+
+    raw_surface = surface
+
+    def __str__(self):
+        return self.surface()
+
+    def __len__(self):
+        return len(self._word)
+
+    def __getattr__(self, name):
+        return getattr(self._word, name)
+
+
+class SudachiTokenizer:
+    __slots__ = ('as_written',)
+
+    def __init__(self, tok):
+        self.as_written = tok
+
+    def tokenize(self, text, mode=None):
+        if '～' not in text:
+            return self.as_written.tokenize(text, mode)
+        return [_AsWritten(w, text) for w in self.as_written.tokenize(text.translate(TILDE_FOLD), mode)]
+
+
+def sudachi_tokenizer():
+    return SudachiTokenizer(sudachi_dictionary().create())
+
+
+def read_before_fold(text):
+    return text.replace('〜', '～') if ('～' in text or '〜' in text) else None
+
+
 def sudachi_pieces(text: str):
     if len(text.encode('utf-8')) <= SUDACHI_MAX_BYTES:
         return [text]
@@ -1508,7 +1594,7 @@ def has_readable(text):
 def stored_display_length(line, media):
     if not line:
         return 0
-    if media == "custom":
+    if media in ("custom", "audio"):
         processed = line
     elif media == "epub":
         if BOOK_DISPLAY_RUBY_RE.search(line):
@@ -1521,13 +1607,19 @@ def stored_display_length(line, media):
     return len(DISPLAY_NONWORD_RE.sub('', DISPLAY_PUNCT_RE.sub('', processed)))
 
 
+def reraise_interrupted(error):
+    if isinstance(error, sqlite3.OperationalError) and 'interrupted' in str(error):
+        raise error
+
+
 def has_line_lengths(conn) -> bool:
     try:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'line_lengths'").fetchone() is None:
             return False
         row = conn.execute("SELECT v FROM meta WHERE k = 'line_lengths_version'").fetchone()
         return row is not None and row[0] == LINE_LENGTHS_VERSION
-    except sqlite3.Error:
+    except sqlite3.Error as error:
+        reraise_interrupted(error)
         return False
 
 
@@ -1641,7 +1733,8 @@ def token_surfaces(clean_text, blob):
 def has_token_lengths(conn) -> bool:
     try:
         return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_lengths'").fetchone() is not None
-    except sqlite3.Error:
+    except sqlite3.Error as error:
+        reraise_interrupted(error)
         return False
 
 

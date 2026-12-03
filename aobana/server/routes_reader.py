@@ -7,12 +7,16 @@ from aobana.server import app as server
 app = server.app
 
 
+def _window(name, default):
+    # Lines either side of the match, for the AutoImage context fill: clamped to 0-10; absent
+    # means the page's own window
+    n = request.args.get(name, type=int)
+    return default if n is None else max(0, min(10, n))
+
+
 def _custom_context(conn, rowid, file, q):
     from aobana.search.custom import context_page
-    def window(name):
-        n = request.args.get(name, type=int)
-        return 3 if n is None else max(0, min(10, n))
-    return jsonify(context_page(conn, rowid, file, q, window('before'), window('after'))
+    return jsonify(context_page(conn, rowid, file, q, _window('before', 3), _window('after', 3))
                    if conn is not None else {'lines': [], 'focus_index': 0})
 
 @app.route("/api/episodes", methods=["GET"])
@@ -43,8 +47,10 @@ def api_episodes():
                 if count_sql:
                     item["lines"] = row["lines"]
                 files_data.append(item)
-        except Exception:
-            pass
+        except Exception as error:
+            # An index run holding the database: busy (503), never an empty list
+            if server.index_busy(error):
+                raise
 
     book_chapters = False
     if not files_data and media in ("all", "epub") and db_epub is not None:
@@ -70,8 +76,9 @@ def api_episodes():
                 return (int(m.group(1)) if m else 0, item["file"])
             files_data.sort(key=chapter_number)
             book_chapters = bool(files_data)
-        except Exception:
-            pass
+        except Exception as error:
+            if server.index_busy(error):
+                raise
 
     db_manga = server.get_manga_db()
     if not files_data and media in ("all", "manga") and db_manga is not None:
@@ -82,14 +89,30 @@ def api_episodes():
                 file_key = f"{folder}\\{row['volume']}"
                 if not any(x["file"] == file_key for x in files_data):
                     files_data.append({"file": file_key, "title": format_manga_title(file_key)})
-        except Exception:
-            pass
+        except Exception as error:
+            if server.index_busy(error):
+                raise
+
+    if not files_data and media in ("all", "audio"):
+        from aobana.server.routes_audiobook import episodes
+        try:
+            files_data = episodes(server.get_audio_db(), folder)
+        except sqlite3.OperationalError as error:
+            if server.index_busy(error):
+                raise
+        if files_data:
+            return jsonify({"files": files_data})
 
     if files_data and not book_chapters:
         from aobana.search.titles import episode_order
         episode_order(files_data, grouping='subfolders' in files_data[0])
 
     return jsonify({"files": files_data})
+
+def _audio_context(rowid, q):
+    from aobana.server.routes_audiobook import context
+    return context(rowid, q)
+
 
 @app.route("/api/context", methods=["GET"])
 def api_context():
@@ -103,6 +126,8 @@ def api_context():
         return _custom_context(server.get_custom_db(), rowid, file, q)
     if media == "manga":
         return _manga_context(server.get_manga_db(), rowid, file, q)
+    if media == "audio":
+        return _audio_context(rowid, q)
 
     db_subs, db_epub = server.get_db()
     from aobana.search.engine import _search_targets, reader_target
@@ -120,6 +145,8 @@ def api_context():
         return _custom_context(server.get_custom_db(), rowid, file, q)
     if media == "manga":
         return _manga_context(db_manga, rowid, file, q)
+    if media == "audio":
+        return _audio_context(rowid, q)
 
     if not file:
         for table, conn, kind in targets:
@@ -132,14 +159,12 @@ def api_context():
             return _manga_context(db_manga, rowid, file, q)
         if media == 'custom':
             return _custom_context(server.get_custom_db(), rowid, file, q)
+        if media == 'audio':
+            return _audio_context(rowid, q)
 
     if not file:
         return jsonify({"error": "Missing file or unknown rowid"}), 400
 
-    def window(name, default):
-        n = request.args.get(name, type=int)
-        return default if n is None else max(0, min(10, n))
-        
     rows = []
     
     is_epub = False
@@ -152,8 +177,10 @@ def api_context():
             chk = db_epub.execute("SELECT 1 FROM epubs WHERE rowid = ? AND file = ?", (rowid, file)).fetchone()
             if chk:
                 is_epub = True
-        except Exception:
-            pass
+        except Exception as error:
+            # An index run holding epub.db: busy (503), never a book's line looked for in the subtitles
+            if server.index_busy(error):
+                raise
 
     if is_epub and db_epub is not None:
         try:
@@ -162,10 +189,12 @@ def api_context():
                 WHERE rowid BETWEEN ? AND ? AND file = ? 
                   AND source_id = (SELECT source_id FROM epubs WHERE rowid = ?)
                 ORDER BY rowid ASC
-            """, (rowid - window("before", 3), rowid + window("after", 3), file, rowid))
+            """, (rowid - _window("before", 3), rowid + _window("after", 3), file, rowid))
             rows = cur.fetchall()
-        except Exception:
-            pass
+        except Exception as error:
+            # An index run holding epub.db: busy (503), as a subtitle's context says, never an empty one
+            if server.index_busy(error):
+                raise
 
     if not is_epub and db_subs is not None:
         query = """
@@ -174,7 +203,7 @@ def api_context():
               AND source_id = (SELECT source_id FROM subtitles WHERE rowid = ?)
             ORDER BY rowid ASC
         """
-        cur = db_subs.execute(query, (rowid - window("before", 4), rowid + window("after", 4), file, rowid))
+        cur = db_subs.execute(query, (rowid - _window("before", 4), rowid + _window("after", 4), file, rowid))
         rows = cur.fetchall()
     
     from aobana.search.engine import query_highlight_args
@@ -213,6 +242,59 @@ def _reader_offset(conn, table, file, rowid):
     return n
 
 
+_READER_SPACE_RE = re.compile(r'[\s\u3000\u200b]+')
+
+
+def _reader_nth(conn, table, media, file, rowid, offset):
+    got = conn.execute(f"SELECT clean_text FROM {table} WHERE rowid = ?", (rowid,)).fetchone()
+    needle = _READER_SPACE_RE.sub('', (got[0] if got else '') or '')
+    if len(needle) < 2:
+        return 0
+    try:
+        if media == 'audio':
+            part = conn.execute('SELECT l.chapter, c.first_rowid FROM audio_lines l JOIN audio a ON a.rowid = l.rowid '
+                                'JOIN audio_chapters c ON c.source_id = a.source_id AND c.chapter = l.chapter WHERE l.rowid = ?',
+                                (rowid,)).fetchone()
+            if part is None or part[1] is None:
+                return 0
+            rows = conn.execute('SELECT a.clean_text FROM audio a JOIN audio_lines l ON l.rowid = a.rowid '
+                                'WHERE a.rowid >= ? AND a.rowid < ? AND l.chapter = ? ORDER BY a.rowid', (part[1], rowid, part[0]))
+        else:
+            rows = conn.execute(f'SELECT clean_text FROM {table} WHERE rowid >= ? AND rowid < ? AND file = ? ORDER BY rowid',
+                                (rowid - offset, rowid, file))
+        before = ''.join(_READER_SPACE_RE.sub('', r[0] or '') for r in rows)
+    except sqlite3.OperationalError as error:
+        if server.index_busy(error):
+            raise
+        return 0
+    return _copies_before(before, needle)
+
+
+def _custom_nth(conn, rowid):
+    from aobana.search.custom import _content
+    try:
+        got = conn.execute(f'SELECT c0, c2 FROM {_content(conn)} WHERE id = ?', (rowid,)).fetchone()
+        needle = _READER_SPACE_RE.sub('', (got[1] if got else '') or '')
+        if len(needle) < 2:
+            return 0
+        rows = conn.execute(f'SELECT c2 FROM {_content(conn)} WHERE c0 = ? AND id < ? ORDER BY id', (got[0], rowid))
+        before = ''.join(_READER_SPACE_RE.sub('', r[0] or '') for r in rows)
+    except sqlite3.OperationalError as error:
+        if server.index_busy(error):
+            raise
+        return 0
+    return _copies_before(before, needle)
+
+
+def _copies_before(before, needle):
+    text, n = before + needle, 0
+    at = text.find(needle)
+    while 0 <= at < len(before):
+        n += 1
+        at = text.find(needle, at + len(needle))
+    return n
+
+
 @app.route("/api/reader/at", methods=["GET"])
 def api_reader_at():
     media = request.args.get("media", "").strip().lower()
@@ -227,7 +309,9 @@ def api_reader_at():
         place = reader_place(conn, rowid, file, text) if conn is not None else None
         if place is None:
             return jsonify({"status": "file_gone"})
-        return jsonify({"status": "ok" if place.pop("found") else "line_gone", "media": media, "rowid": rowid, **place})
+        found = place.pop("found")
+        return jsonify({"status": "ok" if found else "line_gone", "media": media, "rowid": rowid,
+                        "nth": _custom_nth(conn, rowid) if found else 0, **place})
     from aobana.search.engine import _search_targets, _file_lookup
     db_subs, db_epub = server.get_db()
     targets = _search_targets(server._media_connections(db_subs, db_epub), db_epub, media, server.get_manga_db())
@@ -242,8 +326,14 @@ def api_reader_at():
         return jsonify({"status": "file_gone", "media": media, "folder": folder})
     row = conn.execute(f"SELECT file, line FROM {table} WHERE rowid = ?", (rowid,)).fetchone()
     found = row is not None and row[0] == file and (not text or row[1] == text)
+    offset = _reader_offset(conn, table, file, rowid) if found else 0
+    # Reading mode finds the line by its text; `nth` says which copy where the part has it twice
+    nth = _reader_nth(conn, table, media, file, rowid, offset) if found and media != 'manga' else 0
+    # An audiobook's part in Reading mode is its chapter: the row's own, since a saved line keeps no chapter
+    part = conn.execute('SELECT chapter FROM audio_lines WHERE rowid = ?', (rowid,)).fetchone() if found and media == 'audio' else None
     return jsonify({"status": "ok" if found else "line_gone", "media": media, "file": file, "folder": folder,
-                    "rowid": rowid, "offset": _reader_offset(conn, table, file, rowid) if found else 0})
+                    "rowid": rowid, "offset": offset, "nth": nth,
+                    **({"chapter_no": part[0]} if part is not None and part[0] is not None else {})})
 
 
 def _manga_context(db_manga, rowid, file, q):
@@ -255,16 +345,12 @@ def _manga_context(db_manga, rowid, file, q):
     if not file:
         return jsonify({"error": "Missing file or unknown rowid"}), 400
 
-    def window(name, default):
-        n = request.args.get(name, type=int)
-        return default if n is None else max(0, min(10, n))
-
     rows = db_manga.execute("""
         SELECT rowid, line, clean_text FROM manga
         WHERE rowid BETWEEN ? AND ? AND file = ?
           AND source_id = (SELECT source_id FROM manga WHERE rowid = ?)
         ORDER BY rowid ASC
-    """, (rowid - window("before", 4), rowid + window("after", 4), file, rowid)).fetchall()
+    """, (rowid - _window("before", 4), rowid + _window("after", 4), file, rowid)).fetchall()
     from aobana.search.engine import query_highlight_args
     from aobana.search.furigana import highlight_and_furigana, work_key
     hl = query_highlight_args(q)
@@ -284,7 +370,8 @@ def api_locate():
     db_subs, db_epub = server.get_db()
     db_manga = server.get_manga_db()
     db_custom = server.get_custom_db() if media_req == "custom" else None
-    if db_subs is None and db_epub is None and db_manga is None and db_custom is None:
+    db_audio = server.get_audio_db() if media_req == "audio" else None
+    if db_subs is None and db_epub is None and db_manga is None and db_custom is None and db_audio is None:
         return jsonify({"rows": []})
 
     from aobana.search.furigana import tagger
@@ -339,6 +426,8 @@ def api_locate():
         corpora.append((db_manga, "manga", "manga"))
     if db_custom is not None:
         corpora.append((db_custom, "custom", "custom"))
+    if db_audio is not None:
+        corpora.append((db_audio, "audio", "audio"))
     rows, scan = [], []
     for corpus in corpora:
         got = query_corpus(*corpus) if match else None
@@ -352,7 +441,11 @@ def api_locate():
         rows.extend(query_corpus(*corpus, scan=True))
 
     rows.sort(key=lambda r: len(r.get("clean_text") or ""))
-    return jsonify({"rows": rows[:500]})
+    rows = rows[:500]
+    if db_audio is not None:
+        from aobana.search import audiobook
+        audiobook.decorate(rows, db_audio)
+    return jsonify({"rows": rows})
 
 RELOCATE_MAX = 5000
 
@@ -360,7 +453,10 @@ RELOCATE_MAX = 5000
 @app.route("/api/relocate", methods=["POST"])
 def api_relocate():
     server._require_page()
-    sent = (request.get_json(silent=True) or {}).get("items", [])
+    body = request.get_json(silent=True)
+    sent = body.get("items", []) if isinstance(body, dict) else []
+    if not isinstance(sent, list):
+        return jsonify({"error": "items must be a list"}), 400
     # RELOCATE_MAX a request; the page sends more in batches, and an answer that cut says how many
     items = sent[:RELOCATE_MAX]
     db_subs, db_epub = server.get_db()
@@ -368,11 +464,16 @@ def api_relocate():
     from aobana.search.furigana import tagger
     out = []
     for it in items:
+        if not isinstance(it, dict):
+            out.append(None)
+            continue
+        # An audiobook star too: looked up among the subtitles it answered gone, and the page dropped it
         db, table = {"epub": (db_epub, "epubs"), "manga": (db_manga, "manga"),
-                     "custom": (server.get_custom_db(), "custom")}.get(
+                     "custom": (server.get_custom_db(), "custom"), "audio": (server.get_audio_db(), "audio")}.get(
             it.get("media_type"), (db_subs, "subtitles"))
         line, rowid, file = it.get("line") or "", it.get("rowid"), it.get("file") or ""
-        if db is None or not line or rowid is None:
+        if (db is None or not isinstance(line, str) or not line or not isinstance(file, str)
+                or not isinstance(rowid, int) or isinstance(rowid, bool)):
             out.append(None)
             continue
         r = db.execute(f"SELECT file, line FROM {table} WHERE rowid = ?", (rowid,)).fetchone()
@@ -405,7 +506,8 @@ def api_relocate():
             best = min(exact_rows,key=lambda x:(x['file'] != file,abs(x['rowid']-rowid)))
             out.append({'rowid':best['rowid'],'file':best['file']})
             continue
-        if kind == 'custom':
+        # An audiobook's sentence has no ruby marks of its own
+        if kind in ('custom', 'audio'):
             text = line.strip()
         else:
             ruby = server.RUBY_RE if it.get("media_type") not in ("epub", "manga") else server.BOOK_RUBY_RE
@@ -431,7 +533,37 @@ def api_relocate():
         same = [x for x in rows if x["line"] == line and work(x['file']) == work(file)]
         best = (min(same, key=lambda x: (work(x["file"]) != work(file), abs(x["rowid"] - rowid))) if same else None)
         out.append({"rowid": best["rowid"], "file": best["file"]} if best else {"gone": True})
-    return jsonify({"items": out, **({"cut": len(sent) - len(items)} if len(sent) > len(items) else {})})
+    return jsonify({"items": out, "audio": _saved_audio(items, out),
+                    **({"cut": len(sent) - len(items)} if len(sent) > len(items) else {})})
+
+
+def _saved_audio(items, moved):
+    rows = {"custom": {}, "audio": {}}
+    for at, (it, to) in enumerate(zip(items, moved)):
+        kind = it.get("media_type") if isinstance(it, dict) else None
+        rowid = (to or it).get("rowid") if kind in rows and not (to or {}).get("gone") else None
+        if isinstance(rowid, int) and not isinstance(rowid, bool):
+            rows[kind][at] = {"rowid": rowid, "media_type": kind}
+    found = [None] * len(items)
+    db_audio, db_custom = server.get_audio_db(), server.get_custom_db()
+    if rows["audio"] and db_audio is not None:
+        from aobana.search import audiobook
+        audiobook.decorate(list(rows["audio"].values()), db_audio)
+    if rows["custom"] and db_custom is not None:
+        from aobana.search.custom import custom_lines_of
+        # A Custom line's audio is its table's own column, where the table has one
+        try:
+            lines = custom_lines_of(db_custom, [row["rowid"] for row in rows["custom"].values()])
+        except sqlite3.OperationalError:
+            lines = {}
+        for row in rows["custom"].values():
+            line = lines.get(row["rowid"])
+            row["audio"] = dict(line).get("audio") if line is not None else None
+    for kind in rows:
+        for at, row in rows[kind].items():
+            if row.get("audio"):
+                found[at] = {"audio": row["audio"], **({"time": row["time"]} if row.get("time") else {})}
+    return found
 
 
 _MANGA_PAGE_MISSING = """<!doctype html><html lang="ja"><head><meta charset="utf-8">
@@ -522,9 +654,18 @@ def manga_volume_image(source_id, page):
     image = library.manga_volume_image_path(server.get_manga_db(), source_id, page)
     if not image:
         return _manga_missing()
-    response = send_file(image, conditional=True, max_age=3600)
+    # The EPUB asset route's rule: image types only, anything else refused, and an SVG sandboxed. A
+    # page is opened alone in a tab, and an SVG or an .html named as a page would run its script as
+    # this site, with every route of the app in reach.
+    ext = os.path.splitext(image)[1].lower()
+    mime = _EPUB_ASSET_MIMES.get(ext)
+    if not mime:
+        return make_response("", 403)
+    response = send_file(image, mimetype=mime, conditional=True, max_age=3600)
     response.headers["Cache-Control"] = "private, max-age=3600"
     response.headers["X-Content-Type-Options"] = "nosniff"
+    if ext == ".svg":
+        response.headers["Content-Security-Policy"] = _SVG_ALONE_CSP
     return response
 
 
@@ -534,7 +675,6 @@ import json as _json
 import os
 import posixpath
 import threading
-import time as _time
 import unicodedata
 import urllib.parse
 import xml.etree.ElementTree as _ET
@@ -545,16 +685,18 @@ from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, NavigableSt
 from flask import Response
 from aobana import paths
 
-_READER_ALLOWED_MEDIA = ("epub", "subs", "manga", "custom")
+_READER_ALLOWED_MEDIA = ("epub", "subs", "manga", "custom", "audio")
 _READER_EXTRA_PROFILES = {}
 _CUSTOM_READER_HOOKS = []
 _READER_STATE_LOCK = threading.Lock()
 
 
-def register_reader_profile(key, default_layout=None, extra_enums=None):
+def register_reader_profile(key, default_layout=None, extra_enums=None, para_space=None, line_pause=False):
     _READER_EXTRA_PROFILES[str(key)] = {
         "default_layout": default_layout,
         "extra_enums": dict(extra_enums or {}),
+        "para_space": para_space,
+        "line_pause": bool(line_pause),
     }
 
 
@@ -618,10 +760,14 @@ _READER_PREFS_DEFAULT = {
     "font_size": 20,
     "font_weight": 400,
     "line_height": 1.85,
+    "para_space": 0.35,
     "font_family": "",
     "width_pct": 75,
     "height_pct": 85,
-    "scroll_size_pct": 75,
+    "scroll_width_pct": 75,
+    "scroll_height_pct": 85,
+    "pad_x_px": 32,
+    "pad_y_px": 12,
     "image_scale": 80,
     "furigana": "on",
     "writing_mode": "auto",
@@ -694,10 +840,24 @@ def _clamp_font_family(val):
     return val
 
 
+# The gap 段落の間 sets, in lines, where it is not a book's 0.35: Custom's blank line, between
+# subtitle lines, between manga text cards. A registered profile may give its own.
+_READER_PARA_SPACE_DEFAULT = {"custom": 0.5, "subs": 0.2, "manga": 0.2, "audio": 0.3}
+
+# The pause between lines while an audiobook's chapter, or a profile registered with line_pause,
+# plays on: "default" plays the audio's own, "custom" makes it line_pause_s
+# seconds, 0 to 10 by tenths, 0.5 at first (reader_prefs.js RM_LINE_PAUSE)
+_READER_LINE_PAUSES = ("default", "custom")
+_READER_LINE_PAUSE_S = (0.0, 10.0, 0.5)
+
+
 def _clamp_prefs(raw, media=""):
     out = dict(_READER_PREFS_DEFAULT)
     extra = _READER_EXTRA_PROFILES.get(media)
-    if media == "subs":
+    out["para_space"] = _READER_PARA_SPACE_DEFAULT.get(media, out["para_space"])
+    if extra and isinstance(extra.get("para_space"), (int, float)):
+        out["para_space"] = float(extra["para_space"])
+    if media in ("subs", "audio"):
         out["layout"] = "continuous"
     elif extra and extra.get("default_layout") in _READER_LAYOUTS:
         out["layout"] = extra["default_layout"]
@@ -705,8 +865,25 @@ def _clamp_prefs(raw, media=""):
         for ekey, allowed in extra.get("extra_enums", {}).items():
             if allowed:
                 out[ekey] = allowed[0]
+    pauses = media == "audio" or bool(extra and extra.get("line_pause"))
+    if pauses:
+        out["line_pause"] = _READER_LINE_PAUSES[0]
+        out["line_pause_s"] = _READER_LINE_PAUSE_S[2]
+    if media == "audio":
+        # An audiobook sentence's time is off until turned on; subtitles keep sub_timestamps, on
+        out["audio_times"] = False
     if not isinstance(raw, dict):
         return out
+    if media == "audio" and isinstance(raw.get("audio_times"), bool):
+        out["audio_times"] = raw["audio_times"]
+    if pauses:
+        if raw.get("line_pause") in _READER_LINE_PAUSES:
+            out["line_pause"] = raw["line_pause"]
+        pause_s = raw.get("line_pause_s")
+        if isinstance(pause_s, (int, float)) and not isinstance(pause_s, bool):
+            lo, hi, _ = _READER_LINE_PAUSE_S
+            if lo <= pause_s <= hi:
+                out["line_pause_s"] = round(float(pause_s), 1)
     if extra:
         for ekey, allowed in extra.get("extra_enums", {}).items():
             if raw.get(ekey) in allowed:
@@ -731,22 +908,37 @@ def _clamp_prefs(raw, media=""):
         out["manga_boxes"] = raw["manga_boxes"]
     if raw.get("manga_layout") in _READER_MANGA_LAYOUTS:
         out["manga_layout"] = raw["manga_layout"]
+    legacy_scroll = None
+    if "scroll_size_pct" in raw:
+        try:
+            sv = int(raw["scroll_size_pct"])
+            if 10 <= sv <= 100:
+                legacy_scroll = sv
+        except (TypeError, ValueError, OverflowError):
+            pass
+    if legacy_scroll is not None:
+        out["scroll_width_pct"] = legacy_scroll
+        out["scroll_height_pct"] = legacy_scroll
     for key, lo, hi, cast in (
         ("font_size", 8, 72, int),
         ("font_weight", 200, 900, int),
         ("line_height", 1.0, 2.6, float),
+        ("para_space", 0.0, 1.0, float),
         ("width_pct", 10, 100, int),
         ("height_pct", 10, 100, int),
-        ("scroll_size_pct", 10, 100, int),
+        ("scroll_width_pct", 10, 100, int),
+        ("scroll_height_pct", 10, 100, int),
+        ("pad_x_px", 0, 72, int),
+        ("pad_y_px", 0, 72, int),
         ("image_scale", 25, 100, int),
         ("edge_click_width", 5, 40, int),
     ):
-        if key in raw:
+        if key in raw and not isinstance(raw[key], bool):
             try:
                 val = cast(raw[key])
                 if lo <= val <= hi:
                     out[key] = round(val, 2) if cast is float else val
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass
     for bkey in ("sub_timestamps", "show_progress", "edge_click_nav", "scroll_turn_page", "auto_hide_bar", "hide_bar_scroll", "fallback_notice"):
         if isinstance(raw.get(bkey), bool):
@@ -881,6 +1073,37 @@ def _normalize_bookmarks(work, now=None, media=None):
     return out
 
 
+def _work_folder(media, folder):
+    if media == "custom" and isinstance(folder, str) and "/" in folder:
+        return folder.split("/")[0]
+    return folder
+
+
+def _fold_custom_keys(works, merge):
+    for wkey in [k for k in works if isinstance(k, str) and k.startswith("custom:") and "/" in k]:
+        sub = works.pop(wkey)
+        root = "custom:" + _work_folder("custom", wkey[len("custom:"):])
+        works[root] = merge(works[root], sub) if root in works else sub
+    return works
+
+
+def _merge_works(a, b):
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return a if isinstance(a, dict) else b
+    newer, older = (b, a) if int(b.get("updated_at") or 0) > int(a.get("updated_at") or 0) else (a, b)
+    out = dict(newer)
+    bms = [x for w in (newer, older) for x in (w.get("bookmarks") or []) if isinstance(x, dict)]
+    if bms:
+        out["bookmarks"] = _normalize_bookmarks({"bookmarks": bms}, now=0, media="custom")
+    return out
+
+
+def _merge_notes(a, b):
+    a = a if isinstance(a, list) else []
+    ids = {n.get("id") for n in a if isinstance(n, dict)}
+    return a + [n for n in (b if isinstance(b, list) else []) if not (isinstance(n, dict) and n.get("id") in ids)]
+
+
 def _clean_work_state(raw, existing=None, media=None):
     out = dict(existing) if isinstance(existing, dict) else {}
     now = int(datetime.datetime.now().timestamp())
@@ -956,7 +1179,7 @@ def _read_reader_state():
                 pass
     prefs = _clamp_media_prefs(data.get("prefs"))
     works = data.get("works") if isinstance(data.get("works"), dict) else {}
-    return {"prefs": prefs, "works": works}
+    return {"prefs": prefs, "works": _fold_custom_keys(works, _merge_works)}
 
 
 def last_read_times():
@@ -987,18 +1210,7 @@ def _write_reader_state(doc):
         _json.dump(doc, fh, ensure_ascii=False, indent=2)
         fh.flush()
         os.fsync(fh.fileno())
-    for attempt in range(20):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            if attempt == 19:
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
-                raise
-            _time.sleep(0.05)
+    paths.replace_file(tmp, path)
 
 
 _EPUB_HTML_EXTS = (".xhtml", ".html", ".htm")
@@ -1008,6 +1220,9 @@ _EPUB_ASSET_MIMES = {
     ".gif": "image/gif", ".webp": "image/webp", ".avif": "image/avif",
     ".bmp": "image/bmp", ".svg": "image/svg+xml",
 }
+# An SVG opened alone in a tab runs no script (sandbox) and fetches nothing from any address but
+# its own data: images and inline styles. Shown in the reader through <img>, an SVG fetches nothing.
+_SVG_ALONE_CSP = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; sandbox"
 _EPUB_DROP_TAGS = {
     "script", "style", "iframe", "frame", "frameset", "object", "embed",
     "applet", "form", "input", "button", "textarea", "select", "option",
@@ -1076,7 +1291,7 @@ _CSS_STRIP_PROPS = {
     "column-count", "column-width", "columns", "cursor",
 }
 _CSS_ROOT_STRIP_PROPS = {
-    "font-size", "line-height", "font-family", "color", "background", "background-color",
+    "font-size", "line-height", "font-family", "font-weight", "color", "background", "background-color",
     "width", "height", "min-width", "min-height", "max-width", "max-height", "margin", "padding",
 }
 _WM_DECL_RE = re.compile(r"(?:^|[;\s])(?:-webkit-|-epub-|-ms-)?writing-mode\s*:\s*([a-z-]+)", re.I)
@@ -1392,48 +1607,50 @@ def _sanitize_epub_css(raw_css_list, scope="#rm-epub-root"):
         for sel_raw, decls_raw in _iter_css_rules(css):
             if "@" in sel_raw or ";" in sel_raw or _css_value_dangerous(sel_raw):
                 continue
-            sels = []
-            is_root_sel = False
+            root_sels, other_sels = [], []
             for s in sel_raw.split(","):
                 s = s.strip()
                 if not s or "@" in s or ";" in s or _css_value_dangerous(s):
                     continue
                 low = s.lower()
                 if low in ("html", "body", ":root", "html body"):
-                    is_root_sel = True
-                    sels.append(scope)
+                    if scope not in root_sels:
+                        root_sels.append(scope)
                 else:
                     s_fixed = re.sub(r"^(?:html|body)\b", "", s, flags=re.I).strip()
                     if s_fixed[:1] in ("~", "+") or re.match(r"^(?:html|body)\b", s_fixed, re.I):
                         continue
                     s_fixed = _CSS_ID_SEL_RE.sub(_css_id_sel, s_fixed)
-                    sels.append(f"{scope} {s_fixed}" if s_fixed else scope)
-            if not sels:
-                continue
-            kept = []
-            for decl in decls_raw.split(";"):
-                if ":" not in decl:
+                    other_sels.append(f"{scope} {s_fixed}" if s_fixed else scope)
+            # A root selector listed with others strips the root's spacing and size from itself only
+            for sels, is_root_sel in ((root_sels, True), (other_sels, False)):
+                if not sels:
                     continue
-                prop, val = decl.split(":", 1)
-                prop = _css_unescape(prop.strip()).lower()
-                val = val.strip()
-                if not prop or not val or not _CSS_PROP_RE.fullmatch(prop):
-                    continue
-                if prop in _CSS_STRIP_PROPS:
-                    continue
-                if is_root_sel and prop in _CSS_ROOT_STRIP_PROPS:
-                    continue
-                if prop == "line-height":
-                    continue
-                if prop in ("font-family", "font") and "monospace" not in val.lower():
-                    continue
-                if _css_value_dangerous(val) or _css_value_dangerous(prop):
-                    continue
-                if prop in ("font-size", "line-height") and re.search(r"(?:vh|vw|dvh|dvw|svh|svw)", val, re.I):
-                    continue
-                kept.append(f"{prop}: {val}")
-            if kept:
-                out_rules.append(f"{', '.join(sels)} {{ {'; '.join(kept)}; }}")
+                kept = []
+                for decl in decls_raw.split(";"):
+                    if ":" not in decl:
+                        continue
+                    prop, val = decl.split(":", 1)
+                    prop = _css_unescape(prop.strip()).lower()
+                    val = val.strip()
+                    if not prop or not val or not _CSS_PROP_RE.fullmatch(prop):
+                        continue
+                    if prop in _CSS_STRIP_PROPS:
+                        continue
+                    if is_root_sel and (prop in _CSS_ROOT_STRIP_PROPS or prop.startswith(("margin-", "padding-"))
+                                        or prop.endswith(("inline-size", "block-size"))):
+                        continue
+                    if prop == "line-height":
+                        continue
+                    if prop in ("font-family", "font") and "monospace" not in val.lower():
+                        continue
+                    if _css_value_dangerous(val) or _css_value_dangerous(prop):
+                        continue
+                    if prop in ("font-size", "line-height") and re.search(r"(?:vh|vw|dvh|dvw|svh|svw)", val, re.I):
+                        continue
+                    kept.append(f"{prop}: {val}")
+                if kept:
+                    out_rules.append(f"{', '.join(sels)} {{ {'; '.join(kept)}; }}")
     return "\n".join(out_rules)
 
 
@@ -1450,6 +1667,134 @@ def _sanitize_inline_style(style_val):
         if prop in _SAFE_INLINE_PROPS and val and not _css_value_dangerous(val):
             kept.append(f"{prop}: {val}")
     return "; ".join(kept)
+
+
+# Markdown prose a book's converter left in a plain code box: a heading line, list items, sentences
+# that end in 。, and nothing that reads as code until the lines of code that may end the box.
+_MD_HEAD_RE = re.compile(r"^(#{1,6}[ \t]+)(\S.*?)[ \t]*$")
+_MD_ITEM_RE = re.compile(r"^([ \t]*)([-*+]|\d{1,3}[.)])([ \t]+)(\S.*?)[ \t]*$")
+_MD_JA_RE = re.compile(r"[ぁ-ヿ㐀-鿿]")
+_MD_CODE_RE = re.compile(r"[{};=<>$|\\]|^\s*(?://|/\*|#!)")
+_MD_LANG_RE = re.compile(r"^(.*。)([A-Za-z][A-Za-z0-9+#-]{0,15})$")
+_MD_INLINE_RE = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*|`([^`\n]+)`")
+
+
+def _md_prose_pre(pre):
+    if pre.get("class"):
+        return None
+    kids = [k for k in pre.contents if not (type(k) is NavigableString and not k.strip())]
+    host = pre
+    if len(kids) == 1 and isinstance(kids[0], Tag) and kids[0].name == "code":
+        host = kids[0]
+        if host.get("class"):
+            return None
+    if not host.contents or any(type(k) is not NavigableString for k in host.contents):
+        return None
+    lines = host.get_text().replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    tail = len(lines)
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        if _MD_CODE_RE.search(line) or not (_MD_HEAD_RE.match(line) or _MD_ITEM_RE.match(line) or _MD_JA_RE.search(line)):
+            tail = i
+            break
+    prose, code = lines[:tail], lines[tail:]
+    md = [x for x in prose if x.strip()]
+    heads = sum(1 for x in md if _MD_HEAD_RE.match(x))
+    lang = ""
+    last = len(prose) - 1
+    while last >= 0 and not prose[last].strip():
+        last -= 1
+    if code and last >= 0:
+        m = _MD_LANG_RE.match(prose[last].rstrip())
+        if m:
+            prose[last], lang = m.group(1), m.group(2)
+    sentences = sum(1 for x in prose if x.strip() and not _MD_HEAD_RE.match(x) and not _MD_ITEM_RE.match(x)
+                    and x.rstrip().endswith("。"))
+    if heads < 1 or sentences < 2 or len(md) < 5 or len(md) < 2 * sum(1 for x in code if x.strip()):
+        return None
+    return prose, lang, code
+
+
+def _md_mark(parent, text):
+    # A Markdown mark stays in the page as text, so places after the box keep their count; it is
+    # drawn at no size (app.css .rm-mdbox-mark).
+    mark = Tag(name="span")
+    mark["class"] = ["rm-mdbox-mark"]
+    mark.append(NavigableString(text))
+    parent.append(mark)
+
+
+def _md_inline(parent, text):
+    pos = 0
+    for m in _MD_INLINE_RE.finditer(text):
+        if m.start() > pos:
+            parent.append(NavigableString(text[pos:m.start()]))
+        if m.group(1) is not None:
+            el, mark, inner = Tag(name="strong"), "**", m.group(1)
+        else:
+            el, mark, inner = Tag(name="code"), "`", m.group(2)
+        _md_mark(el, mark)
+        el.append(NavigableString(inner))
+        _md_mark(el, mark)
+        parent.append(el)
+        pos = m.end()
+    if pos < len(text):
+        parent.append(NavigableString(text[pos:]))
+
+
+def _render_md_pre(pre, prose, lang, code):
+    box = Tag(name="div")
+    box["class"] = ["rm-mdbox"]
+    if pre.get("id"):
+        box["id"] = pre["id"]
+    indents = []
+    for line in prose:
+        if not line.strip():
+            continue
+        head = _MD_HEAD_RE.match(line)
+        item = None if head else _MD_ITEM_RE.match(line)
+        el = Tag(name="div")
+        if head:
+            indents = []
+            el["class"] = ["rm-mdbox-h", f"rm-mdbox-h{min(4, head.group(1).count('#'))}"]
+            _md_mark(el, head.group(1))
+            _md_inline(el, head.group(2))
+        elif item:
+            indent = len(item.group(1).expandtabs(4))
+            while indents and indents[-1] >= indent:
+                indents.pop()
+            depth = min(3, len(indents))
+            indents.append(indent)
+            ordered = item.group(2)[0].isdigit()
+            el["class"] = ["rm-mdbox-li", "rm-mdbox-ol" if ordered else "rm-mdbox-ul", f"rm-mdbox-d{depth}"]
+            if ordered:
+                num = Tag(name="span")
+                num["class"] = ["rm-mdbox-num"]
+                num.append(NavigableString(item.group(2)))
+                el.append(num)
+                el.append(NavigableString(item.group(3)))
+            else:
+                _md_mark(el, item.group(2) + item.group(3))
+            _md_inline(el, item.group(4))
+        else:
+            indents = []
+            el["class"] = ["rm-mdbox-p"]
+            _md_inline(el, line.strip())
+        box.append(el)
+    while code and not code[-1].strip():
+        code.pop()
+    if code:
+        pre_out = Tag(name="pre")
+        pre_out["class"] = ["rm-mdbox-code"]
+        if lang:
+            label = Tag(name="span")
+            label["class"] = ["rm-mdbox-lang"]
+            label.append(NavigableString(lang))
+            pre_out.append(label)
+        pre_out.append(NavigableString("\n".join(code)))
+        box.append(pre_out)
+    pre.replace_with(box)
 
 
 def _sanitize_epub_fragment(root_tag, source_id, page_dir, zip_names, cur_member=None):
@@ -1518,6 +1863,10 @@ def _sanitize_epub_fragment(root_tag, source_id, page_dir, zip_names, cur_member
                 if val:
                     new_attrs["id"] = val if val.startswith("rm-ep-") else f"rm-ep-{val}"
                 continue
+            # An SVG paint names a colour; url(...) in one would fetch from the address it names, an
+            # outside server too, when the page opens.
+            if kl in ("fill", "stroke") and _css_value_dangerous(v if isinstance(v, str) else ""):
+                continue
             if kl in _EPUB_ALLOW_ATTRS:
                 new_attrs[kl] = v
         el.attrs = new_attrs
@@ -1556,6 +1905,12 @@ def _sanitize_epub_fragment(root_tag, source_id, page_dir, zip_names, cur_member
                     nxt.replace_with(NavigableString(s))
                 else:
                     nxt.extract()
+    for pre in list(root_tag.find_all("pre")):
+        if pre.parent is None or pre.find_parent("pre"):
+            continue
+        found = _md_prose_pre(pre)
+        if found:
+            _render_md_pre(pre, *found)
 
 
 def _needle_variants(line):
@@ -1735,7 +2090,9 @@ def _epub_db_fallback(db_epub, file_key, folder, reason, detail=""):
     _log_reader_fallback("epub", file_key, reason, detail)
     try:
         rng = db_epub.execute("SELECT first_rowid, last_rowid FROM chapters WHERE file = ? LIMIT 1", (file_key,)).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as error:
+        if server.index_busy(error):
+            raise
         rng = None
     if rng:
         rows = db_epub.execute(
@@ -1781,7 +2138,10 @@ def _load_epub_chapter(db_epub, folder, file_key):
             "SELECT source_id, first_rowid, last_rowid, lines FROM chapters WHERE file = ? LIMIT 1",
             (file_key,),
         ).fetchone()
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as error:
+        # An index run holding epub.db: busy at once, never a chapters_missing fallback that waits on it twice more
+        if server.index_busy(error):
+            raise
         return _epub_db_fallback(db_epub, file_key, folder, "chapters_missing")
     if ch_row is None:
         r0 = db_epub.execute("SELECT source_id, MIN(rowid) AS a, MAX(rowid) AS b FROM epubs WHERE file = ?", (file_key,)).fetchone()
@@ -2104,7 +2464,7 @@ def api_reading_epub_asset(source_id, member):
     resp.headers["Cache-Control"] = "private, max-age=3600"
     resp.headers["X-Content-Type-Options"] = "nosniff"
     if ext == ".svg":
-        resp.headers["Content-Security-Policy"] = "sandbox"
+        resp.headers["Content-Security-Policy"] = _SVG_ALONE_CSP
     return resp
 
 
@@ -2215,7 +2575,7 @@ def api_reading_chapters():
     media = (request.args.get("media") or "").strip().lower()
     folder = request.args.get("folder") or ""
     if media not in _READER_ALLOWED_MEDIA:
-        return jsonify({"error": "Reading mode supports epub, subs, manga and custom only"}), 400
+        return jsonify({"error": "Reading mode supports epub, subs, manga, custom and audio only"}), 400
     if not folder:
         return jsonify({"error": "Missing folder"}), 400
     if media == "custom":
@@ -2230,9 +2590,16 @@ def api_reading_chapters():
         prefs_key = _custom_prefs_key(folder, files[0]["file"] if files else "")
         with _READER_STATE_LOCK:
             st = _read_reader_state()
-        w = st["works"].get(f"{media}:{folder}")
+        w = st["works"].get(f"{media}:{_work_folder(media, folder)}")
         return jsonify({"media": media, "folder": folder, "files": files, "prefs_key": prefs_key,
                         "prefs": st["prefs"].get(prefs_key, st["prefs"][media]),
+                        "work": _work_for_read(w, media=media) if isinstance(w, dict) else w})
+    if media == "audio":
+        files = _audiobook_reader_files(server.get_audio_db(), folder)
+        with _READER_STATE_LOCK:
+            st = _read_reader_state()
+        w = st["works"].get(f"{media}:{folder}")
+        return jsonify({"media": media, "folder": folder, "files": files, "prefs": st["prefs"][media],
                         "work": _work_for_read(w, media=media) if isinstance(w, dict) else w})
     with app.test_request_context(f"/api/episodes?folder={urllib.parse.quote(folder)}&media={urllib.parse.quote(media)}"):
         ep_resp = api_episodes()
@@ -2607,7 +2974,7 @@ def api_reading_part():
     folder = request.args.get("folder") or ""
     file_key = request.args.get("file") or ""
     if media not in _READER_ALLOWED_MEDIA:
-        return jsonify({"error": "Reading mode supports epub, subs, manga and custom only"}), 400
+        return jsonify({"error": "Reading mode supports epub, subs, manga, custom and audio only"}), 400
     if not file_key:
         return jsonify({"error": "Missing file"}), 400
     try:
@@ -2669,7 +3036,99 @@ def _reading_part(media, folder, file_key):
             return jsonify({"error": "Only .txt and .md files open in Reading mode"}), 400
         return jsonify(res)
 
+    if media == "audio":
+        conn = server.get_audio_db()
+        if conn is None:
+            return jsonify({"error": "Audiobooks database unavailable"}), 404
+        res = _load_audiobook_chapter(conn, folder, file_key)
+        if res is None:
+            return jsonify({"error": "Chapter not found"}), 404
+        return jsonify(res)
+
     return jsonify({"error": "Unsupported media"}), 400
+
+
+# Audiobooks in Reading mode: a title is the work and each chapter of its volumes a part,
+# in the audio's order, so a part is as long as a subtitle episode, not a whole volume. A part's
+# key is its volume's key, a backslash and the chapter's number.
+def _audiobook_part_key(book, chapter):
+    return f"{book}{chr(92)}{chapter}"
+
+
+def _audiobook_split_key(file_key):
+    book, sep, chapter = (file_key or "").rpartition(chr(92))
+    if not sep or not book or not (chapter.isascii() and chapter.isdigit()):
+        return None, None
+    return book, int(chapter)
+
+
+def _audiobook_reader_files(conn, folder):
+    from collections import Counter
+    from aobana.indexing.audiobook_input import mark_shape
+    from aobana.server import routes_audiobook
+    volumes = routes_audiobook.episodes(conn, folder)
+    names = [vol["file"].partition(chr(92))[2] for vol in volumes]
+    marks = [name.split(' ', 1)[0] if mark_shape(name.split(' ', 1)[0]) else name for name in names]
+    shared = Counter(marks)
+    files = []
+    for vol, volume, mark in zip(volumes, names, marks):
+        chapters = [c for c in vol["chapters"] if c["lines"]]
+        mark = mark if shared[mark] == 1 else volume
+        for c in chapters:
+            label = c["title"] or (vol["title"] if len(chapters) == 1 else f"{vol['title']} {c['time']}")
+            item = {"file": _audiobook_part_key(vol["file"], c["chapter"]), "book": vol["file"],
+                    "title": label, "lines": c["lines"]}
+            if len(volumes) > 1:
+                item["book_folder"] = vol["title"]
+                item["mark"] = mark
+            files.append(item)
+    return files
+
+
+def _load_audiobook_chapter(conn, folder, file_key):
+    from aobana.search import audiobook
+    from aobana.search.engine import query_highlight_args
+    from aobana.search.furigana import highlight_and_furigana, work_key
+    book, chapter = _audiobook_split_key(file_key)
+    source = audiobook.source_of(conn, book) if book else None
+    if source is None:
+        return None
+    named = {c["chapter"]: c["title"] for c in audiobook.chapters(conn, source["id"])}
+    if chapter not in named:
+        return None
+    heard = source["id"] in audiobook.heard(conn, [source["id"]])
+    wk = work_key("audio", book)
+    hl = query_highlight_args("", "audio")
+    lines = []
+    total_chars = 0
+    for rowid, line, start_ms, end_ms, _, own in audiobook.book_rows(conn, source["id"], chapter=chapter):
+        _part_check()
+        total_chars += len(line)
+        row = {"rowid": rowid, "file": book, "media_type": "audio", "chapter_no": chapter,
+               "time": audiobook.stamp(start_ms), "text": line,
+               "html": highlight_and_furigana(line, mark=False, bold=False, work=wk, **hl)}
+        if own:
+            row["own_words"] = True
+        if heard:
+            row["audio"] = [audiobook.clip(source["id"], start_ms, end_ms)]
+        lines.append(row)
+    return {
+        "media": "audio",
+        "folder": folder,
+        "file": file_key,
+        "book": book,
+        "chapter": chapter,
+        "title": named[chapter],
+        "kind": "audiobook",
+        "source": "file",
+        "fallback_reason": None,
+        "writing_mode": "horizontal",
+        "css": "",
+        "html": "",
+        "lines": lines,
+        "char_count": total_chars,
+        "pause_lock": audiobook.pause_lock(source, audiobook.book_silences(conn, source["id"])) if heard else None,
+    }
 
 
 # Custom in Reading mode: its .txt and .md files, read from custom.db, where the .md parse and
@@ -2923,6 +3382,16 @@ def _part_label(media, file_key, folder):
         elif media == "manga":
             from aobana.search.titles import format_manga_title
             title = format_manga_title(file_key)
+        elif media == "audio":
+            conn = server.get_audio_db()
+            parts = _audiobook_reader_files(conn, folder) if conn is not None and folder else []
+            hit = next((p for p in parts if p.get("file") == file_key), None)
+            if hit:
+                title = f"{hit['mark']} · {hit['title']}" if hit.get("mark") else hit["title"]
+            else:
+                book, _ = _audiobook_split_key(file_key)
+                from aobana.search.titles import format_audiobook_title
+                title = format_audiobook_title(book or file_key)
         else:
             from aobana.search.titles import format_custom_title
             title = format_custom_title(file_key.replace(chr(92), "/").split("/")[-1])
@@ -2977,11 +3446,11 @@ def api_reading_state():
         media = (request.args.get("media") or "").strip().lower()
         folder = request.args.get("folder") or ""
         if media and not _valid_prefs_media(media):
-            return jsonify({"error": "Reading mode supports epub, subs, manga and custom only"}), 400
+            return jsonify({"error": "Reading mode supports epub, subs, manga, custom and audio only"}), 400
         with _READER_STATE_LOCK:
             st = _read_reader_state()
         if media and folder:
-            w = st["works"].get(f"{media}:{folder}")
+            w = st["works"].get(f"{media}:{_work_folder(media, folder)}")
             prefs_key = _custom_prefs_key(folder) if media == "custom" else media
             return jsonify({"prefs": st["prefs"].get(prefs_key, st["prefs"][media]), "prefs_key": prefs_key,
                             "work": _work_for_read(w, media=media) if isinstance(w, dict) else w})
@@ -3018,7 +3487,7 @@ def api_reading_state():
         return jsonify({"error": "Invalid payload"}), 400
     media = media.strip().lower()
     if media and not _valid_prefs_media(media):
-        return jsonify({"error": "Reading mode supports epub, subs, manga and custom only"}), 400
+        return jsonify({"error": "Reading mode supports epub, subs, manga, custom and audio only"}), 400
     with _READER_STATE_LOCK:
         st = _read_reader_state()
         if isinstance(body.get("prefs"), dict):
@@ -3029,7 +3498,7 @@ def api_reading_state():
             st["prefs"][media] = _clamp_prefs(merged, media)
         work_out = None
         if media in _READER_ALLOWED_MEDIA and folder and isinstance(body.get("work"), dict):
-            wkey = f"{media}:{folder}"
+            wkey = f"{media}:{_work_folder(media, folder)}"
             st["works"][wkey] = _clean_work_state(body["work"], st["works"].get(wkey), media=media)
             work_out = st["works"][wkey]
         _write_reader_state(st)
@@ -3054,7 +3523,7 @@ def _read_reader_notes():
             except OSError:
                 pass
     works = data.get("works") if isinstance(data.get("works"), dict) else {}
-    return {"works": works}
+    return {"works": _fold_custom_keys(works, _merge_notes)}
 
 
 def _write_reader_notes(doc):
@@ -3065,26 +3534,17 @@ def _write_reader_notes(doc):
         _json.dump(doc, fh, ensure_ascii=False, indent=2)
         fh.flush()
         os.fsync(fh.fileno())
-    for attempt in range(20):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            if attempt == 19:
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
-                raise
-            _time.sleep(0.05)
+    paths.replace_file(tmp, path)
 
 
 def _clean_note_entry(raw, existing=None):
     import uuid
     now = int(datetime.datetime.now().timestamp())
     base = dict(existing) if isinstance(existing, dict) else {}
-    text = raw.get("text")
-    if not isinstance(text, str) or not text.strip():
+    text = raw.get("text", base.get("text", ""))
+    if text is None:
+        text = ""
+    if not isinstance(text, str):
         return None
     base["text"] = text.strip()[:10000]
     if not base.get("id"):
@@ -3122,6 +3582,9 @@ def _clean_note_entry(raw, existing=None):
     base.setdefault("scroll_ratio", 0.0)
     base.setdefault("page", 0)
     base.setdefault("quote", "")
+    # A note holds text, a quote the reader selected, or both: a quote saved alone has no text.
+    if not base["text"] and not (base.get("selected") is True and base.get("quote")):
+        return None
     base.setdefault("created_at", now)
     base["updated_at"] = now
     return base
@@ -3172,12 +3635,12 @@ def api_reading_notes():
                             for n in _sorted_work_notes(v)]
             return jsonify({"works": works})
         if media not in _READER_ALLOWED_MEDIA:
-            return jsonify({"error": "Reading mode supports epub, subs, manga and custom only"}), 400
+            return jsonify({"error": "Reading mode supports epub, subs, manga, custom and audio only"}), 400
         if not folder:
             return jsonify({"error": "Missing folder"}), 400
         with _READER_NOTES_LOCK:
             doc = _read_reader_notes()
-            items = list(doc["works"].get(f"{media}:{folder}") or [])
+            items = list(doc["works"].get(f"{media}:{_work_folder(media, folder)}") or [])
         if file_filter:
             items = [n for n in items if n.get("file") == file_filter]
         return jsonify({"notes": _sorted_work_notes(items)})
@@ -3189,11 +3652,11 @@ def api_reading_notes():
     media = body.get("media") or request.args.get("media") or ""
     folder = body.get("folder") or request.args.get("folder") or ""
     if not isinstance(media, str) or media.strip().lower() not in _READER_ALLOWED_MEDIA:
-        return jsonify({"error": "Reading mode supports epub, subs, manga and custom only"}), 400
+        return jsonify({"error": "Reading mode supports epub, subs, manga, custom and audio only"}), 400
     media = media.strip().lower()
     if not isinstance(folder, str) or not folder:
         return jsonify({"error": "Missing folder"}), 400
-    wkey = f"{media}:{folder}"
+    wkey = f"{media}:{_work_folder(media, folder)}"
 
     if request.method == "DELETE":
         nid = body.get("id") or request.args.get("id") or ""
@@ -3218,7 +3681,7 @@ def api_reading_notes():
         existing_idx = next((i for i, n in enumerate(cur) if nid and n.get("id") == nid), -1)
         cleaned = _clean_note_entry(note_raw, cur[existing_idx] if existing_idx >= 0 else None)
         if cleaned is None:
-            return jsonify({"error": "Note requires file and non-empty text"}), 400
+            return jsonify({"error": "Note requires a file and text or a selected quote"}), 400
         if existing_idx >= 0:
             cur[existing_idx] = cleaned
         else:

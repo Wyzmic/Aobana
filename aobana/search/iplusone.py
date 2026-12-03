@@ -425,12 +425,13 @@ def snapshot_path():
 
 
 def save_snapshot(vocab):
+    from aobana import paths
     path = snapshot_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + '.tmp'
     with open(tmp, 'w', encoding='utf-8', newline='\n') as fh:
         json.dump(vocab.to_json(), fh, ensure_ascii=False)
-    os.replace(tmp, path)
+    paths.replace_file(tmp, path)
     with _LOCK:
         _LOADED.pop(path, None)
 

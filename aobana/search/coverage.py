@@ -23,7 +23,7 @@ PARALLEL_FROM = 100_000
 CHUNK_ROWS = 50_000
 # The tables, in the order counted.
 CORPORA = (("subs", "subtitles", "subs"), ("epub", "epubs", "books"),
-           ("manga", "manga", "manga"), ("custom", "custom", "custom"))
+           ("manga", "manga", "manga"), ("audio", "audio", "audio"), ("custom", "custom", "custom"))
 # A target no row holds: analyze then counts a sentence's words and nothing else.
 _NO_TARGET = ("",)
 
@@ -104,7 +104,8 @@ def _cache_path():
 
 
 def _db_path(media):
-    return {"subs": paths.subs_db, "epub": paths.epub_db, "manga": paths.manga_db, "custom": paths.custom_db}[media]()
+    return {"subs": paths.subs_db, "epub": paths.epub_db, "manga": paths.manga_db, "audio": paths.audio_db,
+            "custom": paths.custom_db}[media]()
 
 
 def _read_cache(fingerprint):
@@ -154,7 +155,7 @@ def _work_of(media, row):
     if media == "epub":
         rel = row["relpath"]
         return row["title"] or (rel[:-5] if rel.lower().endswith(".epub") else rel)
-    if media == "manga":
+    if media in ("manga", "audio"):
         return row["title"]
     return row["category"]
 
@@ -188,7 +189,7 @@ def _line_counts(conn, media):
             from aobana import utils
             if utils.has_chapters(conn):
                 return dict(conn.execute("SELECT source_id, SUM(lines) FROM chapters GROUP BY source_id"))
-        if media == "custom":
+        if media in ("custom", "audio"):
             return dict(conn.execute("SELECT id, lines FROM sources"))
         table = dict((m, t) for m, t, _ in CORPORA)[media]
         return dict(conn.execute(f"SELECT source_id, COUNT(*) FROM {table} GROUP BY source_id"))
@@ -200,7 +201,7 @@ def _open(media_on):
     conns = {}
     for media, _, kind in CORPORA:
         path = _db_path(media)
-        if media_on.get(kind) and os.path.exists(path):
+        if media_on.get(kind) and paths.is_database(path):
             conns[media] = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
     return conns
 
@@ -362,6 +363,7 @@ def _count_parallel(vocab, conns, plan, cache, stop, workers):
     pool = concurrent.futures.ProcessPoolExecutor(max_workers=workers, mp_context=ctx,
                                                   initializer=_init_count_worker, initargs=(vocab.to_json(),))
     finished = False
+    first = None
     try:
         futures = {pool.submit(_count_chunk, media, table, db_path, items): (media, rows)
                    for media, table, db_path, items, rows in tasks}
@@ -379,8 +381,15 @@ def _count_parallel(vocab, conns, plan, cache, stop, workers):
                     _STATE["done"] += rows
             now = time.monotonic()
             with _LOCK:
-                if _STATE["done"] and _STATE["total"] and _STATE["started"] is not None:
-                    _STATE["expected"] = (now - _STATE["started"]) * _STATE["total"] / _STATE["done"]
+                done_now, total = _STATE["done"], _STATE["total"]
+                if done_now and total and _STATE["started"] is not None:
+                    # The speed from the first chunk done on, over a second at least: the workers'
+                    # start counts nothing, and from the start the first figure was many times the real
+                    if first is None:
+                        first = (now, done_now)
+                    elif done_now > first[1] and now - first[0] >= 1.0:
+                        _STATE["expected"] = (now - _STATE["started"]
+                                              + (total - done_now) * (now - first[0]) / (done_now - first[1]))
             stopping = stop()
             if stopping or now - last_save >= SAVE_EVERY:
                 cur = iplusone.current()

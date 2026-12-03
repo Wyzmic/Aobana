@@ -54,7 +54,9 @@
       const btn = document.getElementById('rm-bm-btn');
       if (!btn) return;
       const bms = rmWorkBookmarks();
-      btn.title = bms.length ? `${t('rm_bookmarks')} (${fmt(bms.length)})` : t('rm_bookmark_set');
+      const label = bms.length ? countLabel(t('rm_bookmarks'), bms.length) : t('rm_bookmark_set');
+      btn.title = label;
+      btn.setAttribute('aria-label', label);
     }
 
     // One bookmark at a time, and the list the server answers with: another tab's bookmarks on
@@ -359,7 +361,7 @@
       if (!headings.length && rmTocSub === 'sections') rmTocSub = 'files';
       const subBar = headings.length ? `<div class="rm-toc-sub"><div class="seg seg-fit">
         <button type="button" class="seg-btn ${rmTocSub === 'files' ? 'active' : ''}" onclick="rmSetTocSub('files')">${esc(t('rm_toc_files'))}</button>
-        <button type="button" class="seg-btn ${rmTocSub === 'sections' ? 'active' : ''}" onclick="rmSetTocSub('sections')">${esc(t('rm_toc_sections'))} (${esc(fmt(headings.length))})</button>
+        <button type="button" class="seg-btn ${rmTocSub === 'sections' ? 'active' : ''}" onclick="rmSetTocSub('sections')">${esc(countLabel(t('rm_toc_sections'), headings.length))}</button>
       </div></div>` : '';
       if (rmTocSub === 'sections' && headings.length) {
         list.innerHTML = subBar + headings.map(h =>
@@ -402,6 +404,8 @@
         if (setp) setp.hidden = true;
         const notesp = document.getElementById('rm-notes-panel');
         if (notesp) notesp.hidden = true;
+        const searchp = document.getElementById('rm-search-panel');
+        if (searchp) searchp.hidden = true;
         const bmMenu = document.getElementById('rm-bm-menu');
         if (bmMenu) bmMenu.hidden = true;
         rmRenderToc();
@@ -414,6 +418,16 @@
       }
     }
 
+    // Quit from 表示設定: the panel closes and the place is saved first, so the next start opens
+    // Reading mode as a reader would, without the panel; the page then says Aobana has quit, as the
+    // top bar's quit does (app.js quitAobana fromReader).
+    async function rmQuitFromReader(e) {
+      rmToggleSettings(false);
+      if (typeof rmSaveProgressNow === 'function') rmSaveProgressNow(true);
+      if (typeof rmFlushLivePrefs === 'function') rmFlushLivePrefs(true);
+      await quitAobana(e, true, true);
+    }
+
     function rmToggleSettings(force) {
       const el = document.getElementById('rm-settings-panel');
       if (!el) return;
@@ -424,6 +438,8 @@
         if (toc) toc.hidden = true;
         const notesp = document.getElementById('rm-notes-panel');
         if (notesp) notesp.hidden = true;
+        const searchp = document.getElementById('rm-search-panel');
+        if (searchp) searchp.hidden = true;
         const bmMenu = document.getElementById('rm-bm-menu');
         if (bmMenu) bmMenu.hidden = true;
         rmSetTopbarHidden(false, 'overlay');
@@ -433,6 +449,18 @@
         rmResetTopbarForMode();
         rmFocusStage();
       }
+    }
+
+    function rmPadRowHtml(axis, p) {
+      const key = axis === 'x' ? 'pad_x_px' : 'pad_y_px';
+      const val = rmPadPx(p, axis);
+      return `<div class="rm-set-row">
+            <span class="rm-set-label">${esc(t(axis === 'x' ? 'rm_pad_x' : 'rm_pad_y'))}</span>
+            <div class="rm-range-row">
+              <input type="range" min="0" max="72" step="1" value="${val}" oninput="rmLiveRangePref('${key}', Number(this.value), this.nextElementSibling, this.value + 'px')" onchange="rmUpdatePrefs({${key}:Number(this.value)}, {rebuildSettings:false, endDrag:true})">
+              <span class="rm-range-val">${val}px</span>
+            </div>
+          </div>`;
     }
 
     function rmRenderSettingsPanel() {
@@ -459,7 +487,10 @@
       card.innerHTML = `
         <div class="rm-drawer-head">
           <span>${esc(t('rm_settings'))}</span>
-          <button type="button" class="sq-btn" onclick="rmToggleSettings(false)" aria-label="${esc(t('close'))}">✕</button>
+          <span class="rm-drawer-head-btns">
+            <button type="button" class="sq-btn rm-quit-btn" onclick="rmQuitFromReader(event)" aria-label="${esc(t('rm_quit_here'))}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/></svg></button>
+            <button type="button" class="sq-btn" onclick="rmToggleSettings(false)" aria-label="${esc(t('close'))}">✕</button>
+          </span>
         </div>
         <div class="rm-settings-body">
           ${!isManga ? `${fixed.writing_mode ? '' : `
@@ -500,6 +531,10 @@
               <button type="button" class="seg-btn ${p.manga_boxes === 'always' ? 'active' : ''}" onclick="rmUpdatePrefs({manga_boxes:'always'})">${esc(t('rm_manga_boxes_always'))}</button>
               <button type="button" class="seg-btn ${p.manga_boxes === 'off' ? 'active' : ''}" onclick="rmUpdatePrefs({manga_boxes:'off'})">${esc(t('rm_manga_boxes_off'))}</button>
             </div>
+          </div>
+          <div class="rm-set-row">
+            <span class="rm-set-label">${esc(t('rm_font'))}</span>
+            ${rmFontSelectHtml(p.font_family, 'reader')}
           </div>
           ${p.manga_layout === 'strip' ? `
           <div class="rm-set-row">
@@ -549,13 +584,27 @@
               <span class="rm-range-val">${Number(p.line_height).toFixed(2)}</span>
             </div>
           </div>
-          ${layoutVal === 'continuous' || mangaText ? `<div class="rm-set-row">
-            <span class="rm-set-label">${esc(t((mangaText ? rmMangaTextVertical(p) : rmState.dir === 'vertical') ? 'rm_max_height' : 'rm_max_width'))}</span>
+          ${rmParaSpaceShown() ? `
+          <div class="rm-set-row">
+            <span class="rm-set-label">${esc(rmParaSpaceLabel())}</span>
             <div class="rm-range-row">
-              <input type="range" min="10" max="100" step="1" value="${p.scroll_size_pct || 75}" oninput="rmLiveRangePref('scroll_size_pct', Number(this.value), this.nextElementSibling, this.value + '%')" onchange="rmUpdatePrefs({scroll_size_pct:Number(this.value)}, {rebuildSettings:false, endDrag:true})">
-              <span class="rm-range-val">${p.scroll_size_pct || 75}%</span>
+              <input type="range" min="0" max="1" step="0.01" value="${p.para_space}" oninput="rmLiveRangePref('para_space', Number(this.value), this.nextElementSibling, Number(this.value).toFixed(2) + 'lh')" onchange="rmUpdatePrefs({para_space:Number(this.value)}, {rebuildSettings:false, endDrag:true})">
+              <span class="rm-range-val">${Number(p.para_space).toFixed(2)}lh</span>
             </div>
-          </div>` : `<div class="rm-set-row">
+          </div>` : ''}
+          ${layoutVal === 'continuous' || mangaText ? (() => {
+            const vertScroll = mangaText ? rmMangaTextVertical(p) : rmState.dir === 'vertical';
+            // A scroll shows the one margin that goes with the size shown: 左右 under the width, 上下 under the height
+            const sKey = vertScroll ? 'scroll_height_pct' : 'scroll_width_pct';
+            const sVal = vertScroll ? (p.scroll_height_pct || 85) : (p.scroll_width_pct || 75);
+            return `<div class="rm-set-row">
+            <span class="rm-set-label">${esc(t(vertScroll ? 'rm_max_height' : 'rm_max_width'))}</span>
+            <div class="rm-range-row">
+              <input type="range" min="10" max="100" step="1" value="${sVal}" oninput="rmLiveRangePref('${sKey}', Number(this.value), this.nextElementSibling, this.value + '%')" onchange="rmUpdatePrefs({${sKey}:Number(this.value)}, {rebuildSettings:false, endDrag:true})">
+              <span class="rm-range-val">${sVal}%</span>
+            </div>
+          </div>${rmPadRowHtml(vertScroll ? 'y' : 'x', p)}`;
+          })() : `<div class="rm-set-row">
             <span class="rm-set-label">${esc(t('rm_max_width'))}</span>
             <div class="rm-range-row">
               <input type="range" min="10" max="100" step="1" value="${p.width_pct || 75}" oninput="rmLiveRangePref('width_pct', Number(this.value), this.nextElementSibling, this.value + '%')" onchange="rmUpdatePrefs({width_pct:Number(this.value)}, {rebuildSettings:false, endDrag:true})">
@@ -568,7 +617,7 @@
               <input type="range" min="10" max="100" step="1" value="${p.height_pct || 85}" oninput="rmLiveRangePref('height_pct', Number(this.value), this.nextElementSibling, this.value + '%')" onchange="rmUpdatePrefs({height_pct:Number(this.value)}, {rebuildSettings:false, endDrag:true})">
               <span class="rm-range-val">${p.height_pct || 85}%</span>
             </div>
-          </div>`}`}
+          </div>`}${rmPadRowHtml('x', p)}${fixed.writing_mode === 'horizontal' ? '' : rmPadRowHtml('y', p)}`}
           ${rmState.media === 'epub' && layoutVal === 'continuous' ? `
           <div class="rm-set-row">
             <span class="rm-set-label">${esc(t('rm_image_scale'))}</span>
@@ -638,7 +687,7 @@
             <button type="button" class="btn" onclick="rmMangaFit(false); rmToggleSettings(false)">${esc(t('rm_zoom_reset'))}</button>
           </div>` : ''}
           ${rmWorkBookmarks().length ? `<div class="rm-set-row">
-            <span class="rm-set-label">${esc(t('rm_bookmarks'))} (${fmt(rmWorkBookmarks().length)})</span>
+            <span class="rm-set-label">${esc(countLabel(t('rm_bookmarks'), rmWorkBookmarks().length))}</span>
             <div class="rm-set-row-inline">
               <button type="button" class="btn primary" onclick="rmToggleSettings(false); rmGoBookmark(0)">${esc(t('rm_bookmark_go'))}</button>
               <button type="button" class="btn" onclick="rmToggleSettings(false); rmOnBookmarkClick()">${esc(t('rm_bookmarks'))}</button>
@@ -662,24 +711,52 @@
     }
 
     let rmLastWide = window.innerWidth > 720;
+    // The window size the page was last laid out for
+    let rmBoxW = window.innerWidth, rmBoxH = window.innerHeight;
     let rmResizeAnchor = null;
     let rmResizeTimer = null;
-    // A paginated relayout of a long chapter takes about a second (the sentence page breaks), and
-    // dragging a window edge fires dozens of resize events: lay out once, when the size settles.
+    // Dragging a window edge fires dozens of resize events. Page view keeps its page still for the
+    // drag (the page box keeps its size) and lays out once, from the place it had at rest, when the
+    // size settles; laying out on every frame made the text shake. Scroll view reflows with the
+    // window, so its place is held on every frame.
+    // On a touch screen a change of height alone is the browser's address bar or the keyboard
+    // coming and going: page view waits until the height has stayed put for RM_BAR_SETTLE_MS, and a
+    // height back where it started lays out nothing, so the page does not jump mid-toggle.
+    const RM_BAR_SETTLE_MS = 320;
+    let rmResizeFrom = null;
+    function rmBarResize() {
+      return TOUCH_ONLY && rmState.layout === 'paginated' && rmState.media !== 'manga'
+        && !!rmResizeFrom && rmResizeFrom.w === window.innerWidth;
+    }
     function rmOnResize() {
       if (!isReadingModeOpen()) {
         rmLastWide = window.innerWidth > 720;
+        rmResizeFrom = null;
+        rmBoxW = window.innerWidth;
+        rmBoxH = window.innerHeight;
         return;
       }
-      if (rmState.part && !rmResizeAnchor) rmResizeAnchor = rmLayoutAnchor();
+      if (rmState.part && !rmResizeAnchor) rmResizeAnchor = rmResizeStartAnchor();
+      if (!rmResizeFrom) rmResizeFrom = { w: rmBoxW, h: rmBoxH };
       clearTimeout(rmResizeTimer);
-      rmResizeTimer = setTimeout(rmRelayoutAfterResize, 160);
+      rmResizeTimer = setTimeout(rmRelayoutAfterResize, rmBarResize() ? RM_BAR_SETTLE_MS : 160);
+      if (!rmResizeAnchor || rmResizeFrame || rmState.media === 'manga' || rmState.layout === 'paginated') return;
+      rmResizeFrame = requestAnimationFrame(() => {
+        rmResizeFrame = 0;
+        if (rmResizeAnchor && rmResizeTimer) rmRestoreAnchorAt(rmResizeAnchor);
+      });
     }
+    let rmResizeFrame = 0;
 
     function rmRelayoutAfterResize() {
       rmResizeTimer = null;
       const anchor = rmResizeAnchor;
       rmResizeAnchor = null;
+      const unchanged = rmBarResize() && rmResizeFrom.h === window.innerHeight;
+      rmResizeFrom = null;
+      rmBoxW = window.innerWidth;
+      rmBoxH = window.innerHeight;
+      if (unchanged && isReadingModeOpen()) return;
       const wide = window.innerWidth > 720;
       const crossed = wide !== rmLastWide;
       rmLastWide = wide;
@@ -701,14 +778,22 @@
         return;
       }
       rmMeasurePagination();
-      if (anchor) rmRestoreAnchor(anchor);
+      if (anchor) {
+        rmRestoreAnchor(anchor);
+        rmNoteRest(rmLanded && rmLanded.key === rmPositionKey() ? rmLanded.anchor : anchor);
+      }
       rmUpdateProgressUI();
       if (typeof rmSyncEdgeZones === 'function') rmSyncEdgeZones();
     }
 
+    // Manga text cards in vertical writing scroll across, right to left, as a vertical book does.
+    function rmMangaVText() {
+      return rmState.media === 'manga' && rmMangaIsText(rmState.part) && rmMangaTextVertical(rmGetPrefs());
+    }
     function rmIsVerticalScrollMode() {
       if (rmState.media === 'manga') {
-        return rmGetPrefs().manga_layout === 'strip' || !!(rmState.part && (rmState.part.source === 'db' || rmMangaTextOnly(rmState.part)));
+        if (rmMangaVText()) return false;
+        return rmGetPrefs().manga_layout === 'strip' || rmMangaIsText(rmState.part);
       }
       return rmState.dir === 'horizontal' && rmState.layout === 'continuous';
     }
@@ -721,7 +806,7 @@
       return rmState.media === 'manga' ? document.getElementById('rm-manga-stage') : rmScrollerEl();
     }
     function rmGlideAcross() {
-      return rmState.media !== 'manga' && rmState.dir === 'vertical';
+      return rmMangaVText() || (rmState.media !== 'manga' && rmState.dir === 'vertical');
     }
     function rmGlideDelta(e) {
       if (e.shiftKey) return 0;
@@ -729,13 +814,16 @@
       if (rmIsVerticalScrollMode()) {
         if (k === 'arrowdown') return 1;
         if (k === 'arrowup') return -1;
+      } else if (rmMangaVText()) {
+        if (k === 'arrowleft') return 1;
+        if (k === 'arrowright') return -1;
       } else if (rmState.media === 'manga' || rmState.layout === 'paginated' || rmState.dir !== 'vertical') {
         return 0;
       } else {
         if (k === 'arrowleft') return 1;
         if (k === 'arrowright') return -1;
       }
-      const rtl = rmState.media === 'manga' || rmState.dir === 'vertical';
+      const rtl = !rmIsVerticalScrollMode() && (rmState.media === 'manga' || rmState.dir === 'vertical');
       if (k === 'd') return rtl ? -1 : 1;
       if (k === 'a') return rtl ? 1 : -1;
       return 0;
@@ -776,9 +864,20 @@
     }
 
     let rmLastNavTime = 0;
+    // A key Reading mode acts on lets go of a button a click focused, so its ring does not show
+    // on that button while the key works on the page (core.js releaseClickFocus)
+    function rmKeyActs(e) {
+      e.preventDefault();
+      releaseClickFocus();
+    }
+
     function rmOnKeyDown(e) {
-      if (!isReadingModeOpen()) return;
+      // Reading mode stays open behind the quit page (app.js showQuitPage), with no key of its own
+      if (!isReadingModeOpen() || document.documentElement.classList.contains('quit-done')) return;
       if (e.isComposing || e.keyCode === 229 || isComposing || justConfirmed) return;
+      // Ctrl+F / ⌘F opens this work's search, not the browser's find (it saw one chapter and missed
+      // every word under furigana); in its box, it selects what is typed
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === 'f' || e.key === 'F')) { e.preventDefault(); rmToggleSearch(true); return; }
       if (e.ctrlKey || e.altKey || e.metaKey) return;
       const scModal = document.getElementById('shortcuts-modal');
       const isHelpKey = e.key === '?' || (e.shiftKey && (e.code === 'Slash' || e.key === '/'));
@@ -788,6 +887,8 @@
       }
       if (e.key === 'Escape') {
         e.preventDefault();
+        const searchp = document.getElementById('rm-search-panel');
+        if (searchp && !searchp.hidden) { rmToggleSearch(false); return; }
         const bmMenu = document.getElementById('rm-bm-menu');
         if (bmMenu && !bmMenu.hidden) { bmMenu.hidden = true; rmFocusStage(); return; }
         const notesp = document.getElementById('rm-notes-panel');
@@ -807,14 +908,15 @@
       const tag = document.activeElement ? document.activeElement.tagName : '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.target && e.target.closest && e.target.closest('[data-rm-overlay-bar]')) return;
-      if (isHelpKey) { e.preventDefault(); rmStopGlide(); toggleShortcutsModal(); return; }
+      if (isHelpKey) { rmKeyActs(e); rmStopGlide(); toggleShortcutsModal(); return; }
 
       // A sub-profile may take keys of its own first.
-      if (typeof rmExtraKey === 'function' && rmExtraKey(e)) { e.preventDefault(); return; }
+      if (typeof rmExtraKey === 'function' && rmExtraKey(e)) { rmKeyActs(e); return; }
+      if (rmAudioKey(e)) { rmKeyActs(e); return; }
 
       const glideDelta = rmGlideDelta(e);
       if (glideDelta) {
-        e.preventDefault();
+        rmKeyActs(e);
         if (e.repeat) rmStartGlide(e.key.toLowerCase(), glideDelta);
         else { rmStopGlide(); rmTurnPage(glideDelta); }
         return;
@@ -824,25 +926,25 @@
       if (vScroll) {
         if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
           if (rmState.media !== 'manga') {
-            e.preventDefault();
+            rmKeyActs(e);
             if (!e.repeat) rmStepPart(e.key === 'ArrowRight' ? 1 : -1);
           }
           return;
         }
       } else if (rmState.media !== 'manga' && rmState.dir === 'vertical' && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
-        e.preventDefault();
+        rmKeyActs(e);
         if (!e.repeat) rmStepPart(e.key === 'ArrowDown' ? 1 : -1);
         return;
       } else if (rmState.media === 'manga' && rmPz.imgW && rmPz.scale > rmPz.fitScale * 1.04) {
         if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-          e.preventDefault();
+          rmKeyActs(e);
           rmPz.ty += e.key === 'ArrowDown' ? -110 : 110;
           rmApplyPzTransform();
           return;
         }
       } else if (rmState.media === 'manga' && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
         // One page at a time, ↑/↓ open the previous / next volume.
-        e.preventDefault();
+        rmKeyActs(e);
         if (!e.repeat) rmStepPart(e.key === 'ArrowDown' ? 1 : -1);
         return;
       }
@@ -851,23 +953,381 @@
         || e.key === ' ' || ((e.key === 'd' || e.key === 'D' || e.key === 'a' || e.key === 'A') && !e.shiftKey);
       if (isTurnKey) {
         const now = Date.now();
-        if (e.repeat && now - rmLastNavTime < 65) { e.preventDefault(); return; }
+        if (e.repeat && now - rmLastNavTime < 65) { rmKeyActs(e); return; }
         rmLastNavTime = now;
       }
 
       const rtl = rmState.media === 'manga' || rmState.dir === 'vertical';
-      if (e.key === 'ArrowLeft') { e.preventDefault(); rmTurnPage(rtl ? 1 : -1); return; }
-      if (e.key === 'ArrowRight') { e.preventDefault(); rmTurnPage(rtl ? -1 : 1); return; }
-      if (e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)) { e.preventDefault(); rmTurnPage(1); return; }
-      if (e.key === 'PageUp' || (e.key === ' ' && e.shiftKey)) { e.preventDefault(); rmTurnPage(-1); return; }
-      if ((e.key === 'd' || e.key === 'D') && !e.shiftKey) { e.preventDefault(); rmTurnPage(rtl ? -1 : 1); return; }
-      if ((e.key === 'a' || e.key === 'A') && !e.shiftKey) { e.preventDefault(); rmTurnPage(rtl ? 1 : -1); return; }
-      if (e.key === '[') { e.preventDefault(); rmStepPart(-1); return; }
-      if (e.key === ']') { e.preventDefault(); rmStepPart(1); return; }
-      if ((e.key === 't' || e.key === 'T') && !e.shiftKey) { e.preventDefault(); rmToggleToc(); return; }
-      if ((e.key === 'b' || e.key === 'B') && !e.shiftKey) { e.preventDefault(); rmAddBookmarkHere(); return; }
-      if ((e.key === 'n' || e.key === 'N') && !e.shiftKey && typeof rmToggleNotes === 'function') { e.preventDefault(); rmCaptureNotesSelection(); rmToggleNotes(); return; }
-      if ((e.key === 'f' || e.key === 'F') && !e.shiftKey) { e.preventDefault(); rmCycleFurigana(); return; }
-      if ((e.key === 's' || e.key === 'S') && !e.shiftKey) { e.preventDefault(); rmToggleSettings(); return; }
-      if (e.key === '0' && rmState.media === 'manga') { e.preventDefault(); rmMangaFit(false); return; }
+      if (e.key === 'ArrowLeft') { rmKeyActs(e); rmTurnPage(rtl ? 1 : -1); return; }
+      if (e.key === 'ArrowRight') { rmKeyActs(e); rmTurnPage(rtl ? -1 : 1); return; }
+      if (e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)) { rmKeyActs(e); rmTurnPage(1); return; }
+      if (e.key === 'PageUp' || (e.key === ' ' && e.shiftKey)) { rmKeyActs(e); rmTurnPage(-1); return; }
+      if ((e.key === 'd' || e.key === 'D') && !e.shiftKey) { rmKeyActs(e); rmTurnPage(rtl ? -1 : 1); return; }
+      if ((e.key === 'a' || e.key === 'A') && !e.shiftKey) { rmKeyActs(e); rmTurnPage(rtl ? 1 : -1); return; }
+      if (e.key === '[') { rmKeyActs(e); rmStepPart(-1); return; }
+      if (e.key === ']') { rmKeyActs(e); rmStepPart(1); return; }
+      if ((e.key === 't' || e.key === 'T') && !e.shiftKey) { rmKeyActs(e); rmToggleToc(); return; }
+      if ((e.key === 'q' || e.key === 'Q') && !e.shiftKey) { rmKeyActs(e); rmToggleSearch(true); return; }
+      if ((e.key === 'b' || e.key === 'B') && !e.shiftKey) { rmKeyActs(e); rmAddBookmarkHere(); return; }
+      if ((e.key === 'n' || e.key === 'N') && !e.shiftKey && typeof rmToggleNotes === 'function') { rmKeyActs(e); rmCaptureNotesSelection(); rmToggleNotes(); return; }
+      if ((e.key === 'f' || e.key === 'F') && !e.shiftKey) { rmKeyActs(e); rmCycleFurigana(); return; }
+      if ((e.key === 's' || e.key === 'S') && !e.shiftKey) { rmKeyActs(e); rmToggleSettings(); return; }
+      if (e.key === '0' && rmState.media === 'manga') { rmKeyActs(e); rmMangaFit(false); return; }
+    }
+
+    // A window like Notes: Search's own box, and every line of the work that holds the words, in
+    // the order the work reads, a page of 500 at a time as the list scrolls. The index finds them by
+    // Search's rules (a word in any of its forms, its reading), so furigana never hides a word, as it
+    // did from the browser's find, which also saw only the chapter on screen. A press opens the line.
+    const RM_SEARCH_PAGE = 500;
+    const rmSearch = { work: '', q: '', rows: [], total: null, more: false, offset: 0, busy: false, gen: 0, at: -1, ctrl: null, failed: false };
+    // Search's 完全一致 and ルビのみ, kept while the page is open, for every work
+    const rmSearchOpts = { exact: false, rubyOnly: false };
+    const RM_SEARCH_CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7"/></svg>';
+    // The line a jump landed on is lit, held and faded, in the time and curve of a line found in
+    // Media (app.css reader-target). A ::highlight takes no animation, so its tint steps through
+    // rm-search-hit-1 … -16 (app.css); with reduced motion it shows whole and goes.
+    const RM_HIT_IN = 0, RM_HIT_HOLD = 990, RM_HIT_OUT = 510, RM_HIT_STEPS = 16;
+    let rmSearchMarkRaf = 0, rmSearchMarkName = '';
+
+    const rmSearchWork = () => `${rmState.media}:${rmState.folder}`;
+    // Custom's search names the top folder; the reader may hold one folder inside it
+    const rmSearchFolder = () => rmState.media === 'custom' ? String(rmState.folder || '').split('/')[0] : rmState.folder;
+    // A row's part: its file, or an audiobook's chapter (the book, a backslash, its number)
+    const rmSearchFile = r => rmState.media === 'audio' ? r.file + String.fromCharCode(92) + (r.chapter_no || 0) : r.file;
+    function rmSearchText(r) {
+      const doc = new DOMParser().parseFromString(r.display_line || r.line || '', 'text/html');
+      doc.querySelectorAll('rt, rp').forEach(n => n.remove());
+      return (doc.body.textContent || '').replace(/[\s　​]+/g, '');
+    }
+
+    function rmToggleSearch(force) {
+      const el = document.getElementById('rm-search-panel');
+      if (!el) return;
+      const show = force === undefined ? el.hidden : !!force;
+      if (show) {
+        if (typeof rmToggleNotes === 'function' && !document.getElementById('rm-notes-panel')?.hidden) rmToggleNotes(false);
+        ['rm-toc-drawer', 'rm-settings-panel', 'rm-bm-menu'].forEach(id => { const p = document.getElementById(id); if (p) p.hidden = true; });
+        rmCloseFontPopup(false);
+        if (rmSearch.work !== rmSearchWork()) rmSearchReset(rmSearchWork());
+        el.hidden = false;
+        rmSetTopbarHidden(false, 'overlay');
+        rmSearchBuild();
+        const input = document.getElementById('rm-search-input');
+        if (input) { try { input.focus({ preventScroll: true }); input.select(); } catch (e) {} }
+        document.querySelector('#rm-search-list .rm-search-row.active')?.scrollIntoView({ block: 'center' });
+      } else {
+        el.hidden = true;
+        rmResetTopbarForMode();
+        rmFocusStage();
+      }
+    }
+
+    function rmSearchReset(work) {
+      if (rmSearch.ctrl) rmSearch.ctrl.abort();
+      Object.assign(rmSearch, { work, q: '', exact: false, rubyOnly: false, rows: [], total: null, more: false, offset: 0, busy: false, gen: rmSearch.gen + 1, at: -1, ctrl: null, failed: false });
+    }
+
+    // Reading mode closes: the window with it; the list stays for the same work until another opens
+    function rmSearchOnClose() {
+      const el = document.getElementById('rm-search-panel');
+      if (el) el.hidden = true;
+      if (rmSearch.ctrl) rmSearch.ctrl.abort();
+      rmSearch.busy = false;
+      rmSearchUnmark();
+    }
+
+    function rmSearchBuild() {
+      const card = document.getElementById('rm-search-card');
+      if (!card) return;
+      if (!card.dataset.built) {
+        card.dataset.built = '1';
+        card.innerHTML = `
+          <div class="rm-drawer-head">
+            <span id="rm-search-title">${esc(t('rm_search'))}</span>
+            <button type="button" class="sq-btn" onclick="rmToggleSearch(false)" aria-label="${esc(t('close'))}">✕</button>
+          </div>
+          <form class="rm-search-form" autocomplete="off" onsubmit="rmSearchSubmit(event)">
+            <div class="search-input-wrap">
+              <input id="rm-search-input" class="search-input" type="text" placeholder="${esc(t('placeholder'))}" aria-label="${esc(t('rm_search'))}" autocomplete="off" spellcheck="false" enterkeyhint="search">
+              <span class="search-btn-box">
+                <button type="submit" class="search-btn" aria-label="${esc(t('tab_search'))}">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
+                </button>
+              </span>
+            </div>
+            <span class="rm-search-chips">${[['exact', 'exact'], ['rubyOnly', 'ruby_only']].map(([key, label]) =>
+              `<label class="exact-chip" title="${esc(t(label + '_title'))}"><input type="checkbox" data-opt="${key}" onchange="rmSearchOptChange(this)">${RM_SEARCH_CHECK}<span>${esc(t(label))}</span></label>`).join('')}</span>
+          </form>
+          <div class="rm-search-meta" id="rm-search-meta" role="status"></div>
+          <div class="rm-search-list" id="rm-search-list"></div>`;
+        card.querySelector('#rm-search-list').addEventListener('scroll', rmSearchOnScroll, { passive: true });
+        card.querySelector('#rm-search-list').addEventListener('click', e => {
+          const row = e.target.closest('.rm-search-row');
+          if (row && !e.target.closest('a, button')) rmSearchJump(Number(row.dataset.i));
+        });
+        card.querySelector('#rm-search-list').addEventListener('keydown', e => {
+          const row = e.target.closest('.rm-search-row');
+          if (row && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); rmSearchJump(Number(row.dataset.i)); }
+        });
+      }
+      const input = document.getElementById('rm-search-input');
+      if (input && document.activeElement !== input) input.value = rmSearch.q;
+      rmSearchPaintOpts();
+      rmSearchPaint(true);
+    }
+
+    function rmSearchPaintOpts() {
+      document.querySelectorAll('#rm-search-card .rm-search-chips input').forEach(cb => {
+        cb.checked = !!rmSearchOpts[cb.dataset.opt];
+        cb.closest('.exact-chip').classList.toggle('on', cb.checked);
+      });
+    }
+
+    // A switch changed: the words in the box are searched again with it, as in Media
+    function rmSearchOptChange(cb) {
+      rmSearchOpts[cb.dataset.opt] = cb.checked;
+      rmSearchPaintOpts();
+      const q = (document.getElementById('rm-search-input')?.value || '').trim();
+      if (q) rmSearchRun(q);
+    }
+
+    function rmSearchSubmit(e) {
+      e.preventDefault();
+      // The Enter that ends an IME conversion is the IME's, as in every search box (app.js isComposing)
+      if (isComposing || justConfirmed) return;
+      const q = (document.getElementById('rm-search-input')?.value || '').trim();
+      if (q === rmSearch.q && rmSearch.exact === rmSearchOpts.exact && rmSearch.rubyOnly === rmSearchOpts.rubyOnly
+        && rmSearch.rows.length) return;
+      rmSearchRun(q);
+    }
+
+    async function rmSearchRun(q) {
+      rmSearchReset(rmSearchWork());
+      rmSearch.q = q;
+      rmSearch.exact = rmSearchOpts.exact;
+      rmSearch.rubyOnly = rmSearchOpts.rubyOnly;
+      rmSearch.busy = !!q;
+      rmSearchPaint(true);
+      if (q) await rmSearchMore(rmSearch.gen);
+    }
+
+    async function rmSearchMore(gen) {
+      const s = rmSearch;
+      const qs = new URLSearchParams({ q: s.q, origin: 'media', folder: rmSearchFolder(), media: rmState.media, sort: 'chrono',
+        limit: String(RM_SEARCH_PAGE), offset: String(s.offset) });
+      if (s.exact) qs.set('exact', 'on');
+      if (s.rubyOnly) qs.set('ruby_only', 'on');
+      s.busy = true;
+      s.ctrl = new AbortController();
+      rmSearchPaintMeta();
+      let data = null;
+      try {
+        const res = await fetch(apiSearchUrl(qs.toString()), { signal: s.ctrl.signal });
+        data = await res.json();
+      } catch (e) {
+        if (e && e.name === 'AbortError') return;
+      }
+      if (gen !== s.gen) return;
+      s.busy = false;
+      if (!data || data.aborted || data.error) { s.failed = true; rmSearchPaintMeta(); return; }
+      if (data.busy) { s.failed = 'busy'; rmSearchPaintMeta(); return; }
+      const results = data.results || [];
+      const files = new Set(rmState.files.map(f => f.file));
+      const got = results.filter(r => files.has(rmSearchFile(r)));
+      // The whole top folder came back for a Custom folder inside it: the list counts its own rows
+      if (s.total === null) s.total = got.length === results.length && typeof data.global_total === 'number' ? data.global_total : -1;
+      const from = s.rows.length;
+      s.rows.push(...got);
+      s.offset += results.length;
+      s.more = !!data.has_more && results.length > 0;
+      rmSearchPaint(false, from);
+      // A page that kept no row (all in another Custom folder) asks for the next one at once
+      if (!got.length && s.more) rmSearchMore(gen);
+    }
+
+    function rmSearchOnScroll(e) {
+      const list = e.currentTarget;
+      if (rmSearch.busy || !rmSearch.more) return;
+      if (list.scrollTop + list.clientHeight >= list.scrollHeight - 600) rmSearchMore(rmSearch.gen);
+    }
+
+    function rmSearchPaintMeta() {
+      const meta = document.getElementById('rm-search-meta');
+      if (!meta) return;
+      const s = rmSearch;
+      let text = '';
+      if (s.failed === 'busy') text = t('search_busy');
+      else if (s.failed) text = t('error');
+      else if (s.busy && !s.rows.length) text = t('searching');
+      else if (s.q && !s.rows.length && !s.more) text = t('no_results');
+      else if (s.rows.length) text = t('rm_search_count', { n: fmt(s.total >= 0 ? s.total : s.rows.length) }) + (s.total < 0 && s.more ? '+' : '');
+      meta.textContent = text;
+      meta.hidden = !text;
+    }
+
+    // A row: its part (the chapter, episode or volume as the contents name it), the page or time,
+    // and the line as Search shows it, the words lit; an audiobook's chapter has its volume's mark first
+    function rmSearchRowHtml(r, i, head) {
+      const part = rmState.files.find(f => f.file === rmSearchFile(r));
+      const full = (part && (part.title || part.file)) || r.title || '';
+      const name = head && full.startsWith(head) && full.length > head.length ? full.slice(head.length) : full;
+      const mark = part && part.mark && !name.startsWith(part.mark) ? part.mark : '';
+      const place = [mark, name, r.page ? t('page_n', { n: fmt(r.page) }) : '', r.time || ''].filter(Boolean).join(' · ');
+      const line = (r.media_type || rmState.media) === 'subs' && typeof markSubTags === 'function' ? markSubTags(r.display_line || '') : (r.display_line || esc(r.line || ''));
+      return `<div class="rm-search-row${i === rmSearch.at ? ' active' : ''}" role="button" tabindex="0" data-i="${i}">
+        <span class="rm-search-place">${esc(place)}</span>
+        <span class="rm-search-line">${line}</span>
+      </div>`;
+    }
+
+    function rmSearchPaint(reset, from = 0) {
+      const list = document.getElementById('rm-search-list');
+      if (!list) return;
+      rmSearchPaintMeta();
+      const head = rmTocCommonHead(rmState.files.map(it => it.title || it.file));
+      if (reset) {
+        list.innerHTML = rmSearch.rows.map((r, i) => rmSearchRowHtml(r, i, head)).join('');
+        return;
+      }
+      list.insertAdjacentHTML('beforeend', rmSearch.rows.slice(from).map((r, k) => rmSearchRowHtml(r, from + k, head)).join(''));
+    }
+
+    // Which copy of a line it is, where the part has its text more than once: the rows come in reading
+    // order, and a copy inside a longer line counts too, as rmTextAnchor meets it there (「もしもし？」
+    // before 「もしもし？ held one more copy than the lines equal to it)
+    function rmSearchNth(i) {
+      const r = rmSearch.rows[i], file = rmSearchFile(r), text = rmSearchText(r);
+      let n = 0;
+      if (text.length < 2) return 0;
+      for (let k = 0; k < i; k++) {
+        if (rmSearchFile(rmSearch.rows[k]) !== file) continue;
+        const line = rmSearchText(rmSearch.rows[k]);
+        for (let at = line.indexOf(text); at >= 0; at = line.indexOf(text, at + text.length)) n++;
+      }
+      return n;
+    }
+
+    async function rmSearchJump(i) {
+      const r = rmSearch.rows[i];
+      if (!r) return;
+      const idx = rmState.files.findIndex(f => f.file === rmSearchFile(r));
+      if (idx < 0) { rmToast(t('rm_place_gone')); return; }
+      rmSearch.at = i;
+      document.querySelectorAll('#rm-search-list .rm-search-row.active').forEach(el => el.classList.remove('active'));
+      document.querySelector(`#rm-search-list .rm-search-row[data-i="${i}"]`)?.classList.add('active');
+      rmToggleSearch(false);
+      const text = rmSearchText(r), nth = rmSearchNth(i);
+      const beforePos = rmCapturePos();
+      rmState.textMissed = false;
+      if (rmState.media === 'manga') {
+        const page = r.page || 1;
+        if (idx !== rmState.partIndex) {
+          if (!(await rmLoadPart(idx, { targetPage: page }))) return;
+        } else {
+          rmRestoreAnchor({ page });
+          rmUpdateProgressUI();
+        }
+      } else if (idx !== rmState.partIndex) {
+        if (!(await rmLoadPart(idx, { targetText: text, targetNth: nth }))) return;
+      } else {
+        const anchor = rmTextAnchor(text, nth);
+        if (anchor) { anchor.center = true; rmRestoreAnchor(anchor); rmUpdateProgressUI(); }
+      }
+      if (rmState.textMissed) rmToast(t('rm_place_gone'));
+      else if (rmState.media !== 'manga') await rmMarkLanded(text, nth);
+      rmPushLinkHistory(beforePos, rmCapturePos());
+      saveMediaState();
+      rmSaveProgressNow(false);
+    }
+
+    // A jump's line lit where it landed: the search's, and a card's 読書モードで開く (reader_core.js).
+    // A part drawn in chunks (subtitles) finishes after the load returns: the light waits for its line.
+    async function rmMarkLanded(text, nth) {
+      for (let k = 0; k < 15 && !rmSearchMark(text, nth); k++) await new Promise(res => setTimeout(res, 150));
+    }
+
+    // The line lit for a moment where it landed (the CSS Custom Highlight API: the page's own text
+    // is not touched, so no anchor moves); a browser without it lands on the line unlit
+    function rmSearchMark(text, nth) {
+      rmSearchUnmark();
+      if (typeof CSS === 'undefined' || !CSS.highlights || typeof Highlight === 'undefined') return true;
+      const missed = rmState.textMissed;
+      const anchor = rmTextAnchor(text, nth);
+      rmState.textMissed = missed;
+      const root = document.getElementById('rm-epub-root');
+      if (!anchor || !root) return false;
+      const base = rmState.layout === 'paginated' ? (rmState.secCharStarts[rmState.secIndex] || 0) : 0;
+      const loc = rmLocateAnchorOffset(root, Math.max(0, anchor.char_offset - base), anchor.quote);
+      if (!loc) return false;
+      const { nodes } = rmCollectAnchorNodes(root);
+      let k = nodes.findIndex(n => n.node === loc.node);
+      if (k < 0) return false;
+      const range = document.createRange();
+      range.setStart(loc.node, loc.rawIdx);
+      // The page's spaces are skipped below, so the line's own are not counted either
+      let left = Math.min([...text].filter(ch => !RM_ANCHOR_WS_RE.test(ch)).join('').length, 400), idx = loc.rawIdx;
+      for (; k < nodes.length && left > 0; k++, idx = 0) {
+        const s = nodes[k].text;
+        for (; idx < s.length && left > 0; idx++) {
+          if (RM_ANCHOR_WS_RE.test(s[idx])) continue;
+          if (--left === 0) range.setEnd(nodes[k].node, idx + 1);
+        }
+      }
+      if (left > 0) return false;
+      rmCentreLanded(range);
+      rmSearchGlow(new Highlight(range));
+      return true;
+    }
+
+    // In scroll view the sentence a jump lit sits mid-screen, the whole of it and not only its first
+    // character, below the top bar; one longer than the screen shows its start. Near the part's
+    // start or end the scroll stops where it can.
+    function rmCentreLanded(range) {
+      if (rmState.layout === 'paginated') return;
+      const sc = rmScrollerEl();
+      const cr = range.getBoundingClientRect();
+      if (!sc || !cr || (cr.width < 0.2 && cr.height < 0.2)) return;
+      const vr = sc.getBoundingClientRect();
+      rmBarIgnoreScrollUntil = Date.now() + 200;
+      if (rmState.dir === 'vertical') {
+        const delta = cr.width > vr.width - 40 ? (vr.right - 20) - cr.right : (vr.left + vr.right) / 2 - (cr.left + cr.right) / 2;
+        rmSetRtlDist(sc, rmGetRtlDist(sc) + delta, false);
+        rmBarLastPos = rmGetRtlDist(sc);
+      } else {
+        const top = vr.top + rmAnchorTopPad();
+        const delta = cr.height > vr.bottom - top ? cr.top - top : (cr.top + cr.bottom) / 2 - (top + vr.bottom) / 2;
+        sc.scrollTo({ top: Math.max(0, sc.scrollTop + delta), behavior: 'instant' });
+        rmBarLastPos = sc.scrollTop;
+      }
+    }
+
+    function rmSearchGlow(hl) {
+      const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const ease = x => 1 - (1 - x) * (1 - x);
+      const end = RM_HIT_IN + RM_HIT_HOLD + RM_HIT_OUT;
+      // A frame late by more than 50 ms (the page busy) moves the fade on by 50 ms, not to its end
+      let t = 0, prev = performance.now();
+      const frame = now => {
+        t += Math.min(50, Math.max(0, now - prev));
+        prev = now;
+        const a = still ? 1 : t < RM_HIT_IN ? ease(t / RM_HIT_IN)
+          : t < RM_HIT_IN + RM_HIT_HOLD ? 1 : 1 - ease(Math.min(1, (t - RM_HIT_IN - RM_HIT_HOLD) / RM_HIT_OUT));
+        const step = t >= end ? 0 : Math.max(1, Math.round(a * RM_HIT_STEPS));
+        const name = step ? `rm-search-hit-${step}` : '';
+        if (name !== rmSearchMarkName) {
+          if (rmSearchMarkName) CSS.highlights.delete(rmSearchMarkName);
+          if (name) CSS.highlights.set(name, hl);
+          rmSearchMarkName = name;
+        }
+        rmSearchMarkRaf = step ? requestAnimationFrame(frame) : 0;
+      };
+      rmSearchMarkRaf = requestAnimationFrame(frame);
+    }
+
+    function rmSearchUnmark() {
+      cancelAnimationFrame(rmSearchMarkRaf);
+      rmSearchMarkRaf = 0;
+      if (rmSearchMarkName && typeof CSS !== 'undefined' && CSS.highlights) CSS.highlights.delete(rmSearchMarkName);
+      rmSearchMarkName = '';
     }

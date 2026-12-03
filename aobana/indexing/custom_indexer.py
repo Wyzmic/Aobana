@@ -33,7 +33,7 @@ COMMIT_EVERY_SECONDS = 20
 def get_tokenizer():
     global _TOKENIZER
     if _TOKENIZER is None:
-        _TOKENIZER = utils.sudachi_dictionary().create()
+        _TOKENIZER = utils.sudachi_tokenizer()
     return _TOKENIZER
 
 
@@ -320,15 +320,20 @@ def run_custom_indexer(force=False, outdated=False, allow_removal=False):
                 jobs.append((path, relpath, known, trim))
         jobs.sort(key=lambda job: order_key(job[1]))
         md_jobs = [job for job in jobs if job[1].lower().endswith('.md')]
+        # An indexed file not on disk keeps its place until its removal: a held removal (most of the
+        # library gone at once) leaves its rows, so its title stays its folder page's too
+        missing = set(existing) - current
         existing_meta = {tuple(r) for r in conn.execute('SELECT * FROM custom_source_meta')}
+        held_meta = {r for r in existing_meta if utils.name_key(r[0]) in missing}
         if md_jobs and (
             any(not isinstance(job[2], type(job[2])) or type(job[2]).__name__ != 'Unchanged' for job in md_jobs)
-            or {r[0] for r in existing_meta} != {job[1] for job in md_jobs}
+            or {r[0] for r in existing_meta - held_meta} != {job[1] for job in md_jobs}
         ):
             catalog = Catalog((job[0], job[1]) for job in jobs)
             jobs = [(*job, catalog.get(job[1]), ruby) for job in jobs]
             source_meta = [(job[1], meta['path'], meta['folder_page'], meta['paired_folder']) for job in jobs
                            if (meta := catalog.get(job[1])) is not None]
+            source_meta += list(held_meta)
             if existing_meta != set(source_meta):
                 conn.execute('DELETE FROM custom_source_meta')
                 conn.executemany('INSERT INTO custom_source_meta VALUES (?, ?, ?, ?)', source_meta)
@@ -343,8 +348,9 @@ def run_custom_indexer(force=False, outdated=False, allow_removal=False):
             n_md = len(catalog.meta)
         else:
             jobs = [(*job, None, ruby) for job in jobs]
-            if not md_jobs and existing_meta:
-                conn.execute('DELETE FROM custom_source_meta')
+            if not md_jobs and existing_meta - held_meta:
+                conn.executemany('DELETE FROM custom_source_meta WHERE relpath = ?',
+                                 [(r[0],) for r in existing_meta - held_meta])
             n_md = len(md_jobs)
         n_txt = sum(job[1].lower().endswith('.txt') for job in jobs)
         utils.say(f'Found {n_txt} .txt and {n_md} .md file(s) in {CUSTOM_ROOT_DIR}.')
@@ -471,6 +477,11 @@ def run_custom_indexer(force=False, outdated=False, allow_removal=False):
             if pending >= 200 or time.monotonic() - last_commit >= COMMIT_EVERY_SECONDS:
                 flush()
                 pending, last_commit = 0, time.monotonic()
+        if gone:
+            gone_keys = set(gone)
+            conn.executemany('DELETE FROM custom_source_meta WHERE relpath = ?',
+                             [(r[0],) for r in conn.execute('SELECT relpath FROM custom_source_meta')
+                              if utils.name_key(r[0]) in gone_keys])
         flush()
         if drops[0]:
             conn.execute('DELETE FROM custom_sections WHERE source_id NOT IN (SELECT id FROM sources)')

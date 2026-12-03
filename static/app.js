@@ -180,7 +180,17 @@
       }).observe(document.querySelector('.topbar'));
       window.addEventListener('resize', () => fitTopbar());
     });
-    if (document.fonts) document.fonts.ready.then(() => { updateTopbarThresholds(); fitTopbar(); });
+    if (document.fonts) {
+      document.fonts.ready.then(() => { updateTopbarThresholds(); fitTopbar(); });
+      // The labels' font can arrive after `ready` first answered, and a label in it is narrower or wider than in the
+      // font drawn until then: each arrival of a font the bar uses measures again, so a width shows the same labels
+      // however the page came to it
+      document.fonts.addEventListener('loadingdone', e => {
+        const bar = document.querySelector('.topbar');
+        const used = bar ? getComputedStyle(bar).fontFamily : '';
+        if (e.fontfaces.some(f => used.includes(f.family.replace(/["']/g, '')))) { updateTopbarThresholds(); fitTopbar(); }
+      });
+    }
     window.matchMedia('(max-width: 720px)').addEventListener('change', () => { updateTopbarThresholds(); fitTopbar(); });
     topbarTouch.addEventListener('change', () => { updateTopbarThresholds(); fitTopbar(); });
 
@@ -244,23 +254,29 @@
         btn.focus();
       }
     });
-    async function quitAobana(e, keep) {
+    // fromReader: the quit in Reading mode's 表示設定, which keeps the tabs as "keep" does and has
+    // the next start open Reading mode where it is, even in a new tab (routes_update api_quit).
+    async function quitAobana(e, keep, fromReader = false) {
       e.stopPropagation();
       const dd = document.getElementById('quit-dd');
       const note = dd.querySelector('.quit-note');
+      const reading = fromReader ? readerPlace() : '';
       let res;
       try {
-        const r = await fetch('/api/quit', { method: 'POST', headers: { 'Content-Type': 'application/json', ...API_HEADERS }, body: JSON.stringify({ keep: !!keep }) });
+        const r = await fetch('/api/quit', { method: 'POST', headers: { 'Content-Type': 'application/json', ...API_HEADERS }, body: JSON.stringify({ keep: !!keep || !!reading, reading }) });
         res = await r.json();
       } catch (err) { res = { error: 'network' }; }
       if (res.error) {
-        note.textContent = t(res.error === 'moving' ? 'quit_moving' : 'quit_failed');
+        const msg = t(res.error === 'moving' ? 'quit_moving' : 'quit_failed');
+        if (fromReader && typeof rmToast === 'function') { rmToast(msg); return false; }
+        note.textContent = msg;
         note.hidden = false;
-        return;
+        return false;
       }
       dd.classList.remove('open');
-      if (quitChannel) quitChannel.postMessage(keep ? 'keep' : 'quit');
-      showQuitPage(keep);
+      if (quitChannel) quitChannel.postMessage(keep || reading ? 'keep' : 'quit');
+      showQuitPage(keep && !reading, reading);
+      return true;
     }
     // Every Aobana tab closes, or says Aobana has quit where the browser keeps it open: a page
     // may close its own tab only while the tab holds that one page (a new tab, nothing else
@@ -268,17 +284,23 @@
     // for Aobana to start again, then loads its page again (watchServer below). "Quit and keep
     // tabs" leaves every tab as it is, on the screen it shows. Either way the tab tells the next
     // start it is open, and the launcher opens no other tab (launcher.py wait_and_open).
-    function showQuitPage(keep) {
+    // reading: the quit in Reading mode's 表示設定 shows the same page; the tab's next load is the
+    // reader's address, as the next start's is, and Reading mode stays open behind the page so the
+    // tab keeps telling the server where it is (routes_update _sync_start_place).
+    function showQuitPage(keep, reading = '') {
       if (document.documentElement.classList.contains('quit-done')) return;
       document.querySelectorAll('.dd.open').forEach(d => d.classList.remove('open'));
+      // A kept tab plays on with what it has loaded, and its player still pauses
       if (keep) { kickWatch(); return; }
+      // A full quit stops the audio: the quit page covers the player, so nothing could pause it
+      if (typeof pagePlayer !== 'undefined' && pagePlayer && pagePlayer.state !== 'closed') pagePlayer.close();
       // A full quit keeps no place: the tab's next load, at the next start, is Search, with
       // nothing this tab held (the chosen titles, Reading mode left open), as in a new tab.
-      try { history.replaceState(null, '', '/'); } catch (err) {}
+      try { history.replaceState(null, '', reading || '/'); } catch (err) {}
       try { sessionStorage.clear(); } catch (err) {}
       const page = document.createElement('div');
       page.className = 'quit-page';
-      page.innerHTML = `<div class="quit-box"><h1>${esc(t('quit_done'))}</h1><p>${esc(t('quit_done_lead'))}</p></div>`;
+      page.innerHTML = `<div class="quit-box"><h1>${esc(t('quit_done'))}</h1><p>${esc(t(reading ? 'quit_done_reader_lead' : 'quit_done_lead'))}</p></div>`;
       document.body.appendChild(page);
       document.documentElement.classList.add('quit-done');
       document.title = t('quit_done');
@@ -302,6 +324,7 @@
     let reloadWhenBack = false;
     let kickWatch = () => {};
     let byeWorker = () => {};
+    let tellPlace = () => {};
     // The build this page was loaded with: app.js's ?v=
     const PAGE_ASSETS = (() => {
       try { return new URL((document.querySelector('script[src*="/static/app.js"]') || {}).src || '', location.href).searchParams.get('v') || ''; } catch (err) { return ''; }
@@ -336,18 +359,22 @@
       let gone = false, waiting = false, timer = 0;
       const ask = () => {
         clearTimeout(timer);
-        fetch(`/api/alive?page=${PAGE_ID}${document.visibilityState === 'visible' ? `&shown=1&at=${encodeURIComponent(here())}` : ''}`, { cache: 'no-store' }).then(r => r.ok, () => false).then(ok => {
-          if (ok && gone) onServerBack();
+        fetch(`/api/alive?page=${PAGE_ID}${document.visibilityState === 'visible' ? `&shown=1&at=${encodeURIComponent(here())}&reading=${encodeURIComponent(readerPlace())}` : ''}`, { cache: 'no-store' }).then(r => r.ok, () => false).then(ok => {
+          // Back after a quit: the quick asking stops with it.
+          if (ok && gone) { waiting = false; onServerBack(); }
           gone = !ok;
           if ((gone || waiting) && document.visibilityState === 'visible') timer = setTimeout(ask, 200);
         });
       };
       const shown = () => {
         if (document.visibilityState === 'visible') ask();
-        else try { navigator.sendBeacon('/api/alive', new URLSearchParams({ page: PAGE_ID, at: here(), hidden: '1' })); } catch (err) {}
+        else try { navigator.sendBeacon('/api/alive', new URLSearchParams({ page: PAGE_ID, at: here(), reading: readerPlace(), hidden: '1' })); } catch (err) {}
       };
+      // Reading mode opened or closed in a tab on screen: the next start follows (routes_update _sync_start_place)
+      tellPlace = () => { if (document.visibilityState === 'visible' && !gone) ask(); };
       document.addEventListener('visibilitychange', shown);
-      window.addEventListener('pageshow', shown);
+      // The first pageshow follows the ask below; only a page back from the cache asks again
+      window.addEventListener('pageshow', e => { if (e.persisted) shown(); });
       ask();
       kickWatch = () => { waiting = true; ask(); };
       if (!('SharedWorker' in window)) return;
@@ -363,6 +390,15 @@
       byeWorker = () => worker.port.postMessage(`bye:${PAGE_ID}`);
     }
     const here = () => location.pathname + location.search + location.hash;
+    // Reading mode's own address while it is open: its work's page with read=1, which opens Reading
+    // mode where the work was left (media.js takeReadingJump), in this tab or a new one.
+    function readerPlace() {
+      if (typeof rmState === 'undefined' || !rmState.open || !rmState.folder || !rmState.media) return '';
+      const page = rmState.media === 'custom' && typeof customUrl === 'function'
+        ? customUrl(rmState.folder.split('/')[0], rmState.folder)
+        : '/?' + new URLSearchParams({ tab: 'media', folder: rmState.folder, media: rmState.media });
+      return page + '&read=1';
+    }
     watchServer();
     // A tab that loads while Aobana is not running shows a page of Aobana's own, which loads this
     // page once it runs again (static/sw.js), not the browser's error page that never comes back.
@@ -399,13 +435,18 @@
       fitTopbar();
     }
 
+    function mediaRows(list) {
+      if (list.length <= 3) return [list];
+      const cut = Math.ceil(list.length / 2);
+      return [list.slice(0, cut), list.slice(cut)];
+    }
+
     function renderSearchControls() {
       const seg = document.getElementById('media-seg-side');
       if (seg) {
-        seg.innerHTML = MEDIAS.map(m => `<button type="button" class="seg-btn ${m === MEDIA ? 'active' : ''}" data-media="${m}" onclick="setMediaMode('${m}')">${esc(mediaLabel(m))}</button>`).join('');
+        const btn = m => `<button type="button" class="seg-btn ${m === MEDIA ? 'active' : ''}" data-media="${m}" onclick="setMediaMode('${m}')">${esc(mediaLabel(m, true))}</button>`;
+        seg.innerHTML = mediaRows(MEDIAS).map(r => `<div class="seg-row">${r.map(btn).join('')}</div>`).join('');
         seg.hidden = MEDIAS.length === 1;
-        seg.classList.toggle('seg-many', MEDIAS.length > 3);
-        seg.classList.toggle('seg-five', MEDIAS.length > 4);
       }
       for (const id of ['media-dd-side', 'media-dd-phone']) {
         const dd = document.getElementById(id);
@@ -461,6 +502,7 @@
         refreshFolderHints();
       });
       document.querySelectorAll('.furi-btn').forEach(b => b.classList.toggle('off', document.documentElement.classList.contains('no-furigana')));
+      showAudioOnly(MEDIA_BOOT.search_audio_only === true);
     }
 
     document.addEventListener("DOMContentLoaded", () => {
@@ -498,7 +540,7 @@
         initSavedTab();
       } else if (TAB === 'media') {
         const seg = document.getElementById('media-seg');
-        seg.innerHTML = MEDIAS.map(m => `<button type="button" class="seg-btn ${m === MEDIA_TAB_FILTER ? 'active' : ''}" data-media="${m}" onclick="setMediaTabFilter('${m}')">${esc(mediaLabel(m))}</button>`).join('');
+        seg.innerHTML = MEDIAS.map(m => `<button type="button" class="seg-btn ${m === MEDIA_TAB_FILTER ? 'active' : ''}" data-media="${m}" onclick="setMediaTabFilter('${m}')">${esc(mediaLabel(m, true))}</button>`).join('');
         seg.hidden = MEDIAS.length === 1;
         document.getElementById('media-filter').addEventListener('input', onMediaFilterInput);
         initMediaTab();
@@ -743,6 +785,15 @@
       const last = store.get('aobana_last_search');
       if (last) {
         e.preventDefault();
+        // The search comes back as it was left, not from its top: its return, saved as it closed,
+        // counts as a card's (cards.js restoreSearchReturn)
+        try {
+          const back = JSON.parse(sessionStorage.getItem('aobana_search_return') || 'null');
+          if (back && back.auto && back.url === last) {
+            delete back.auto;
+            sessionStorage.setItem('aobana_search_return', JSON.stringify(back));
+          }
+        } catch (err) {}
         window.location.href = last;
       }
     }
@@ -872,6 +923,7 @@
 
         if ((e.key === 'f' || e.key === 'F') && !e.shiftKey) {
           e.preventDefault();
+          releaseClickFocus();
           toggleFurigana();
           return;
         }
@@ -889,6 +941,7 @@
           if (cards.length) {
             e.preventDefault();
             lastNavTime = now;
+            releaseClickFocus();
             updateActiveCard(activeCardIndex + 1);
           }
         } else if (((e.key === 'a' || e.key === 'A') && !e.shiftKey) || e.key === 'ArrowUp') {
@@ -896,6 +949,7 @@
           if (cards.length) {
             e.preventDefault();
             lastNavTime = now;
+            releaseClickFocus();
             updateActiveCard(activeCardIndex - 1);
           }
         } else if ((e.key === 'c' || e.key === 'C') && !e.shiftKey) {
@@ -903,6 +957,7 @@
           if (activeCardIndex >= 0 && activeCardIndex < cards.length) {
             const card = cards[activeCardIndex];
             const ctxBtn = card.querySelector('button[onclick*="toggleContext"]');
+            releaseClickFocus();
             if (ctxBtn) { e.preventDefault(); ctxBtn.click(); }
             const epHeader = card.querySelector('.episode-header');
             if (epHeader) { e.preventDefault(); epHeader.click(); }
@@ -913,7 +968,7 @@
           if (activeCardIndex >= 0 && activeCardIndex < cards.length) {
             const card = cards[activeCardIndex];
             const starBtn = card.querySelector('button[onclick*="toggleSave"]');
-            if (starBtn) { e.preventDefault(); starBtn.click(); }
+            if (starBtn) { e.preventDefault(); releaseClickFocus(); starBtn.click(); }
           }
         } else if (e.key === 'Enter' && !e.shiftKey && !e.repeat) {
           // The card D and A picked opens in Media at its line; a folder row opens or shuts.

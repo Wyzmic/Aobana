@@ -41,7 +41,7 @@
       let lib;
       try { lib = await fetch('/api/library/settings').then(r => r.json()); }
       catch (e) {
-        if (!settingsShown) document.getElementById('lib-data').innerHTML = `<div class="error-text">${esc(t('load_failed'))}</div>`;
+        if (!settingsShown && !isCancel(e)) document.getElementById('lib-data').innerHTML = `<div class="error-text">${esc(t('load_failed'))}</div>`;
         return;
       }
       renderSettings(lib);
@@ -154,10 +154,41 @@
       window.scrollTo({ top: 0, behavior: 'instant' });
     }
 
-    const MEDIA_DB = { subs: 'subs.db', books: 'epub.db', manga: 'manga.db', custom: 'custom.db' };
-    const MEDIA_KINDS = ['subs', 'books', 'manga', 'custom'];
+    const MEDIA_DB = { subs: 'subs.db', books: 'epub.db', manga: 'manga.db', custom: 'custom.db', audio: 'audio.db' };
+    const MEDIA_KINDS = ['subs', 'books', 'manga', 'audio', 'custom'];
+    // One group of folders: a line per folder with Open folder, Change and, where one may go,
+    // Remove folder, then the field Change opens. `kind` is a media, or 'audio_media': the
+    // audiobooks' audio folders, the one list that may be empty
+    function folderGroup(kind, dirs, dropControl, hasDrop) {
+      const removable = kind === 'audio_media' || dirs.length > 1;
+      const dropOwnRow = dirs.length > 1;
+      const folderRow = (path, i) => `<div class="set-folder">
+            <span class="path">${esc(path)}</span>
+            <div class="btns lib-view-btns">
+              ${ON_PHONE ? '' : `<button class="btn" onclick="openFolder('${kind}', this, ${i})">${esc(t('lib_open'))}</button>`}
+              <button class="btn" onclick="changeFolder('${kind}', '', ${i})">${esc(t('lib_change'))}</button>
+              ${removable ? `<button type="button" class="btn" onclick="askRemoveFolder('${kind}', ${i}, this)">${esc(t('set_folder_remove'))}</button>` : ''}
+              ${i === dirs.length - 1 && !dropOwnRow ? dropControl : ''}
+            </div>
+            <div class="set-folder-ask" hidden></div>
+          </div>`;
+      const list = dirs.length ? dirs.map(folderRow).join('') + (dropOwnRow && hasDrop ? `<div class="btns lib-view-btns set-drop-row">${dropControl}</div>` : '')
+        : kind === 'audio_media' ? `<div class="facts"><div>${esc(t('set_audio_media_none'))}</div></div>`
+        : `<div class="facts"><div>${esc(t('set_not_set'))}</div></div>
+          <div class="btns lib-view-btns"><button class="btn" onclick="changeFolder('${kind}', '', 0)">${esc(t('lib_change'))}</button>${dropControl}</div>`;
+      return `${list}
+          <div class="lib-edit" hidden>
+            <input type="text" value="" placeholder="${esc(t('lib_change_hint'))}" spellcheck="false">
+            <div class="btns">
+              <button class="btn primary" onclick="saveFolder('${kind}')">${esc(t('lib_save'))}</button>
+              <button class="btn" onclick="toggleFolderEdit('${kind}', false)">${esc(t('lib_cancel'))}</button>
+            </div>
+            <div class="lib-msg facts" style="margin:0.5em 0 0;"></div>
+          </div>`;
+    }
+    const folderAdd = (kind, at) => `<button type="button" class="btn set-folder-add" onclick="changeFolder('${kind}', '', ${at})" aria-label="${esc(t('set_folder_add'))}">+</button>`;
     function renderMediaCard(lib, msg) {
-      const on = lib.media || { subs: true, books: true, manga: false, custom: false };
+      const on = lib.media || { subs: true, books: true, manga: false, custom: false, audio: false };
       if (typeof lib.subtitle_tags === 'boolean') syncSubTags(lib.subtitle_tags);
       syncMediaOn(lib.media);
       if (settingsShown) renderReaderSettings();
@@ -167,32 +198,11 @@
         const size = (lib.db_sizes || {})[MEDIA_DB[which]];
         const drop = size == null ? '' : `<button class="btn set-drop" onclick="askDrop('${which}')">${esc(t('set_drop', { size: fmtBytes(size) }))}</button>`;
         const dropControl = `<span class="set-drop-home" hidden></span><span class="set-drop-btns" ${drop ? '' : 'hidden'}>${drop}</span>`;
-        const dropOwnRow = dirs.length > 1;
-        const folderRow = (path, i) => `<div class="set-folder">
-            <span class="path">${esc(path)}</span>
-            <div class="btns lib-view-btns">
-              ${ON_PHONE ? '' : `<button class="btn" onclick="openFolder('${which}', this, ${i})">${esc(t('lib_open'))}</button>`}
-              <button class="btn" onclick="changeFolder('${which}', '', ${i})">${esc(t('lib_change'))}</button>
-              ${dirs.length < 2 ? '' : `<button type="button" class="btn" onclick="askRemoveFolder('${which}', ${i}, this)">${esc(t('set_folder_remove'))}</button>`}
-              ${i === dirs.length - 1 && !dropOwnRow ? dropControl : ''}
-            </div>
-            <div class="set-folder-ask" hidden></div>
-          </div>`;
-        const folder = !on[which] ? '' : `
-          ${dirs.length ? dirs.map(folderRow).join('') + (dropOwnRow && drop ? `<div class="btns lib-view-btns set-drop-row">${dropControl}</div>` : '') : `<div class="facts"><div>${esc(t('set_not_set'))}</div></div>
-          <div class="btns lib-view-btns"><button class="btn" onclick="changeFolder('${which}', '', 0)">${esc(t('lib_change'))}</button>${dropControl}</div>`}
-          <div class="lib-edit" hidden>
-            <input type="text" value="" placeholder="${esc(t('lib_change_hint'))}" spellcheck="false">
-            <div class="btns">
-              <button class="btn primary" onclick="saveFolder('${which}')">${esc(t('lib_save'))}</button>
-              <button class="btn" onclick="toggleFolderEdit('${which}', false)">${esc(t('lib_cancel'))}</button>
-            </div>
-            <div class="lib-msg facts" style="margin:0.5em 0 0;"></div>
-          </div>
-`;
-        const buttons = `${on[which] || !drop ? '' : `<div class="btns">${dropControl}</div>`}
-          <div class="lib-open-msg facts" role="status"></div>
-          <div class="set-drop-ask" hidden></div>
+        const two = which === 'audio';
+        const audioDirs = two ? mediaDirs(lib, 'audio_media') : [];
+        const groupHead = (key, kind, at) => `<div class="btns set-group-head"><span class="set-group-name">${esc(t(key))}</span>${folderAdd(kind, at)}</div>`;
+        const folder = !on[which] ? '' : (two ? groupHead('set_audio_subs_group', 'audio', dirs.length) : '') + folderGroup(which, dirs, dropControl, !!drop);
+        const extras = `
           ${which === 'subs' && on.subs ? `<div class="set-sub-tags">
             <div class="facts">${esc(t('set_sub_tags'))}</div>
             <div class="seg seg-fit" style="margin-top:0.4em;">
@@ -215,20 +225,42 @@
               <button type="button" class="seg-btn ${lib.custom_ruby === false ? '' : 'active'}" onclick="setCustomRuby(true)">${esc(t('lib_cache_on'))}</button>
             </div>
             ${lib.custom_ruby_pending ? `<div class="notice" style="margin-top:0.6em;">${t('set_custom_trim_pending', { n: fmt(lib.custom_ruby_pending) })}</div>` : ''}
-          </div>` : ''}`;
-        return `<div class="set-media-row" id="set-media-${which}">
-          <div class="btns set-media-head">
-            <strong>${esc(t('set_media_' + which))}</strong>
-            <div class="seg seg-fit">
-              <button type="button" class="seg-btn ${on[which] ? '' : 'active'}" onclick="setMediaOn('${which}', false)">${esc(t('lib_cache_off'))}</button>
-              <button type="button" class="seg-btn ${on[which] ? 'active' : ''}" onclick="setMediaOn('${which}', true)">${esc(t('lib_cache_on'))}</button>
+          </div>` : ''}
+          ${which === 'audio' && on.audio ? `<div class="set-sub-tags">
+            <div class="facts">${esc(t('set_own_words_lead'))}</div>
+            <div class="seg seg-fit" style="margin-top:0.4em;">
+              <button type="button" class="seg-btn ${ownWordsOn(lib) ? '' : 'active'}" onclick="setOwnWords(false)">${esc(t('lib_cache_off'))}</button>
+              <button type="button" class="seg-btn ${ownWordsOn(lib) ? 'active' : ''}" onclick="setOwnWords(true)">${esc(t('lib_cache_on'))}</button>
             </div>
-            ${on[which] ? `<button type="button" class="btn set-folder-add" onclick="changeFolder('${which}', '', ${dirs.length})" aria-label="${esc(t('set_folder_add'))}">+</button>` : ''}
           </div>
-          ${folder}
-          ${buttons}
-          <div class="lib-pick-msg facts" style="margin:0.5em 0 0;"></div>
-        </div>`;
+          <div class="set-sub-tags set-line-pause" id="set-line-pause-audio">
+            <div class="facts">${esc(t('set_line_pause_audio'))}</div>
+            ${linePauseControls('audio')}
+          </div>` : ''}`;
+        return `<section class="set-media-block ${on[which] ? 'on' : 'off'}">
+          <div class="set-media-row" id="set-media-${which}">
+            <div class="btns set-media-head">
+              <strong>${esc(t('set_media_' + which))}</strong>
+              <div class="seg seg-fit">
+                <button type="button" class="seg-btn ${on[which] ? '' : 'active'}" onclick="setMediaOn('${which}', false)">${esc(t('lib_cache_off'))}</button>
+                <button type="button" class="seg-btn ${on[which] ? 'active' : ''}" onclick="setMediaOn('${which}', true)">${esc(t('lib_cache_on'))}</button>
+              </div>
+              ${on[which] && !two ? folderAdd(which, dirs.length) : ''}
+            </div>
+            ${folder}
+            ${on[which] || !drop ? '' : `<div class="btns">${dropControl}</div>`}
+            <div class="lib-open-msg facts" role="status"></div>
+            <div class="set-drop-ask" hidden></div>
+            <div class="lib-pick-msg facts"></div>
+          </div>
+          ${two && on.audio ? `<div class="set-media-row set-folder-group" id="set-media-audio_media">
+            ${groupHead('set_audio_media_group', 'audio_media', audioDirs.length)}
+            ${folderGroup('audio_media', audioDirs, '', false)}
+            <div class="lib-open-msg facts" role="status"></div>
+            <div class="lib-pick-msg facts"></div>
+          </div>` : ''}
+          ${extras.trim() ? `<div class="set-media-extras">${extras}</div>` : ''}
+        </section>`;
       }).join('');
       document.getElementById('set-media').innerHTML = `
         <h3>${esc(t('set_media_title'))}</h3>
@@ -250,6 +282,60 @@
       if (!res.error) syncSubTags(value);
       await refreshSettings();
       if (res.error) document.querySelector('#set-media .set-media-msg').innerHTML = `<span class="warn">${esc(t('error'))}</span>`;
+    }
+
+    // An audiobook's sentences the speech model wrote, in search or left out (in by default);
+    // Media and a work's own search show them either way
+    function ownWordsOn(lib) {
+      const value = typeof lib?.search_own_words === 'boolean' ? lib.search_own_words : MEDIA_BOOT.search_own_words;
+      return value !== false;
+    }
+    async function setOwnWords(value) {
+      const res = await apiPost('/api/library', { search_own_words: value }).catch(() => ({ error: 'network' }));
+      if (!res.error) MEDIA_BOOT.search_own_words = value;
+      await refreshSettings();
+      if (res.error) document.querySelector('#set-media .set-media-msg').innerHTML = `<span class="warn">${esc(t('error'))}</span>`;
+    }
+
+    // The pause between lines while Media or Search plays on (paths.line_pause, player-ui.js): 既定 or
+    // 指定 and a slider under it, beside the audiobooks' on/off
+    function linePauseNow(kind) {
+      const p = ((settingsLib && settingsLib.line_pause) || MEDIA_BOOT.line_pause || {})[kind] || {};
+      return { mode: p.mode === 'custom' ? 'custom' : 'default', s: Number.isFinite(p.s) ? p.s : RM_LINE_PAUSE.start };
+    }
+    // An audiobook's 指定 only where the books' silence is found (paths.silence_scan): with none found
+    // and the switch off, it is greyed with why; off with some found, the next Index library removes
+    // them; on, the books not found yet are counted
+    function linePauseControls(kind) {
+      const scan = kind === 'audio' && settingsLib ? settingsLib.silence_scan : null;
+      const lock = rmLinePauseLockAll(scan);
+      const p = { ...linePauseNow(kind), ...(lock ? { mode: 'default' } : {}) };
+      const seg = `<div class="seg seg-fit" style="margin-top:0.4em;">${['default', 'custom'].map(v =>
+        `<button type="button" class="seg-btn ${p.mode === v ? 'active' : ''}" onclick="setLinePause('${kind}', { mode: '${v}' })"${lock && v === 'custom' ? ' disabled' : ''}>${esc(t('rm_line_pause_' + v))}</button>`).join('')}</div>`;
+      const left = scan && scan.on ? scan.books - scan.found : 0;
+      const why = lock ? `<div class="seg-why">${t('line_pause_locked_' + lock)}</div>`
+        : scan && !scan.on && scan.found ? `<div class="seg-why">${t('line_pause_dropping', { n: fmt(scan.found) })}</div>`
+        : left > 0 ? `<div class="seg-why">${esc(t('line_pause_some', { n: fmt(left) }))}</div>` : '';
+      const range = p.mode !== 'custom' ? why : why + `<div class="rm-range-row" style="margin-top:0.4em; max-width:24em;">
+          <input type="range" min="${RM_LINE_PAUSE.min}" max="${RM_LINE_PAUSE.max}" step="${RM_LINE_PAUSE.step}" value="${p.s}" aria-label="${esc(t('rm_line_pause'))}"
+            oninput="this.nextElementSibling.textContent = rmLinePauseText(this.value)" onchange="setLinePause('${kind}', { s: Number(this.value) })">
+          <span class="rm-range-val">${esc(rmLinePauseText(p.s))}</span></div>`;
+      return seg + range;
+    }
+    async function setLinePause(kind, change) {
+      const res = await apiPost('/api/library', { line_pause: { kind, ...change } }).catch(() => ({ error: 'network' }));
+      if (!res.error) {
+        const now = { ...linePauseNow(kind), ...change };
+        MEDIA_BOOT.line_pause = { ...(MEDIA_BOOT.line_pause || {}), [kind]: now };
+        if (settingsLib) settingsLib.line_pause = { ...(settingsLib.line_pause || {}), [kind]: now };
+      }
+      // The switch brings the slider or takes it away; a move of the slider leaves the card as it is
+      if (change.mode || res.error) {
+        if (settingsLib) renderMediaCard(settingsLib);
+      }
+      if (res.error) {
+        document.querySelector('#set-media .set-media-msg').innerHTML = `<span class="warn">${esc(t('error'))}</span>`;
+      }
     }
 
     // Custom's .txt lines read with or without their edge spaces: custom.db is read again by the
@@ -326,7 +412,7 @@
       let lib;
       try { lib = await fetch('/api/library').then(r => r.json()); }
       catch (e) {
-        if (generation === libPageGeneration && TAB === 'library') document.getElementById('lib-folders').innerHTML = `<div class="error-text">${esc(t('load_failed'))}</div>`;
+        if (generation === libPageGeneration && TAB === 'library' && !isCancel(e)) document.getElementById('lib-folders').innerHTML = `<div class="error-text">${esc(t('load_failed'))}</div>`;
         return;
       }
       if (generation !== libPageGeneration || TAB !== 'library') return;
@@ -335,6 +421,8 @@
         (MEDIA_ON.subs ? folderCard('subs', t('lib_subs'), mediaDirs(lib, 'subs'), lib.subs_disk, lib.subs_indexed, lib.counting) : '') +
         (MEDIA_ON.epub ? folderCard('books', t('lib_books'), mediaDirs(lib, 'books'), lib.books_disk, lib.books_indexed, lib.counting) : '') +
         (MEDIA_ON.manga ? folderCard('manga', t('lib_manga'), mediaDirs(lib, 'manga'), lib.manga_disk, lib.manga_indexed, lib.counting) : '') +
+        (MEDIA_ON.audio ? folderCard('audio', t('lib_audio'), mediaDirs(lib, 'audio'), lib.audio_disk, lib.audio_indexed, lib.counting,
+                                     { dirs: mediaDirs(lib, 'audio_media'), disk: lib.audio_media_disk, scan: lib.silence_scan }) : '') +
         (MEDIA_ON.custom ? folderCard('custom', t('lib_custom'), mediaDirs(lib, 'custom'), lib.custom_disk, lib.custom_indexed, lib.counting) : ''));
       libLast = lib;
       syncCheckScope();
@@ -377,15 +465,54 @@
       return facts;
     }
 
+    // The audiobooks' audio folders on the Library card: how many audio files they hold
+    function audioMediaFacts(dirs, disk, counting) {
+      if (!dirs.length) return `<div>${esc(t('set_audio_media_none'))}</div>`;
+      if (!disk) return counting ? `<div>${esc(t('lib_counting'))}</div>` : `<div class="warn">${esc(t('lib_missing'))}</div>`;
+      if (disk.root_unreadable && !disk.files) return `<div class="warn">${esc(t('lib_unreadable'))}</div>`;
+      let facts = `<div>${esc(t('lib_disk_audio_media', { n: fmt(disk.files) }))}${disk.counting ? ' ' + esc(t('lib_counting')) : ''}</div>`;
+      if (disk.root_unreadable) facts += `<div class="warn">${esc(t('lib_unreadable_one'))}</div>`;
+      if (disk.unreadable) facts += `<div class="warn">${esc(t('lib_unreadable_inside', { n: fmt(disk.unreadable) }))}</div>`;
+      return facts;
+    }
+
+    // The audiobooks' silence (paths.silence_scan): found at Index library so that 「指定」 pauses only
+    // there; on by default. While it is off 指定 is greyed wherever it is offered, and this card says
+    // what 指定 is, so that someone who never used it knows what the switch is for
+    function silenceScanHtml(scan) {
+      const left = scan.on ? scan.books - scan.found : 0;
+      return `<h4 class="lib-group-name" id="lib-silence-scan">${esc(t('lib_silence_scan'))}</h4>
+        <div class="facts">${t('lib_silence_scan_lead')}</div>
+        ${scan.on ? '' : `<div class="facts">${esc(t('line_pause_what'))}</div>`}
+        ${scan.on && scan.ffmpeg === false ? `<div class="notice" style="margin-top:0.6em;">${esc(t('lib_silence_scan_ffmpeg'))}</div>` : ''}
+        <div class="seg seg-fit" style="margin-top:0.4em;">
+          <button type="button" class="seg-btn ${scan.on ? '' : 'active'}" onclick="setSilenceScan(false)">${esc(t('lib_cache_off'))}</button>
+          <button type="button" class="seg-btn ${scan.on ? 'active' : ''}" onclick="setSilenceScan(true)">${esc(t('lib_cache_on'))}</button>
+        </div>
+        ${scan.books && (scan.on || scan.found) ? `<div class="seg-why">${esc(t('lib_silence_scan_found', { d: fmt(scan.found), n: fmt(scan.books) }))}${!scan.on ? ' ' + esc(t('lib_silence_scan_drop')) : left > 0 ? ' ' + esc(t('lib_silence_scan_left')) : ''}</div>` : ''}`;
+    }
+    async function setSilenceScan(value) {
+      const res = await apiPost('/api/library', { silence_scan: value }).catch(() => ({ error: 'network' }));
+      if (res.error) {
+        const msg = document.querySelector('#lib-card-audio .lib-msg');
+        if (msg) msg.innerHTML = `<span class="warn">${esc(t('error'))}</span>`;
+        return;
+      }
+      if (settingsLib && settingsLib.silence_scan) settingsLib.silence_scan = { ...settingsLib.silence_scan, on: value };
+      refreshLibrary();
+    }
+
     const libFolderEdit = {};
     const libFolderMsg = {};
     // Several folders: each path listed; Change and Open folder are per folder in Settings only
-    function folderCard(which, title, dirs, disk, indexed, counting) {
+    // `audio`: the audiobooks' audio folders, {dirs, disk}, shown as their own group under the subtitles'
+    function folderCard(which, title, dirs, disk, indexed, counting, audio) {
       const editing = !!libFolderEdit[which];
       const path = dirs[0] ?? null;
       return `<div class="lib-card" id="lib-card-${which}">
         <h3>${esc(title)}</h3>
-        ${which === 'custom' ? `<div class="facts">${esc(t('lib_custom_note'))}</div>` : ''}
+        ${which === 'custom' || which === 'audio' ? `<div class="facts">${esc(t('lib_' + which + '_note'))}</div>` : ''}
+        ${audio ? `<h4 class="lib-group-name">${esc(t('set_audio_subs_group'))}</h4>` : ''}
         ${dirs.map(d => `<span class="path">${esc(d)}</span>`).join('')}
         <div class="facts lib-facts">${folderFacts(which, path, disk, indexed, counting)}</div>
         <div class="lib-edit" ${editing ? '' : 'hidden'}>
@@ -399,13 +526,17 @@
           ${ON_PHONE ? '' : `<button class="btn" onclick="openFolder('${which}', this, 0)" ${disk ? '' : 'disabled'}>${esc(t('lib_open'))}</button>`}
           <button class="btn" onclick="changeFolder('${which}', 'lib', 0)">${esc(t('lib_change'))}</button>
         </div>
+        ${audio ? `<h4 class="lib-group-name">${esc(t('set_audio_media_group'))}</h4>
+          ${audio.dirs.map(d => `<span class="path">${esc(d)}</span>`).join('')}
+          <div class="facts lib-facts-audio-media">${audioMediaFacts(audio.dirs, audio.disk, counting)}</div>` : ''}
+        ${audio && audio.scan ? silenceScanHtml(audio.scan) : ''}
         <div class="lib-msg facts" style="margin:0.5em 0 0;">${libFolderMsg[which] || ''}</div>
         <div class="lib-open-msg facts" role="status"></div>
       </div>`;
     }
 
     function outdatedMedia(lib) {
-      return [['subs', lib.subs_outdated], ['epub', lib.books_outdated], ['manga', lib.manga_outdated], ['custom', lib.custom_outdated]]
+      return [['subs', lib.subs_outdated], ['epub', lib.books_outdated], ['manga', lib.manga_outdated], ['audio', lib.audio_outdated], ['custom', lib.custom_outdated]]
         .filter(([kind, count]) => MEDIA_ON[kind] && count > 0);
     }
     function tablesWhy(missing) {
@@ -421,7 +552,7 @@
       const box = document.getElementById('lib-outdated');
       const button = document.getElementById('lib-optimize');
       const outdated = new Set(outdatedMedia(lib).map(([kind]) => kind));
-      const lacking = [['subs', lib.subs_tables], ['epub', lib.books_tables], ['manga', lib.manga_tables], ['custom', lib.custom_tables]]
+      const lacking = [['subs', lib.subs_tables], ['epub', lib.books_tables], ['manga', lib.manga_tables], ['audio', lib.audio_tables], ['custom', lib.custom_tables]]
         .filter(([kind, missing]) => MEDIA_ON[kind] && !outdated.has(kind) && (missing || []).length);
       const tables = lacking.map(([kind]) => kind);
       button.hidden = !(tables.length || optimizeDoneThisVisit);
@@ -461,7 +592,7 @@
     const mediaDirs = (lib, which) => lib[which + '_dirs'] || (lib[which + '_dir'] != null ? [lib[which + '_dir']] : []);
     function overlapText(error) {
       const other = String(error).split(':')[2] || '';
-      const kind = MEDIA_KINDS.find(k => other === k + '_dir') || 'subs';
+      const kind = other === 'audio_media_dir' ? 'audio_media' : MEDIA_KINDS.find(k => other === k + '_dir') || 'subs';
       return t('lib_err_overlap', { media: t('set_media_' + kind) });
     }
     const folderEditAt = {};
@@ -525,7 +656,8 @@
       const ask = row.querySelector('.set-folder-ask');
       row.querySelector('.lib-view-btns').hidden = true;
       ask.hidden = false;
-      ask.innerHTML = `<div class="notice">${esc(t('set_folder_remove_confirm', { media: t('set_media_' + which) }))}</div>
+      const confirm = which === 'audio_media' ? t('set_audio_media_remove_confirm') : t('set_folder_remove_confirm', { media: t('set_media_' + which) });
+      ask.innerHTML = `<div class="notice">${esc(confirm)}</div>
         <div class="btns">
           <button class="btn primary" onclick="removeFolder('${which}', ${index})">${esc(t('set_folder_remove_yes'))}</button>
           <button class="btn" onclick="this.closest('.set-folder').querySelector('.lib-view-btns').hidden = false; this.closest('.set-folder-ask').hidden = true">${esc(t('lib_cancel'))}</button>
@@ -533,7 +665,8 @@
     }
     async function removeFolder(which, index) {
       const dirs = mediaDirs(settingsLib || {}, which);
-      if (dirs.length < 2) return;
+      // The audio folders may all go: audio beside its subtitle is found without one
+      if (dirs.length < (which === 'audio_media' ? 1 : 2)) return;
       await postFolders(which, '', dirs.filter((_, i) => i !== index));
     }
 
@@ -587,7 +720,8 @@
 
     function renderDbCard(lib) {
       const sizes = lib.db_sizes || {};
-      const names = ['subs.db', 'epub.db', 'manga.db'].concat(MEDIA_ON.custom || sizes['custom.db'] != null ? ['custom.db'] : []);
+      const names = ['subs.db', 'epub.db', 'manga.db'].concat(MEDIA_ON.custom || sizes['custom.db'] != null ? ['custom.db'] : [])
+        .concat(MEDIA_ON.audio || sizes['audio.db'] != null ? ['audio.db'] : []);
       const facts = names.map(n => `<div>${esc(n)}: ${esc(fmtBytes(sizes[n]))}</div>`).join('');
       document.getElementById('lib-data').innerHTML = `
         <h3>${esc(t('lib_data'))}</h3>
@@ -640,7 +774,7 @@
         if (!m || !st.total || !st.done) continue;
         const left = st.elapsed >= 1 ? st.elapsed * (st.total - st.done) / st.done : null;
         m.textContent = t('lib_db_progress', { done: fmtBytes(st.done), total: fmtBytes(st.total),
-                                               eta: left == null ? '' : fmtEta(left) });
+                                               eta: left == null ? '' : fmtEta(left, 'move') });
       }
       await refreshSettings();
       const done = document.getElementById('lib-data').querySelector('.lib-msg');
@@ -732,6 +866,8 @@
       return false;
     }
 
+    const favFileNoteWins = (here, file) => !!file.note && file.note !== here.note && (file.note_at || 0) > (here.note_at || 0);
+
     function applyFavImport(how) {
       if (!favPending) return;
       const items = favPending.items;
@@ -739,17 +875,30 @@
       favAskingReplace = false;
       renderFavChoice();
       if (store.get('savedSentences_backup_v1') === null) store.set('savedSentences_backup_v1', store.get('savedSentences', '[]'));
+      const here = new Map(savedSentences.map(s => [s.id, s]));
       if (how === 'replace') {
         // The list a replace took the place of, kept until the next replace
         store.set('savedSentences_before_replace', store.get('savedSentences', '[]'));
-        if (!favStore(items.slice())) return;
+        const list = items.map(s => {
+          const h = here.get(s.id);
+          return h && h.note && !favFileNoteWins(h, s) ? { ...s, note: h.note, note_at: h.note_at || 0 } : s;
+        });
+        if (!favStore(list)) return;
         favNote(t('fav_replaced', { n: fmt(items.length) }));
         return;
       }
-      const have = new Set(savedSentences.map(s => s.id));
-      const incoming = items.filter(s => !have.has(s.id));
-      if (incoming.length && !favStore(savedSentences.concat(incoming))) return;
-      favNote(t('fav_imported', { added: fmt(incoming.length), same: fmt(items.length - incoming.length) }));
+      const inFile = new Map(items.map(s => [s.id, s]));
+      let notes = 0;
+      const kept = savedSentences.map(h => {
+        const f = inFile.get(h.id);
+        if (!f || !favFileNoteWins(h, f)) return h;
+        notes++;
+        return { ...h, note: f.note, note_at: f.note_at };
+      });
+      const incoming = items.filter(s => !here.has(s.id));
+      if ((incoming.length || notes) && !favStore(kept.concat(incoming))) return;
+      const done = t('fav_imported', { added: fmt(incoming.length), same: fmt(items.length - incoming.length) });
+      favNote(notes ? `${done}${LANG === 'ja' ? '' : ' '}${t('favnote_imported', { n: fmt(notes) })}` : done);
     }
 
     let readerBackupPending = null;
@@ -970,6 +1119,7 @@
     }
 
     let workersFacts = null;
+    let workersRedraw = false;
     function renderWorkersCard(w) {
       if (!w) return;
       workersFacts = w;
@@ -983,7 +1133,8 @@
       const input = document.getElementById('workers-input');
       input.max = w.max;
       const shown = String(w.saved || w.effective);
-      const typing = document.activeElement === input || (input.dataset.shown != null && input.value !== input.dataset.shown);
+      const typing = !workersRedraw && (document.activeElement === input || (input.dataset.shown != null && input.value !== input.dataset.shown));
+      workersRedraw = false;
       if (!typing) { input.value = shown; input.dataset.shown = shown; }
       const off = w.env || !w.parallel;
       document.querySelectorAll('#lib-workers input, #lib-workers button').forEach(el => { el.disabled = off; });
@@ -1023,6 +1174,9 @@
         note.className = 'notice warn'; note.hidden = false; return;
       }
       await refreshSettings();
+      if (libRefreshFlight) await libRefreshFlight;
+      workersRedraw = true;
+      await refreshLibrary();
       if (value !== 'auto') { note.textContent = t('workers_saved'); note.className = 'notice ok'; note.hidden = false; }
     }
 
@@ -1162,7 +1316,7 @@
     }
 
     // Subtitles, books and manga each have their own section and settings, shared in no way.
-    const READER_SETTINGS_MEDIA = [['subs', 'media_subs'], ['epub', 'media_epub'], ['manga', 'media_manga'], ['custom', 'media_custom']];
+    const READER_SETTINGS_MEDIA = [['subs', 'media_subs'], ['epub', 'media_epub'], ['manga', 'media_manga'], ['audio', 'media_audio'], ['custom', 'media_custom']];
     function readerSettingsSection(media, opts = {}) {
       const p = rmGetPrefs(media);
       const fixed = typeof rmFixedPrefs === 'function' ? rmFixedPrefs(media) : {};
@@ -1186,17 +1340,29 @@
       const textRows = [
         media === 'manga' ? row(t('rm_dir'), mangaDir) : '',
         row(t('rm_furi'), seg('furigana', [['on', t('rm_furi_on')], ['hover', t('rm_furi_hover')], ['off', t('rm_furi_off')]])),
-        row(t('rm_font'), rmFontSelectHtml(p.font_family, `set-${media}`, media)),
+        media === 'manga' ? '' : row(t('rm_font'), rmFontSelectHtml(p.font_family, `set-${media}`, media)),
         row(t('rm_font_weight'), range('font_weight', 200, 900, 100, p.font_weight || 400, 'this.value', p.font_weight || 400)),
         row(t('rm_font_size'), range('font_size', 8, 72, 1, p.font_size, "this.value+'px'", `${p.font_size}px`)),
         row(t('rm_line_height'), range('line_height', 1, 2.6, 0.05, p.line_height, 'Number(this.value).toFixed(2)', Number(p.line_height).toFixed(2))),
-        ...(fixed.layout === 'continuous' || media === 'manga'
-          ? [row(t(media === 'manga' && mangaVertical ? 'rm_max_height' : 'rm_max_width'), range('scroll_size_pct', 10, 100, 1, p.scroll_size_pct || 75, "this.value+'%'", `${p.scroll_size_pct || 75}%`))]
-          : [
-            row(t('rm_page_width'), range('width_pct', 10, 100, 1, p.width_pct || 75, "this.value+'%'", `${p.width_pct || 75}%`)),
-            fixed.writing_mode === 'horizontal' ? '' : row(t('rm_page_height'), range('height_pct', 10, 100, 1, p.height_pct || 85, "this.value+'%'", `${p.height_pct || 85}%`)),
-            row(t('rm_scroll_size'), range('scroll_size_pct', 10, 100, 1, p.scroll_size_pct || 75, "this.value+'%'", `${p.scroll_size_pct || 75}%`)),
-          ]),
+        rmParaSpaceShown(media) ? row(rmParaSpaceLabel(media), range('para_space', 0, 1, 0.01, p.para_space, "Number(this.value).toFixed(2)+'lh'", `${Number(p.para_space).toFixed(2)}lh`)) : '',
+        ...(fixed.layout === 'continuous'
+          ? [
+            row(t('rm_max_width'), range('scroll_width_pct', 10, 100, 1, p.scroll_width_pct || 75, "this.value+'%'", `${p.scroll_width_pct || 75}%`)),
+            fixed.writing_mode === 'horizontal' ? '' : row(t('rm_max_height'), range('scroll_height_pct', 10, 100, 1, p.scroll_height_pct || 85, "this.value+'%'", `${p.scroll_height_pct || 85}%`)),
+          ]
+          : media === 'manga'
+            ? [
+              row(t('rm_max_width'), range('scroll_width_pct', 10, 100, 1, p.scroll_width_pct || 75, "this.value+'%'", `${p.scroll_width_pct || 75}%`)),
+              row(t('rm_max_height'), range('scroll_height_pct', 10, 100, 1, p.scroll_height_pct || 85, "this.value+'%'", `${p.scroll_height_pct || 85}%`)),
+            ]
+            : [
+              row(t('rm_page_width'), range('width_pct', 10, 100, 1, p.width_pct || 75, "this.value+'%'", `${p.width_pct || 75}%`)),
+              fixed.writing_mode === 'horizontal' ? '' : row(t('rm_page_height'), range('height_pct', 10, 100, 1, p.height_pct || 85, "this.value+'%'", `${p.height_pct || 85}%`)),
+              row(t('rm_scroll_width'), range('scroll_width_pct', 10, 100, 1, p.scroll_width_pct || 75, "this.value+'%'", `${p.scroll_width_pct || 75}%`)),
+              fixed.writing_mode === 'horizontal' ? '' : row(t('rm_scroll_height'), range('scroll_height_pct', 10, 100, 1, p.scroll_height_pct || 85, "this.value+'%'", `${p.scroll_height_pct || 85}%`)),
+            ]),
+        row(t('rm_pad_x'), range('pad_x_px', 0, 72, 1, rmPadPx(p, 'x'), "this.value+'px'", `${rmPadPx(p, 'x')}px`)),
+        fixed.writing_mode === 'horizontal' ? '' : row(t('rm_pad_y'), range('pad_y_px', 0, 72, 1, rmPadPx(p, 'y'), "this.value+'px'", `${rmPadPx(p, 'y')}px`)),
       ].join('');
       const rows = [row(t('rm_theme'), `<div class="rm-theme-grid">${themes.map(([v, lbl]) =>
         `<button type="button" class="btn rm-theme-chip ${p.theme === v ? 'active' : ''}" onclick="${setter}('${media}', 'theme', '${v}')">${esc(lbl)}</button>`
@@ -1204,6 +1370,8 @@
       if (media === 'manga') {
         rows.push(row(t('rm_manga_layout'), seg('manga_layout', [['single', t('rm_manga_single')], ['strip', t('rm_manga_strip')]])));
         rows.push(row(t('rm_manga_boxes'), seg('manga_boxes', [['hover', t('rm_manga_boxes_hover')], ['always', t('rm_manga_boxes_always')], ['off', t('rm_manga_boxes_off')]])));
+        // One 書体 for a volume's text boxes and for text-only manga
+        rows.push(row(t('rm_font'), rmFontSelectHtml(p.font_family, `set-${media}`, media)));
         rows.push(row(t('rm_image_scale'), range('image_scale', 25, 100, 5, p.image_scale || 80, "this.value+'%'", `${p.image_scale || 80}%`)));
       } else {
         if (!fixed.writing_mode) rows.push(row(t('rm_dir'), seg('writing_mode', [['auto', t('rm_dir_auto')], ['vertical', t('rm_dir_vertical')], ['horizontal', t('rm_dir_horizontal')]])));
@@ -1212,10 +1380,15 @@
         if (media === 'epub') rows.push(row(t('rm_image_scale'), range('image_scale', 25, 100, 5, p.image_scale || 80, "this.value+'%'", `${p.image_scale || 80}%`)));
       }
       if (media === 'subs') rows.push(row(t('rm_sub_timestamps'), seg('sub_timestamps', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));
+      if (media === 'audio') rows.push(row(t('rm_audio_times'), seg('audio_times', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));
+      const pauseLabel = typeof RM_EXTRA_PROFILES === 'undefined' ? null : RM_EXTRA_PROFILES[media]?.linePauseLabel;
+      if (pauseLabel && typeof rmLinePauseHtml === 'function') rows.push(rmLinePauseHtml(p, v => `${setter}('${media}', 'line_pause', '${v}')`,
+        `oninput="this.nextElementSibling.textContent=rmLinePauseText(this.value)" onchange="${setter}('${media}', 'line_pause_s', Number(this.value))"`, pauseLabel,
+        media === 'audio' ? rmLinePauseLockAll(settingsLib && settingsLib.silence_scan) : null));
       if (['subs', 'epub', 'manga', 'custom'].includes(media)) rows.push(row(t('rm_fallback_notice'), seg('fallback_notice', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));
       if (opts.extraRows) rows.push(opts.extraRows(row, seg));
       rows.push(row(t('rm_progress_show'), seg('show_progress', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));
-      rows.push(row(t('rm_auto_hide_bar'), seg('auto_hide_bar', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));
+      if (typeof rmCanHoverTopbar !== 'function' || rmCanHoverTopbar()) rows.push(row(t('rm_auto_hide_bar'), seg('auto_hide_bar', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));
       rows.push(row(t('rm_hide_bar_scroll'), seg('hide_bar_scroll', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));
       rows.push(row(rmPageTurnLabel('rm_scroll_turn'), seg('scroll_turn_page', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));
       rows.push(row(rmPageTurnLabel('rm_edge_click'), seg('edge_click_nav', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));
@@ -1256,8 +1429,6 @@
       card.hidden = !shown.length;
       if (!shown.length) { card.innerHTML = ''; return; }
       const open = readerSettingsMedia(shown);
-      const prevPick = card.querySelector('.set-reader-pick');
-      const prevScroll = prevPick ? prevPick.scrollLeft : 0;
       const picker = shown.length > 1 ? `<div class="seg seg-fit set-reader-pick">${shown.map(([m, label]) =>
         `<button type="button" class="seg-btn ${m === open ? 'active' : ''}" onclick="pickReaderSettingsMedia('${m}')">${esc(t(label))}</button>`).join('')}</div>` : '';
       card.innerHTML = `
@@ -1266,12 +1437,6 @@
         ${picker}${readerSettingsSection(open, profiles[open]?.settingsTab?.opts || {})}
         <div class="set-reader-sub" id="set-reader-notes-copy"></div>`;
       renderNotesCopySettings();
-      // A row that scrolls sideways (a phone) keeps its place, and the medium picked comes fully into view.
-      const pick = card.querySelector('.set-reader-pick');
-      if (pick && typeof scrollStripTo === 'function') {
-        pick.scrollLeft = prevScroll;
-        scrollStripTo(pick, pick.querySelector('.seg-btn.active'));
-      }
       if (msg && media) {
         const sec = document.getElementById(`set-reader-${media.replace(/[^a-z0-9_-]/gi, '-')}`);
         if (sec) sec.insertAdjacentHTML('beforeend', `<div class="notice ${warn ? 'warn' : 'ok'}" style="margin:0.8em 0 0;">${esc(msg)}</div>`);

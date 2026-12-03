@@ -61,8 +61,9 @@ def _unfinished():
         return None
 
 _STAGES = (("subs", "aobana.indexing.indexer"), ("epub", "aobana.indexing.epub_indexer"),
-           ("manga", "aobana.indexing.manga_indexer"), ("custom", "aobana.indexing.custom_indexer"))
-_STAGE_MEDIA = {"subs": "subs", "epub": "books", "manga": "manga", "custom": "custom"}
+           ("manga", "aobana.indexing.manga_indexer"), ("custom", "aobana.indexing.custom_indexer"),
+           ("audio", "aobana.indexing.audiobook_indexer"))
+_STAGE_MEDIA = {"subs": "subs", "epub": "books", "manga": "manga", "custom": "custom", "audio": "audio"}
 
 
 def _count_files(root, media, progress=None, count_other=True):
@@ -89,6 +90,33 @@ def _count_files(root, media, progress=None, count_other=True):
     return out
 
 
+def _count_audio_files(roots, progress=None):
+    folders = [folder for folder in paths.root_list(roots) if os.path.isdir(folder)]
+    if not folders:
+        return None
+    from aobana.indexing.audiobook_input import is_audio
+    found, last, errors = 0, time.monotonic(), []
+    for folder in folders:
+        for dirpath, _, _ in media_walk(folder, 'audio', errors=errors):
+            try:
+                names = os.listdir(dirpath)
+            except OSError as exc:
+                errors.append(exc)
+                continue
+            found += sum(1 for name in names if is_audio(name) and os.path.isfile(os.path.join(dirpath, name)))
+            if progress and time.monotonic() - last > 0.25:
+                last = time.monotonic()
+                progress(found, 0)
+    out = {"files": found, "loose": 0, "other": 0}
+    # As _count_files: a folder the walk could not open is said, not counted as empty.
+    tops = {os.path.normcase(os.path.abspath(f)) for f in folders}
+    blocked = {os.path.normcase(os.path.abspath(e.filename)) for e in errors if getattr(e, "filename", None)}
+    if blocked:
+        out["unreadable"] = len(blocked - tops)
+        out["root_unreadable"] = bool(blocked & tops)
+    return out
+
+
 def _has_files(root, media):
     if not any(os.path.isdir(folder) for folder in paths.root_list(root)):
         return False
@@ -96,7 +124,8 @@ def _has_files(root, media):
 
 
 def _stage_inputs(stage):
-    getter = {'subs': paths.subs_db, 'epub': paths.epub_db, 'manga': paths.manga_db, 'custom': paths.custom_db}[stage]
+    getter = {'subs': paths.subs_db, 'epub': paths.epub_db, 'manga': paths.manga_db, 'custom': paths.custom_db,
+              'audio': paths.audio_db}[stage]
     return paths.roots_value(stage), stage, getter()
 
 
@@ -142,12 +171,15 @@ def _figures_path():
     return _beside_db("library_figures.json")
 
 
-_DISK_KEYS = ("subs_disk", "books_disk", "manga_disk", "custom_disk")
-_DISK_MEDIA = ("subs", "epub", "manga", "custom")
+_DISK_KEYS = ("subs_disk", "books_disk", "manga_disk", "custom_disk", "audio_disk")
+_DISK_MEDIA = ("subs", "epub", "manga", "custom", "audio")
+# The walk also counts the audiobooks' audio folders' audio files; not a media name a request may give
+_FIG_KEYS = _DISK_KEYS + ("audio_media_disk",)
+_FIG_MEDIA = _DISK_MEDIA + ("audio_media",)
 
 
 def _figures_key():
-    return [paths.roots_value(media) for media in _DISK_MEDIA]
+    return [paths.audio_media_roots() if media == 'audio_media' else paths.roots_value(media) for media in _FIG_MEDIA]
 
 
 # Which of the folders exist: one renamed or deleted while the app runs is walked again, so its
@@ -177,26 +209,27 @@ def _save_figures(doc):
 
 def _walk_figures(key, shown):
     started = time.time()
-    doc = {"key": key, "present": _roots_present(key), "complete": False, **{k: None for k in _DISK_KEYS}}
+    doc = {"key": key, "present": _roots_present(key), "complete": False, **{k: None for k in _FIG_KEYS}}
     last_save = 0.0
 
     def publish(save=False):
         nonlocal last_save
         with _LOCK:
-            _FSTATE.update({k: doc[k] for k in _DISK_KEYS})
+            _FSTATE.update({k: doc[k] for k in _FIG_KEYS})
         if save or time.monotonic() - last_save > _FIG_SAVE_EVERY:
             last_save = time.monotonic()
             if not shown:
                 _save_figures(doc)
 
     try:
-        for name, root, media in zip(_DISK_KEYS, key, _DISK_MEDIA):
+        for name, root, media in zip(_FIG_KEYS, key, _FIG_MEDIA):
             def progress(found, other, name=name):
                 doc[name] = {"files": found, "loose": 0, "other": other, "counting": True}
                 publish()
             if any(os.path.isdir(folder) for folder in paths.root_list(root)):
                 doc[name] = {"files": 0, "loose": 0, "other": 0, "counting": True}
-            doc[name] = _count_files(root, media, progress, count_other=name != "manga_disk")
+            doc[name] = (_count_audio_files(root, progress) if media == 'audio_media'
+                         else _count_files(root, media, progress, count_other=name != "manga_disk"))
             publish()
         doc.update(complete=True, counted_at=time.time())
         _save_figures(doc)
@@ -225,7 +258,7 @@ def ensure_figures():
             return
         _FIG_STALE["stale"] = False
         _FSTATE.update(running=True, key=key, again=False, started_at=time.time(), saved=saved if good else None,
-                       **{k: None for k in _DISK_KEYS})
+                       **{k: None for k in _FIG_KEYS})
     threading.Thread(target=_walk_figures, args=(key, good), daemon=True).start()
 
 
@@ -234,7 +267,7 @@ def figures():
     with _LOCK:
         running = bool(_FSTATE.get("running"))
         saved = _FSTATE.get("saved")
-        keys = _DISK_KEYS
+        keys = _FIG_KEYS
         if saved and saved.get("key") == _figures_key():
             out = {k: saved.get(k) for k in keys}
         else:
@@ -297,6 +330,7 @@ def describe(dbs, db_epub=None, db_manga=None):
         "books_dir": books,
         "manga_dir": paths.manga_dir(),
         "custom_dir": paths.custom_dir(),
+        "audio_dir": paths.audio_dir(),
         "data_dir": paths.db_dir(),
         "db_default": paths.default_db_dir(),
         "db_is_default": _same_folder(paths.db_dir(), paths.default_db_dir()),
@@ -309,45 +343,54 @@ def describe(dbs, db_epub=None, db_manga=None):
         "books_disk": fig["books_disk"],
         "manga_disk": fig["manga_disk"],
         "custom_disk": fig["custom_disk"],
+        "audio_disk": fig["audio_disk"],
+        "audio_media_disk": fig.get("audio_media_disk"),
         "counting": fig["counting"],
         "subs_indexed": summary.get("subs_indexed"),
         "books_indexed": summary.get("books_indexed"),
         "manga_indexed": summary.get("manga_indexed"),
         "custom_indexed": summary.get("custom_indexed"),
+        "audio_indexed": summary.get("audio_indexed"),
         "updating": summary.get("updating", True),
         "subs_outdated": summary.get("subs_outdated", 0),
         "books_outdated": summary.get("books_outdated", 0),
         "manga_outdated": summary.get("manga_outdated", 0),
         "custom_outdated": summary.get("custom_outdated", 0),
+        "audio_outdated": summary.get("audio_outdated", 0),
         "subs_tables": needs["subs"],
         "books_tables": needs["epub"],
         "manga_tables": needs["manga"],
         "custom_tables": needs.get("custom", []),
+        "audio_tables": needs.get("audio", []),
+        "silence_scan": silence_scan_facts(),
         "index": index_status(),
         "folder_errors": paths.companion_errors(),
         **{key: paths.media_roots(kind) for kind, key in paths.MEDIA_DIR_LIST_KEYS.items()},
+        paths.AUDIO_MEDIA_DIRS: paths.audio_media_roots(),
     }
 
 
 _SETTINGS_SNAPSHOT_VERSION = 2
-_SETTINGS_FIELDS = ("media", "subs_dir", "books_dir", "manga_dir", "custom_dir", "data_dir",
+_SETTINGS_FIELDS = ("media", "subs_dir", "books_dir", "manga_dir", "custom_dir", "audio_dir", "audio_dirs", "data_dir",
                     "db_is_default", "db_sizes", "port", "port_env", "search_workers",
-                    "folder_picker", "subs_dirs", "books_dirs", "manga_dirs", "custom_dirs")
+                    "folder_picker", "subs_dirs", "books_dirs", "manga_dirs", "custom_dirs", "audio_media_dirs")
 
 
 def settings_view_data():
     db = paths.db_dir()
     return {"media": paths.media_state(), "subs_dir": paths.subs_dir(),
             "books_dir": paths.books_dir(), "manga_dir": paths.manga_dir(),
-            "custom_dir": paths.custom_dir(), "data_dir": db, "db_is_default": _same_folder(db, paths.default_db_dir()),
+            "custom_dir": paths.custom_dir(), "audio_dir": paths.audio_dir(), "data_dir": db, "db_is_default": _same_folder(db, paths.default_db_dir()),
             "db_sizes": _db_sizes(db), "port": paths.server_port(),
             "port_env": bool(os.environ.get("AOBANA_PORT")),
             "search_workers": search_workers_facts(),
-            "subtitle_tags": paths.subtitle_tags(),
+            "subtitle_tags": paths.subtitle_tags(), "search_own_words": paths.search_own_words(),
+            "line_pause": paths.line_pause(), "silence_scan": silence_scan_facts(),
             "custom_trim": paths.custom_trim(), "custom_trim_pending": _custom_trim_pending(),
             "custom_ruby": paths.custom_ruby(), "custom_ruby_pending": _custom_ruby_pending(),
             "console_shown": paths.console_shown(), "console_kind": console_kind(),
-            **{key: paths.media_roots(kind) for kind, key in paths.MEDIA_DIR_LIST_KEYS.items()}}
+            **{key: paths.media_roots(kind) for kind, key in paths.MEDIA_DIR_LIST_KEYS.items()},
+            paths.AUDIO_MEDIA_DIRS: paths.audio_media_roots()}
 
 
 def console_kind():
@@ -408,16 +451,20 @@ def _library_busy():
 
 
 def set_folders(subs_dir=None, books_dir=None, manga_dir=None, custom_dir=None,
-                subs_dirs=None, books_dirs=None, manga_dirs=None, custom_dirs=None):
+                subs_dirs=None, books_dirs=None, manga_dirs=None, custom_dirs=None, audio_dirs=None,
+                audio_media_dirs=None):
     if _library_busy():
         return "busy"
     def change(cfg):
         final = {paths.MEDIA_DIR_KEYS[kind]: paths.set_roots(kind, cfg) for kind in paths.MEDIA_KINDS}
+        # The audio folders overlap no other folder either, an audiobooks subtitles folder included
+        final["audio_media_dir"] = paths.audio_media_roots(cfg)
         changed = set()
         for key, value in (("subs_dir", subs_dirs if subs_dirs is not None else subs_dir),
                            ("books_dir", books_dirs if books_dirs is not None else books_dir),
                            ("manga_dir", manga_dirs if manga_dirs is not None else manga_dir),
-                           ("custom_dir", custom_dirs if custom_dirs is not None else custom_dir)):
+                           ("custom_dir", custom_dirs if custom_dirs is not None else custom_dir),
+                           ("audio_dir", audio_dirs), ("audio_media_dir", audio_media_dirs)):
             if value is None:
                 continue
             folders = []
@@ -457,8 +504,8 @@ def set_media(media):
                 continue
             state[kind] = bool(on)
             current = {"subs": paths.subs_dir, "books": paths.books_dir, "manga": paths.manga_dir,
-                       "custom": paths.custom_dir}[kind]()
-            if kind in ("manga", "custom") and current and paths.MEDIA_DIR_LIST_KEYS[kind] not in cfg:
+                       "custom": paths.custom_dir, "audio": paths.audio_dir}[kind]()
+            if kind in ("manga", "custom", "audio") and current and paths.MEDIA_DIR_LIST_KEYS[kind] not in cfg:
                 current = None
             if on and not current:
                 folder = paths.default_media_folder(kind)
@@ -468,6 +515,7 @@ def set_media(media):
                     return f"not_found:{paths.MEDIA_DIR_KEYS[kind]}"
                 final = {paths.MEDIA_DIR_KEYS[k]: paths.set_roots(k, cfg) for k in paths.MEDIA_KINDS}
                 final[paths.MEDIA_DIR_KEYS[kind]] = [folder]
+                final["audio_media_dir"] = paths.audio_media_roots(cfg)
                 clash = folder_overlap(final, {paths.MEDIA_DIR_KEYS[kind]})
                 if clash:
                     return clash
@@ -481,14 +529,15 @@ def set_media(media):
     return None
 
 
-def finish_setup(media, subs_dir=None, books_dir=None, manga_dir=None, custom_dir=None):
+def finish_setup(media, subs_dir=None, books_dir=None, manga_dir=None, custom_dir=None, audio_dir=None):
     media = {k: bool((media or {}).get(k)) for k in paths.MEDIA_KINDS}
     if not any(media.values()):
         return "none_on"
     if _library_busy():
         return "busy"
     chosen = {}
-    for kind, value in (("subs", subs_dir), ("books", books_dir), ("manga", manga_dir), ("custom", custom_dir)):
+    for kind, value in (("subs", subs_dir), ("books", books_dir), ("manga", manga_dir), ("custom", custom_dir),
+                        ("audio", audio_dir)):
         value = str(value or "").strip().strip('"')
         if media[kind] and value:
             folder = os.path.expanduser(value)
@@ -500,7 +549,8 @@ def finish_setup(media, subs_dir=None, books_dir=None, manga_dir=None, custom_di
             except OSError:
                 return f"not_found:{paths.MEDIA_DIR_KEYS[kind]}"
             chosen[kind] = folder
-    err = set_folders(chosen.get("subs"), chosen.get("books"), chosen.get("manga"), chosen.get("custom"))
+    err = set_folders(chosen.get("subs"), chosen.get("books"), chosen.get("manga"), chosen.get("custom"),
+                      audio_dirs=chosen.get("audio"))
     if err:
         return err
     def change(cfg):
@@ -573,7 +623,8 @@ def _forget_check():
 
 _DB_NAMES = paths.DB_NAMES
 _DB_SIDECARS = ("", "-wal", "-shm", "-journal")
-_DB_OF_MEDIA = {"subs": "subs.db", "books": "epub.db", "manga": "manga.db", "custom": "custom.db"}
+_DB_OF_MEDIA = {"subs": "subs.db", "books": "epub.db", "manga": "manga.db", "custom": "custom.db",
+                "audio": "audio.db"}
 
 
 _DB_COMPANION_DBS = paths.DB_COMPANION_DBS
@@ -782,6 +833,15 @@ def _move_files(plan):
 
     _release_handles()
     old_kept = [os.path.join(src, name) for name in copied if not _remove_retrying(os.path.join(src, name))]
+    # The companion folders the move emptied go too; one that still holds anything stays, and a
+    # link is never touched (rmdir on a junction would remove it)
+    for group in paths.COMPANION_FOLDERS:
+        directory = os.path.join(src, group)
+        if os.path.isdir(directory) and not paths.companion_link(directory):
+            try:
+                os.rmdir(directory)
+            except OSError:
+                pass
     _FIG_STALE["stale"] = True
     _after_db_change()
     return None, old_kept
@@ -803,7 +863,7 @@ def _remove_retrying(path):
 
 
 def drop_index(kind):
-    name = _DB_OF_MEDIA.get(kind)
+    name = _DB_OF_MEDIA.get(kind) if isinstance(kind, str) else None
     if not name:
         return "unknown", []
     with _LOCK:
@@ -912,6 +972,92 @@ def set_console_shown(value):
         else:
             cfg.pop("console", None)
     return paths.update_config(change)
+
+
+def set_search_audio_only(value):
+    if not isinstance(value, bool):
+        return "bad_search_audio_only"
+
+    def change(cfg):
+        if value:
+            cfg["search_audio_only"] = True
+        else:
+            cfg.pop("search_audio_only", None)
+    err = paths.update_config(change)
+    from aobana.search import custom
+    custom._audio_only_at.cache_clear()
+    return err
+
+
+def set_search_own_words(value):
+    if not isinstance(value, bool):
+        return "bad_search_own_words"
+
+    def change(cfg):
+        if value:
+            cfg.pop("search_own_words", None)
+        else:
+            cfg["search_own_words"] = False
+    out = paths.update_config(change)
+    # The search reads the switch once a second: the next one reads the new value
+    from aobana.search import audiobook
+    audiobook._own_out_at.cache_clear()
+    return out
+
+
+def set_line_pause(value):
+    low, high, start = paths.LINE_PAUSE_S
+    if not isinstance(value, dict) or value.get("kind") not in paths.LINE_PAUSE_KINDS:
+        return "bad_line_pause"
+    kind, mode, s = value["kind"], value.get("mode"), value.get("s")
+    if mode is None and s is None or mode not in (None, "default", "custom"):
+        return "bad_line_pause"
+    if s is not None and (isinstance(s, bool) or not isinstance(s, (int, float)) or not low <= s <= high):
+        return "bad_line_pause"
+
+    def change(cfg):
+        now = paths.line_pause(cfg)[kind]
+        item = {"mode": mode or now["mode"], "s": now["s"] if s is None else round(float(s), 1)}
+        saved = cfg.get("line_pause") if isinstance(cfg.get("line_pause"), dict) else {}
+        saved = {k: v for k, v in saved.items() if k in paths.LINE_PAUSE_KINDS and k != kind}
+        if item != {"mode": "default", "s": start}:
+            saved[kind] = item
+        if saved:
+            cfg["line_pause"] = saved
+        else:
+            cfg.pop("line_pause", None)
+    return paths.update_config(change)
+
+
+def set_silence_scan(value):
+    if not isinstance(value, bool):
+        return "bad_silence_scan"
+
+    def change(cfg):
+        if value:
+            cfg.pop("silence_scan", None)
+        else:
+            cfg["silence_scan"] = False
+    return paths.update_config(change)
+
+
+def silence_scan_facts():
+    from contextlib import closing
+    out = {"on": paths.silence_scan(), "ffmpeg": bool(paths.ffmpeg_path()), "books": 0, "found": 0}
+    db = paths.audio_db()
+    if not os.path.isfile(db):
+        return out
+    try:
+        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
+            table = conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'audio_silences'").fetchone()
+            out["books"], out["found"] = conn.execute(
+                "SELECT COUNT(*), " + ("COUNT(audio_silences.source_id) FROM sources LEFT JOIN audio_silences"
+                                      " ON audio_silences.source_id = sources.id" if table else "0 FROM sources") +
+                " WHERE sources.audio IS NOT NULL AND COALESCE(sources.audio_fits, 1) != 0"
+                " AND sources.lines > 0").fetchone()
+    except sqlite3.Error:
+        pass
+    return out
 
 
 def set_subtitle_tags(value):
@@ -1066,13 +1212,14 @@ def drop_profile_handoff(port, written_at=None):
 
 def open_folder(which, index=0):
     target = {"subs": paths.subs_dir, "books": paths.books_dir, "manga": paths.manga_dir,
-              "custom": paths.custom_dir, "data": paths.db_dir}.get(which)
+              "custom": paths.custom_dir, "audio": paths.audio_dir, "audio_media": paths.audio_media_dir,
+              "data": paths.db_dir}.get(which if isinstance(which, str) else None)
     if target is None:
         return "unknown"
     if which == 'data':
         path = target()
     else:
-        roots = paths.media_roots(which)
+        roots = paths.audio_media_roots() if which == 'audio_media' else paths.media_roots(which)
         if type(index) is not int or not 0 <= index < len(roots):
             return 'not_found'
         path = roots[index]
@@ -1140,6 +1287,19 @@ def _reveal_target(media, folder, file, dbs, db_epub=None, db_manga=None):
         children = [row for row in scoped if row[3] != folder]
         rels = children or scoped
         return (_shared_folder([split(row[0])[:-1] for row in rels]), False, paths.roots_value('custom')) if rels else (None, 'not_indexed', None)
+    if media == 'audio' and dbs.get('audio') is not None:
+        conn, root = dbs['audio'], paths.roots_value('audio')
+        if file:
+            got = conn.execute("SELECT relpath FROM sources WHERE title || char(92) || volume = ? ORDER BY id LIMIT 1",
+                               (file,)).fetchone()
+            return (split(got[0]), True, root) if got else (None, 'not_indexed', None)
+        rels = [r[0] for r in conn.execute("SELECT relpath FROM sources WHERE title = ? ORDER BY id", (folder,))]
+        if not rels:
+            return None, 'not_indexed', None
+        # The folder that holds all the title's books; where that is an audiobooks folder itself
+        # (there may be several), the first book's subtitle, selected
+        shared = _shared_folder([split(r)[:-1] for r in rels])
+        return (shared, False, root) if shared else (split(rels[0]), True, root)
     return None, "unknown", None
 
 
@@ -1417,11 +1577,37 @@ def manga_page_neighbours(db_manga, source_id, page):
 
 
 def _index_remaining(s):
-    since, first = s.get('rate_from') or (None, 0)
+    since, first, first_weight = (tuple(s.get('rate_from') or ()) + (None, 0, None))[:3]
     done, total = s.get('done') or 0, s.get('total') or 0
     if since is None or not total or done >= total or done - first < 3 or time.time() - since < 5:
         return None
+    # By the files' weight where the indexer gives one (audiobooks: a book's subtitle bytes, more
+    # with its audio), rather than their count
+    weights = s.get('weights')
+    if weights and first_weight is not None and weights[0] > first_weight:
+        return round((time.time() - since) * max(weights[1] - weights[0], 0) / (weights[0] - first_weight), 1)
     return round((time.time() - since) * (total - done) / (done - first), 1)
+
+
+def _after_files(s):
+    since, _, first_weight = (tuple(s.get('rate_from') or ()) + (None, 0, None))[:3]
+    weights = s.get('weights')
+    done, total = s.get('done') or 0, s.get('total') or 0
+    if since is None or not total or done < total or not weights or len(weights) < 3 or first_weight is None:
+        return None
+    read, whole, at = weights
+    if read <= first_weight or whole <= read or at - since < 5:
+        return None
+    return round(max((at - since) * (whole - read) / (read - first_weight) - (time.time() - at), 0), 1)
+
+
+def _index_time_left(s):
+    own = _index_remaining(s)
+    if own is not None:
+        return own
+    if s.get('remaining') is not None:
+        return s['remaining']
+    return _after_files(s)
 
 
 STATUS_LIST_CAP = 100
@@ -1439,7 +1625,7 @@ def index_status(since=None, run=None):
                 out[key] = (out.get(key) or [])[:STATUS_LIST_CAP]
     if out.get('running'):
         out['elapsed'] = time.time() - out.get('started_at', time.time())
-        out['remaining'] = _index_remaining(out)
+        out['remaining'] = _index_time_left(out)
     if not out.get("running"):
         out["unfinished"] = _unfinished()
         if paths.companion_errors() and not out.get('error'):
@@ -1616,12 +1802,11 @@ def _run(stages, outdated=False, tables=False, allow_removal=False):
         _set(run_id=uuid.uuid4().hex)
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1",
                AOBANA_STOP_FILE=_stop_file("index"), AOBANA_RUN_ID=_STATE["run_id"])
-    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     cleared = False
     _search_index_run(True)
     try:
         for stage, script in stages:
-            _set(stage=stage, done=0, total=0, current="", phase="", rate_from=None)
+            _set(stage=stage, done=0, total=0, current="", phase="", rate_from=None, weights=None, remaining=None)
             from aobana.indexing import rebuild as rebuilding
             media, db = _stage_inputs(stage)[1:]
             rebuild = not tables and rebuilding.wanted(db, media)
@@ -1737,9 +1922,10 @@ def _index_event(stage, ev):
             _STATE.update(phase=str(ev["phase"]), done=0, total=0, current="")
     elif kind == "progress":
         done = int(ev["done"])
+        weights = (float(ev["weight_done"]), float(ev["weight_total"]), time.time()) if "weight_total" in ev else None
         if not _STATE.get("rate_from") or done < _STATE["rate_from"][1]:
-            _STATE["rate_from"] = (time.time(), done)
-        _STATE.update(done=done, total=int(ev["total"]), current=str(ev["file"]))
+            _STATE["rate_from"] = (time.time(), done, weights[0] if weights else None)
+        _STATE.update(done=done, total=int(ev["total"]), current=str(ev["file"]), weights=weights)
     elif kind == "skipped_clash":
         _STATE["skipped_clash"].append(str(ev["file"]))
     elif kind == "ignored_other":
@@ -1883,6 +2069,11 @@ def analysis_report(with_key=False):
         if with_key:
             report['findings_key'] = findings_key(report)
         saved = {(r['media'], name_key(r['name'])):r for r in filtered_rows(paths.filtered_list())}
+        from aobana.indexing import audiobook_move
+        shows = audiobook_move.kept_as_shows()
+        if shows:
+            report['items'] = [i for i in report.get('items', []) if i.get('reason') != 'audiobook'
+                               or name_key(i['name']) not in shows]
         for item in report.get('items', []):
             item['filtered'] = (item['media'],name_key(item['name'])) in saved
         for group in report.get('groups', []):
@@ -1940,16 +2131,17 @@ _AN_MEDIA = ('subs', 'epub', 'manga', 'custom')
 
 
 def _view_key():
+    from aobana.indexing import audiobook_move
     from aobana.indexing import pending_reindex
     from aobana.indexing import run_control
     db = paths.subs_db()
-    key = json.loads(json.dumps([_identity(p) for p in (_report_path(), paths.filtered_list(),
-                                                        str(pending_reindex.state_path()), db, db + '-wal')]))
+    files = (_report_path(), paths.filtered_list(), str(pending_reindex.state_path()), audiobook_move.kept_path())
+    key = json.loads(json.dumps([_identity(p) for p in files + (db, db + '-wal')]))
     # While a run writes subs.db the view keeps the subs.db it was built from, or every batch would
     # rebuild it; the run's end reloads the Check (library.js), and the writer gone, the key moves on
     held = _VIEW['key']
     if held and run_control.writer_active(db):
-        key[3:] = held[3:]
+        key[len(files):] = held[len(files):]
     return key
 
 
@@ -2263,6 +2455,51 @@ def _run_encoding_repair(root,items,only=None):
         _clear_stop('check')
 
 
+def audiobook_move_state():
+    from aobana.indexing import audiobook_move
+    folder, why = audiobook_move.ready()
+    audio = audiobook_move.audio_target() if folder else None
+    return {'folder': folder, 'why': why, 'pending': audiobook_move.pending(), 'audio_folder': audio,
+            'other_disk': bool(folder) and audiobook_move.other_disk(paths.media_roots('subs'), folder)}
+
+
+def _audiobook_action(work):
+    with _LOCK:
+        if _STATE.get('running') or _STATE.get('moving') or _ASTATE.get('running'):
+            return 'busy', None
+        _STATE['moving'] = True
+    try:
+        from aobana.indexing.run_control import writer_active
+        if any(writer_active(_stage_inputs(stage)[2]) for stage, _ in _STAGES):
+            return 'busy', None
+        return None, work()
+    except (ValueError, OSError) as error:
+        return str(error), None
+    finally:
+        with _LOCK:
+            _STATE.pop('moving', None)
+            _FIG_STALE['stale'] = True
+        invalidate_inventory()
+
+
+def move_to_audiobooks(report):
+    from aobana.indexing import audiobook_move
+    root = report.get('roots', {}).get('subs')
+    if not root or not paths.same_roots(root, paths.roots_value('subs')):
+        return 'stale_report', None
+    return _audiobook_action(lambda: audiobook_move.move(report.get('items') or [], root))
+
+
+def move_audiobooks_back():
+    from aobana.indexing import audiobook_move
+    return _audiobook_action(audiobook_move.move_back)
+
+
+def keep_audiobooks_as_shows(names):
+    from aobana.indexing import audiobook_move
+    return _audiobook_action(lambda: {'kept': audiobook_move.keep_as_shows(names)})
+
+
 def _write_filtered(rows):
     path = paths.filtered_list()
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -2534,7 +2771,7 @@ def keep_left_out(entries):
 def estimate(only=None):
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     cmd = _child_cmd("aobana.indexing.analyser", ["--estimate"])
-    if only in ("subs", "epub", "manga", "custom"):
+    if only in ("subs", "epub", "manga", "custom", "audio"):
         cmd += ["--only", only]
     try:
         out = subprocess.run(cmd, cwd=paths.BASE_DIR, capture_output=True, encoding="utf-8",

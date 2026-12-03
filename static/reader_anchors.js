@@ -370,6 +370,43 @@
       return { node: entry.node, rawIdx };
     }
 
+    // The loaded part's text as anchors count it: no spaces, no furigana, every section in order
+    function rmPartPlainText() {
+      const strip = s => (s || '').replace(/[\s　​]+/g, '');
+      if (rmHtmlPart(rmState.part) && rmState.layout === 'paginated' && rmState.sections.length) {
+        return rmState.sections.map(html => rmCollectAnchorNodes(rmParseSafeDoc(html || '').body).nodes.map(n => strip(n.text)).join('')).join('');
+      }
+      return rmCollectAnchorNodes(document.getElementById('rm-epub-root')).nodes.map(n => strip(n.text)).join('');
+    }
+
+    function rmAnchorAtOffset(at, all, len = 40) {
+      const starts = rmState.secCharStarts || [];
+      let sec = 0;
+      for (let s = starts.length - 1; s >= 0; s--) if (at >= starts[s]) { sec = s; break; }
+      return { file: rmState.part.file, anchor_v: 1, char_offset: at, sec_index: sec, quote: all.slice(at, at + Math.max(len, 24)),
+        scroll_ratio: all.length ? at / all.length : 0, page: 1 };
+    }
+
+    // A card's line in the loaded part, found by its text (Open in Reading mode). The index
+    // normalizes a line's text, so a line not found whole is found by a piece of 8 characters.
+    // nth: which copy, where the part has the line more than once (the work's search)
+    function rmTextAnchor(text, nth = 0) {
+      const needle = (text || '').replace(/[\s　​]+/g, '');
+      const all = rmPartPlainText();
+      let at = needle.length >= 2 ? all.indexOf(needle) : -1;
+      for (let k = 0; at >= 0 && k < nth; k++) {
+        const next = all.indexOf(needle, at + needle.length);
+        if (next < 0) break;
+        at = next;
+      }
+      for (let i = 0; at < 0 && i + 8 <= needle.length; i += 4) {
+        const k = all.indexOf(needle.slice(i, i + 8));
+        if (k >= 0) at = Math.max(0, k - i);
+      }
+      if (at < 0) { rmState.textMissed = true; return null; }
+      return rmAnchorAtOffset(at, all);
+    }
+
     function rmAnchorTargetSection(anchor) {
       const count = Math.max(1, rmState.sections.length);
       if (count <= 1) return 0;
@@ -420,20 +457,54 @@
       return a;
     }
 
+    // A window resize reflows the text before the first resize event arrives, so the place is read
+    // when the reader comes to rest (a page turn, a scroll that stops, a relayout) and a resize
+    // starts from that. It is replaced only when the position has moved since it was taken.
+    let rmRestSnap = null;
+    let rmRestSnapTimer = null;
+    function rmBaseKey() {
+      if (!rmState.part) return '';
+      return `${rmState.part.file || ''}|${rmState.media}|${rmState.dir}|${rmState.layout}|${rmState.secIndex || 0}`;
+    }
+    function rmNoteRest(anchor) {
+      rmRestSnap = anchor ? { anchor, key: rmPositionKey(), base: rmBaseKey() } : null;
+    }
+    function rmScheduleRestSnap() {
+      clearTimeout(rmRestSnapTimer);
+      rmRestSnapTimer = setTimeout(() => {
+        rmRestSnapTimer = null;
+        if (!rmState.part || !isReadingModeOpen() || rmResizeTimer) return;
+        if (rmRestSnap && rmRestSnap.key === rmPositionKey() && rmRestSnap.base === rmBaseKey()) return;
+        rmNoteRest(rmLayoutAnchor());
+      }, 120);
+    }
+    function rmResizeStartAnchor() {
+      if (rmRestSnap && !rmRestSnapTimer && rmRestSnap.base === rmBaseKey()) return rmRestSnap.anchor;
+      return rmLayoutAnchor();
+    }
+
     // A page is read from its top. When a new anchor (a place saved on another screen, the top of
     // scroll view, a jump) lands below its page's first character, that character is kept instead:
     // keeping the anchor would put it at the top of the next layout and the text above it on the
     // page before, which looks like a page turned by itself. An anchor kept from the last landing
-    // stays, so a setting turned off and on again comes back to the same page.
+    // stays, so a setting turned off and on again comes back to the same page. The place scroll view
+    // had is kept beside it until the reader moves, so going back to scroll view returns to it.
     function rmRestoreAnchor(anchor) {
       const chained = !!(rmLanded && rmLanded.anchor === anchor);
+      const origin = chained ? rmLanded.origin : null;
+      if (origin && rmState.layout !== 'paginated' && origin.file === anchor.file) anchor = origin;
       const ok = rmRestoreAnchorAt(anchor);
       let kept = (ok && anchor && anchor.anchor_v) ? anchor : null;
-      if (kept && !chained && rmState.layout === 'paginated' && rmState.media !== 'manga') {
-        const top = rmReadAnchor();
-        if (top && top.anchor_v && top.file === kept.file && kept.char_offset > top.char_offset) kept = top;
+      let keepOrigin = null;
+      if (kept && rmState.layout === 'paginated' && rmState.media !== 'manga') {
+        if (!chained) {
+          const top = rmReadAnchor();
+          if (top && top.anchor_v && top.file === kept.file && kept.char_offset > top.char_offset) { keepOrigin = kept; kept = top; }
+        } else {
+          keepOrigin = origin;
+        }
       }
-      rmLanded = kept ? { anchor: kept, key: rmPositionKey() } : null;
+      rmLanded = kept ? { anchor: kept, key: rmPositionKey(), origin: keepOrigin } : null;
       return ok;
     }
 
@@ -549,15 +620,24 @@
       const cr = range.getBoundingClientRect();
       const vr = sc.getBoundingClientRect();
       rmBarIgnoreScrollUntil = Date.now() + 200;
+      // The kept distance from the edge never puts the character past the edge or under the top
+      // bar: a glyph that changed size, or a distance taken in the other writing direction or before
+      // the bar began to cover the text, would otherwise hide the place it keeps.
+      // A sentence jumped to (anchor.center) is put mid-screen, below the top bar; near the part's
+      // start or end the scroll stops where it can, the sentence as near the middle as it goes.
+      const edge = typeof anchor.edge === 'number' ? anchor.edge : null;
       if (rmState.dir === 'vertical') {
         const curDist = rmGetRtlDist(sc);
-        const pad = typeof anchor.edge === 'number' ? anchor.edge : 20;
-        const delta = (vr.right - pad) - cr.right;
+        const pad = Math.min(Math.max(0, edge === null ? 20 : edge), vr.width * 0.5);
+        const delta = anchor.center ? (vr.left + vr.right) / 2 - (cr.left + cr.right) / 2 : (vr.right - pad) - cr.right;
         rmSetRtlDist(sc, curDist + delta, false);
         rmBarLastPos = rmGetRtlDist(sc);
       } else {
-        const pad = typeof anchor.edge === 'number' ? anchor.edge : rmAnchorTopPad();
-        const targetTop = Math.max(0, sc.scrollTop + (cr.top - vr.top) - pad);
+        const top = rmAnchorTopPad();
+        const pad = Math.min(Math.max(top, edge === null ? top : edge), Math.max(top, vr.height * 0.5));
+        const targetTop = anchor.center
+          ? Math.max(0, sc.scrollTop + (cr.top + cr.bottom) / 2 - (vr.top + top + vr.bottom) / 2)
+          : Math.max(0, sc.scrollTop + (cr.top - vr.top) - pad);
         sc.scrollTo({ top: targetTop, behavior: 'instant' });
         rmBarLastPos = sc.scrollTop;
       }
@@ -664,6 +744,9 @@
     function rmToast(msg) {
       const dlg = document.getElementById('reading-mode');
       if (!dlg) return;
+      // A save's own "error" right after a file_busy answer keeps the words that say why (core.js showFileBusy)
+      const busy = msg === t('file_busy') || (msg === t('error') && Date.now() - (showFileBusy.at || 0) < 1500);
+      if (busy) msg = t('file_busy');
       let el = dlg.querySelector('.rm-toast');
       if (!el) {
         el = document.createElement('div');
@@ -674,7 +757,7 @@
       el.textContent = msg;
       el.hidden = false;
       clearTimeout(rmState.toastTimer);
-      rmState.toastTimer = setTimeout(() => { el.hidden = true; }, 1800);
+      rmState.toastTimer = setTimeout(() => { el.hidden = true; }, busy ? 5000 : 1800);
     }
 
     function rmSetSafeHtml(target, htmlStr) {

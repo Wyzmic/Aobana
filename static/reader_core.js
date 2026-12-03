@@ -52,6 +52,166 @@
       return p.writing_mode !== 'horizontal';
     }
 
+    // Text with no typesetting of its own (subtitles, manga text, .txt and .md, a book read from the
+    // index) is set by the Japanese rules for vertical text (W3C jlreq 3.2.3) when Japanese is beside
+    // it: one or two half-width digits, and one or two ! or ?, sit side by side in one character's
+    // space (縦中横); longer numbers and abbreviations in capitals and digits up to six long (NHK, C78)
+    // stand upright one character at a time. A run with a small letter (a word), or touching
+    // .,:/-+%'"_&@#, a full-width digit, or a Latin word or a comma one space away (the last number
+    // of "Tr.3, 6, 8"), stays sideways: words, URLs and
+    // code read as in books. A book read from its file keeps its own markup. Only spans are added,
+    // never characters, so places, notes, copying and Yomitan read the same text.
+    const RM_TCY_JA = /[　-〿぀-ヿ㐀-䶿一-鿿豈-﫿！-｠‥…]/;
+    const RM_TCY_RUN = /[0-9A-Za-z]+|[!?]+/g;
+    const RM_TCY_SKIP = 'rt, rp, code, pre, kbd, samp, script, style, svg, math, .tcy, .rm-tcy, .rm-up, .rm-sub-ts';
+    function rmAutoTcyWanted(part) {
+      return !!part && !(part.media === 'epub' && part.source === 'file');
+    }
+    // 'rm-tcy' (side by side), 'rm-up' (upright one by one) or '' (sideways) for one run
+    function rmTcyKind(run, s, i) {
+      const prev = s[i - 1], next = s[i + run.length];
+      if (run[0] === '!' || run[0] === '?') {
+        if (run.length > 2 || (prev && /[0-9A-Za-z'"_]/.test(prev)) || (next && /[0-9A-Za-z'"_]/.test(next))) return '';
+        return RM_TCY_JA.test(prev || '') || RM_TCY_JA.test(next || '') ? 'rm-tcy' : '';
+      }
+      if (/[a-z]/.test(run)) return '';
+      const digits = /^[0-9]+$/.test(run);
+      if (!digits && run.length > 6) return '';
+      // and the characters only code and web addresses put beside a number: = ; < > { } ^ | ~ $ \
+      const near = /[.,:\/\-+%'"_&@#０-９=;<>{}^|~$\\]/;
+      if ((prev && near.test(prev)) || (next && near.test(next))) return '';
+      const word = /[0-9A-Za-z,]/;
+      if ((prev === ' ' && word.test(s[i - 2] || '')) || (next === ' ' && word.test(s[i + run.length + 1] || ''))) return '';
+      const before = prev === ' ' ? s[i - 2] : prev, after = next === ' ' ? s[i + run.length + 1] : next;
+      if (!RM_TCY_JA.test(before || '') && !RM_TCY_JA.test(after || '')) return '';
+      return digits && run.length <= 2 ? 'rm-tcy' : 'rm-up';
+    }
+    // Up to two characters of the text before (back) or after a text node in the same line or
+    // paragraph, furigana left out: a number in a ruby base is judged by the text around the ruby.
+    function rmTcyContext(node, back) {
+      const block = node.parentElement && node.parentElement.closest('.rm-sub-text, p, li, td, th, dd, dt, h1, h2, h3, h4, h5, h6, blockquote, div');
+      if (!block) return '';
+      const w = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, {
+        acceptNode: n => (n.parentElement.closest('rt, rp, .rm-sub-ts') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+      });
+      w.currentNode = node;
+      let s = '';
+      while (s.length < 2) {
+        const n = back ? w.previousNode() : w.nextNode();
+        if (!n) break;
+        s = back ? n.nodeValue + s : s + n.nodeValue;
+      }
+      return back ? s.slice(-2) : s.slice(0, 2);
+    }
+    function rmAutoTcy(root) {
+      if (!root) return;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+        acceptNode(n) {
+          if (!/[0-9A-Z!?]/.test(n.nodeValue)) return NodeFilter.FILTER_REJECT;
+          const el = n.parentElement;
+          return el && !el.closest(RM_TCY_SKIP) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+        },
+      });
+      const nodes = [];
+      while (walker.nextNode()) nodes.push(walker.currentNode);
+      for (const node of nodes) {
+        const s = node.nodeValue;
+        const hits = [];
+        RM_TCY_RUN.lastIndex = 0;
+        let m, pre = null, post = '';
+        while ((m = RM_TCY_RUN.exec(s))) {
+          let kind;
+          if (m.index < 2 || m.index + m[0].length > s.length - 2) {
+            if (pre === null) { pre = rmTcyContext(node, true); post = rmTcyContext(node, false); }
+            kind = rmTcyKind(m[0], pre + s + post, m.index + pre.length);
+          } else {
+            kind = rmTcyKind(m[0], s, m.index);
+          }
+          if (kind) hits.push([m.index, m[0].length, kind]);
+        }
+        if (!hits.length) continue;
+        const frag = document.createDocumentFragment();
+        let at = 0;
+        for (const [i, len, kind] of hits) {
+          if (i > at) frag.append(s.slice(at, i));
+          const span = document.createElement('span');
+          span.className = kind;
+          span.textContent = s.slice(i, i + len);
+          frag.append(span);
+          at = i + len;
+        }
+        if (at < s.length) frag.append(s.slice(at));
+        node.replaceWith(frag);
+      }
+    }
+
+    // Full-width spaces at the start of a paragraph, or of a line after a line break, are the
+    // book's indent. A book read from its file and Custom draw them from an empty span's
+    // attribute (app.css .rm-indent), which a selection, a copy and Yomitan pass over. Drawn as
+    // the same spaces, the line keeps its justification and the bracket after them its width.
+    // The file and the index keep the spaces, and places and notes never count them, so nothing
+    // moves. A space inside a line stays text.
+    const RM_INDENT_LEAD = /^([ \t\n\r\f]*)(\u3000+)/;
+    const RM_INDENT_SKIP = 'rt, rp, pre, code, kbd, samp, textarea, script, style, svg, math, [data-rm-ui]';
+    const RM_INDENT_BLOCKS = new Set(['address', 'article', 'aside', 'blockquote', 'body', 'caption', 'center',
+      'dd', 'details', 'dialog', 'div', 'dl', 'dt', 'fieldset', 'figcaption', 'figure', 'footer', 'form',
+      'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hgroup', 'hr', 'legend', 'li', 'main', 'nav', 'ol', 'p',
+      'pre', 'section', 'summary', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'ul']);
+    const RM_INDENT_DRAWN = new Set(['img', 'image', 'svg', 'video', 'audio', 'canvas', 'iframe', 'object', 'embed',
+      'input', 'select', 'textarea', 'button', 'math']);
+    // 'start' for a line break or a block, 'drawn' for text or an image, '' when it draws nothing
+    function rmIndentScanBack(n) {
+      if (n.nodeType === 3) return /[^ \t\n\r\f]/.test(n.nodeValue) ? 'drawn' : '';
+      if (n.nodeType !== 1) return '';
+      const tag = n.localName;
+      if (tag === 'br' || RM_INDENT_BLOCKS.has(tag)) return 'start';
+      if (tag === 'rt' || tag === 'rp') return '';
+      if (RM_INDENT_DRAWN.has(tag)) return 'drawn';
+      for (let c = n.lastChild; c; c = c.previousSibling) {
+        const seen = rmIndentScanBack(c);
+        if (seen) return seen;
+      }
+      return '';
+    }
+    function rmIndentAtLineStart(node, root) {
+      for (let n = node; ;) {
+        for (let prev = n.previousSibling; prev; prev = prev.previousSibling) {
+          const seen = rmIndentScanBack(prev);
+          if (seen) return seen === 'start';
+        }
+        const up = n.parentNode;
+        if (!up || up === root || up.nodeType !== 1 || RM_INDENT_BLOCKS.has(up.localName)) return true;
+        n = up;
+      }
+    }
+    function rmIndentSpaces(root) {
+      if (!root) return;
+      const doc = root.ownerDocument;
+      const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+        acceptNode(n) {
+          if (!RM_INDENT_LEAD.test(n.nodeValue)) return NodeFilter.FILTER_REJECT;
+          const el = n.parentElement;
+          return el && !el.closest(RM_INDENT_SKIP) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+        },
+      });
+      const nodes = [];
+      while (walker.nextNode()) nodes.push(walker.currentNode);
+      for (const node of nodes) {
+        if (!rmIndentAtLineStart(node, root)) continue;
+        const m = RM_INDENT_LEAD.exec(node.nodeValue);
+        const span = doc.createElement('span');
+        span.className = 'rm-indent';
+        span.setAttribute('aria-hidden', 'true');
+        span.setAttribute('data-rm-sp', m[2]);
+        const frag = doc.createDocumentFragment();
+        if (m[1]) frag.append(m[1]);
+        frag.append(span);
+        const rest = node.nodeValue.slice(m[0].length);
+        if (rest) frag.append(rest);
+        node.replaceWith(frag);
+      }
+    }
+
     function rmResolveDirAndLayout() {
       const p = rmGetPrefs();
       const partWm = (rmState.part && rmState.part.writing_mode) || 'horizontal';
@@ -124,7 +284,8 @@
     function rmReadTopbarScrollPos() {
       if (rmState.media === 'manga') {
         const ms = document.getElementById('rm-manga-stage');
-        return ms ? Math.max(0, ms.scrollTop) : 0;
+        if (!ms) return 0;
+        return ms.classList.contains('rm-manga-vtext') ? rmGetRtlDist(ms) : Math.max(0, ms.scrollTop);
       }
       const sc = rmScrollerEl();
       if (!sc) return 0;
@@ -250,8 +411,7 @@
           </div>
           <div class="rm-bar-actions">
             <span class="rm-extra-actions" id="rm-extra-actions"></span>
-            <button type="button" class="sq-btn" id="rm-prev-btn" onclick="rmStepPart(-1)" title="${esc(t('rm_prev_part'))}" aria-label="${esc(t('rm_prev_part'))}">${svgIcon('<path d="M15 18l-6-6 6-6"/>')}</button>
-            <button type="button" class="sq-btn" id="rm-next-btn" onclick="rmStepPart(1)" title="${esc(t('rm_next_part'))}" aria-label="${esc(t('rm_next_part'))}">${svgIcon('<path d="M9 6l6 6-6 6"/>')}</button>
+            <button type="button" class="sq-btn" id="rm-search-btn" onclick="rmToggleSearch()" title="${esc(t('rm_search'))}" aria-label="${esc(t('rm_search'))}">${svgIcon('<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>')}</button>
             <button type="button" class="sq-btn" id="rm-notes-btn" onpointerdown="if(typeof rmCaptureNotesSelection==='function')rmCaptureNotesSelection()" onclick="if(typeof rmToggleNotes==='function')rmToggleNotes()" title="${esc(t('rm_notes'))}" aria-label="${esc(t('rm_notes'))}">${svgIcon('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/>')}</button>
             <button type="button" class="sq-btn" id="rm-bm-btn" onclick="rmOnBookmarkClick()" title="${esc(t('rm_bookmark_set'))}" aria-label="${esc(t('rm_bookmark_set'))}">${svgIcon('<path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/>')}</button>
             <button type="button" class="sq-btn" id="rm-settings-btn" onclick="rmToggleSettings()" title="${esc(t('rm_settings'))}" aria-label="${esc(t('rm_settings'))}">${svgIcon('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>')}</button>
@@ -291,6 +451,9 @@
         <div class="rm-notes-backdrop" id="rm-notes-panel" hidden onclick="if(event.target===this && typeof rmToggleNotes==='function')rmToggleNotes(false)">
           <div class="rm-notes-card" id="rm-notes-card"></div>
         </div>
+        <div class="rm-notes-backdrop rm-search-backdrop" id="rm-search-panel" hidden onclick="if(event.target===this)rmToggleSearch(false)">
+          <div class="rm-notes-card rm-search-card" id="rm-search-card" role="dialog" aria-labelledby="rm-search-title"></div>
+        </div>
         <div class="sr-only" id="rm-live" aria-live="polite" aria-atomic="true"></div>
         <style id="rm-epub-style"></style>`;
 
@@ -313,7 +476,7 @@
       return dlg;
     }
 
-    async function openReadingMode({ media, folder, file, page = 0, explicitStart = false, fromRestore = false, target = null, toast = '' }) {
+    async function openReadingMode({ media, folder, file, page = 0, explicitStart = false, fromRestore = false, target = null, toast = '', back = '', backSeq = 0 }) {
       if (!rmSupportsMedia(media)) return;
       const dlg = rmEnsureDialogShell();
       const openGen = (rmState.openGen = (rmState.openGen || 0) + 1);
@@ -322,6 +485,7 @@
       rmState.prefsKey = '';
       rmState.folder = folder;
       rmState.fallbackNoticed = false;
+      rmState.textMissed = false;
       rmState.partMemory = new Map();
       const hSt = (history.state && typeof history.state === 'object') ? history.state : null;
       if (fromRestore && hSt && hSt.rmSession) {
@@ -331,6 +495,9 @@
         rmState.historySession = Date.now() + Math.floor(Math.random() * 1000);
         rmState.historyDepth = 0;
       }
+      // Opened from a card's Open in Reading mode: Back returns to that card
+      rmState.backTo = back || (fromRestore && hSt && hSt.rmBack) || '';
+      rmState.backSeq = back ? backSeq : ((fromRestore && hSt && hSt.rmBackSeq) || 0);
       rmHideFallbackBanner();
       rmApplyPrefsToDom(false);
       dlg.hidden = false;
@@ -338,6 +505,7 @@
       document.documentElement.classList.remove('rm-booting');
       document.body.classList.add('rm-open');
       try { sessionStorage.setItem('aobana_rm_open', '1'); } catch (e) {}
+      if (typeof tellPlace === 'function') tellPlace();
       document.getElementById('rm-work-title').textContent = folder;
       document.getElementById('rm-title').textContent = t('loading');
       document.getElementById('rm-stage').innerHTML = `<div class="status-line" style="padding:3em;text-align:center;">${esc(t('loading'))}</div>`;
@@ -354,6 +522,15 @@
         rmState.work = data.work || {};
         let targetFile = file || rmState.work.file || (rmState.files[0] && rmState.files[0].file) || '';
         let idx = rmState.files.findIndex(f => f.file === targetFile);
+        // An audiobook's volume (Media's row) opens at its first chapter
+        if (idx < 0) idx = rmState.files.findIndex(f => f.book && f.book === targetFile);
+        // A chapter with nothing to read is no part: its volume's next chapter opens
+        if (idx < 0 && media === 'audio') {
+          const cut = targetFile.lastIndexOf(String.fromCharCode(92)), book = targetFile.slice(0, cut), no = Number(targetFile.slice(cut + 1));
+          const later = f => f.book === book && Number(f.file.slice(f.file.lastIndexOf(String.fromCharCode(92)) + 1)) >= no;
+          if (cut > 0) idx = rmState.files.findIndex(later);
+          if (idx < 0 && cut > 0) idx = rmState.files.findIndex(f => f.book === book);
+        }
         if (idx < 0) idx = 0;
         if (!rmState.files.length) {
           document.getElementById('rm-stage').innerHTML = `<div class="status-line" style="padding:3em;text-align:center;">${esc(t('rm_no_content'))}</div>`;
@@ -364,30 +541,89 @@
         // A place from the 保存 tab (a bookmark, a note) opens there, as the reader's own jumps do
         const placed = target && rmState.files[idx].file === target.file;
         await rmLoadPart(idx, placed
-          ? { targetAnchor: target.anchor_v ? target : null, targetRatio: target.scroll_ratio, targetPage: target.page || 1 }
+          ? { targetAnchor: target.anchor_v ? target : null, targetRatio: target.scroll_ratio, targetPage: target.page || 1, targetText: target.text || '', targetNth: target.nth || 0 }
           : {
             restorePos: !explicitStart && (fromRestore || (rmState.work && rmState.work.file === rmState.files[idx].file)),
             targetPage: page || (rmState.work && rmState.work.file === rmState.files[idx].file ? (rmState.work.page || 1) : 1),
           });
         // A place whose part is gone (a re-index) opens where the work was left, and says so
         if (openGen === rmState.openGen) {
-          if (target && !placed) rmToast(t('rm_place_gone'));
+          if ((target && !placed) || rmState.textMissed) rmToast(t('rm_place_gone'));
           else if (toast) rmToast(toast);
+          // A card's sentence is lit where it opened, as a jump from the reader's search is
+          if (placed && target.text && !target.anchor_v && !rmState.textMissed && media !== 'manga') rmMarkLanded(target.text, target.nth || 0);
         }
         try {
           const base = (history.state && typeof history.state === 'object') ? history.state : {};
-          history.replaceState({ ...base, rmSession: rmState.historySession, rmDepth: rmState.historyDepth || 0, rmPos: rmCapturePos() }, '');
+          history.replaceState({ ...base, rmSession: rmState.historySession, rmDepth: rmState.historyDepth || 0, rmPos: rmCapturePos(), rmBack: rmState.backTo, rmBackSeq: rmState.backSeq }, '');
         } catch (e) {}
         saveMediaState();
       } catch (e) {
-        if (openGen !== rmState.openGen || !isReadingModeOpen()) return;
+        if (openGen !== rmState.openGen || !isReadingModeOpen() || isCancel(e)) return;
         document.getElementById('rm-stage').innerHTML = `<div class="error-text" style="padding:2em;text-align:center;">${esc(t('load_failed'))}</div>`;
       }
+    }
+
+    // Back, one entry at a time, until the entry made at `seq` or before it (core.js aobanaSeq, a
+    // time, so it holds across pages): core.js steps over the dead guards on the way itself
+    function rmBackTo(seq) {
+      const step = () => {
+        const s = (history.state && typeof history.state === 'object') ? history.state : {};
+        if (s.aobanaSeq && s.aobanaSeq > seq) history.back();
+        else {
+          window.removeEventListener('popstate', step);
+          document.documentElement.classList.remove('rm-leaving');
+        }
+      };
+      window.addEventListener('popstate', step);
+      history.back();
+    }
+
+    // Closed on the way back to the card's page (rmBackTo): the reader stays drawn until that page
+    // shows (app.css html.rm-leaving), so the Media page under it does not flash between them.
+    // Dropped where Back stays on this page, after 2 s, and on a page the browser kept whole
+    function rmLeave() {
+      const html = document.documentElement;
+      const drop = () => html.classList.remove('rm-leaving');
+      html.classList.add('rm-leaving');
+      setTimeout(drop, 2000);
+      window.addEventListener('pageshow', drop, { once: true });
+    }
+
+    // Back took the reader's own entry (core.js BACK_LAYERS): opened from a card, it goes on to the
+    // card's entry, as the reader's ← does; a phone's Back is this one
+    function rmCloseFromBack() {
+      const seq = rmState.backTo === 'card' ? rmState.backSeq : 0;
+      if (seq) rmLeave();
+      closeReadingMode(true);
+      if (seq) rmBackTo(seq);
     }
 
     function closeReadingMode(fromPop = false) {
       const dlg = document.getElementById('reading-mode');
       if (!dlg) return;
+      // Opened from a card: Back returns to the card, as the browser's Back does (the place is kept
+      // on pagehide), and Forward opens the reader there again
+      if (!fromPop && rmState.backTo === 'card' && isReadingModeOpen()) {
+        rmSaveProgressNow(false);
+        saveMediaState();
+        if (rmState.backSeq) {
+          // Back to the card's own entry, found by its time, not by a count: a panel closed by ✕, a
+          // part picked in 目次 or a jump from この作品を検索 leaves its guard behind, which a count
+          // missed, and Back stopped on the work's Media page. Closed first, the reader's
+          // guards are dead and Back steps over them (core.js).
+          const seq = rmState.backSeq;
+          rmLeave();
+          closeReadingMode(true);
+          rmBackTo(seq);
+          return;
+        }
+        // Under the reader's own steps lie core.js's entries for the reader and each panel still open
+        const panels = ['rm-toc-drawer', 'rm-settings-panel', 'rm-notes-panel', 'rm-bm-menu', 'rm-search-panel']
+          .filter(id => { const el = document.getElementById(id); return el && !el.hidden; }).length;
+        history.go(-((rmState.historyDepth || 0) + 2 + panels));
+        return;
+      }
       const depthToRewind = (!fromPop && rmState.historyDepth > 0) ? rmState.historyDepth : 0;
       rmState.historyDepth = 0;
       rmState.historySession = 0;
@@ -400,6 +636,9 @@
       rmState.chunkGen++;
       const extraAct = document.getElementById('rm-extra-actions');
       if (extraAct) extraAct.innerHTML = '';
+      // The audio of what was read stops with the reader: it does not play on behind the page
+      if (typeof pagePlayer !== 'undefined' && pagePlayer && pagePlayer.state !== 'closed'
+          && (rmState.files || []).some(f => f.file === pagePlayer.file?.file || f.book === pagePlayer.file?.file)) pagePlayer.close();
       if (typeof rmOnCloseHook === 'function') rmOnCloseHook();
       clearTimeout(rmState.saveTimer);
       // Nothing of this visit's place carries into the next opening
@@ -409,10 +648,12 @@
       clearTimeout(rmResizeTimer);
       rmResizeTimer = null;
       rmResizeAnchor = null;
+      rmResizeFrom = null;
       rmLastWide = window.innerWidth > 720;
       const toc = document.getElementById('rm-toc-drawer');
       const setp = document.getElementById('rm-settings-panel');
       const notesp = document.getElementById('rm-notes-panel');
+      if (typeof rmSearchOnClose === 'function') rmSearchOnClose();
       rmCloseFontPopup(false);
       rmSetTopbarHidden(false, 'close');
       if (toc) toc.hidden = true;
@@ -424,6 +665,7 @@
       document.documentElement.classList.remove('rm-open');
       document.body.classList.remove('rm-open');
       try { sessionStorage.removeItem('aobana_rm_open'); } catch (e) {}
+      if (typeof tellPlace === 'function') tellPlace();
       saveMediaState();
       if (rmState.media && rmState.folder) rmRefreshEntryButton(rmState.media, rmState.folder);
       if (depthToRewind > 0) {
@@ -448,14 +690,13 @@
       rmState.partIndex = index;
       const item = rmState.files[index];
       if (typeof rmOnPartWillChange === 'function') rmOnPartWillChange(item);
+      rmAudioPartWillChange(item);
       const fullTitle = item.title || item.file;
       const head = rmTocCommonHead(rmState.files.map(it => it.title || it.file));
       const shortTitle = (head && fullTitle.startsWith(head) && fullTitle.length > head.length) ? fullTitle.slice(head.length) : fullTitle;
       const titleEl = document.getElementById('rm-title');
       titleEl.textContent = shortTitle;
       titleEl.title = fullTitle;
-      document.getElementById('rm-prev-btn').disabled = index <= 0;
-      document.getElementById('rm-next-btn').disabled = index >= rmState.files.length - 1;
       const stage = document.getElementById('rm-stage');
       stage.innerHTML = `<div class="status-line" style="padding:3em;text-align:center;">${esc(t('loading'))}</div>`;
       rmHighlightToc();
@@ -478,7 +719,7 @@
       try {
         r = await fetch(`/api/reading/part?media=${encodeURIComponent(rmState.media)}&folder=${encodeURIComponent(rmState.folder)}&file=${encodeURIComponent(item.file)}&client=${RM_PART_CLIENT}&seq=${gen}`, { signal: ctrl.signal });
         if (r.ok) part = await r.json();
-      } catch (e) {}
+      } catch (e) { if (pageLeaving()) return false; }
       if (rmState.partCtrl === ctrl) rmState.partCtrl = null;
       if (gen !== rmState.loadGen || !isReadingModeOpen()) return false;
       if (!part) {
@@ -488,8 +729,9 @@
       rmState.part = part;
       if (part.prefs_key) rmState.prefsKey = part.prefs_key;
       if (typeof rmPreparePart === 'function') rmPreparePart(part);
+      rmPrepareAudioPart(part);
       rmResolveDirAndLayout();
-      if (typeof rmUpdateExtraActions === 'function') rmUpdateExtraActions(part);
+      rmFillExtraActions(part);
       rmRenderToc();
 
       // The index-fallback notice shows once per entry into reading mode, bottom right, and fades
@@ -511,23 +753,6 @@
       if (opts.fromHistory) rmSaveProgressNow(false);
       else rmScheduleSaveProgress();
       return true;
-    }
-
-    function rmSyncPartNavButtons() {
-      const prevBtn = document.getElementById('rm-prev-btn');
-      const nextBtn = document.getElementById('rm-next-btn');
-      if (!prevBtn || !nextBtn || prevBtn.parentElement !== nextBtn.parentElement) return;
-      const verticalNav = rmState.media === 'manga' || rmState.dir === 'vertical';
-      const parent = prevBtn.parentElement;
-      if (verticalNav) {
-        if (prevBtn.nextElementSibling === nextBtn) parent.insertBefore(nextBtn, prevBtn);
-      } else if (nextBtn.nextElementSibling === prevBtn) {
-        parent.insertBefore(prevBtn, nextBtn);
-      }
-      const prevPath = prevBtn.querySelector('svg path');
-      const nextPath = nextBtn.querySelector('svg path');
-      if (prevPath) prevPath.setAttribute('d', verticalNav ? 'M9 6l6 6-6 6' : 'M15 18l-6-6 6-6');
-      if (nextPath) nextPath.setAttribute('d', verticalNav ? 'M15 18l-6-6 6-6' : 'M9 6l6 6-6 6');
     }
 
     function rmSyncFuriganaAria() {
@@ -582,16 +807,20 @@
         stage.style.setProperty('--rm-font-size', p.font_size + 'px');
         stage.style.setProperty('--rm-font-weight', String(p.font_weight || 400));
         stage.style.setProperty('--rm-line-height', String(p.line_height));
+        // 段落の間 in lines; a browser without the lh unit gets the same gap in em. Manga's cards are
+        // spaced by the text's line, not the stage's, so they get it in px.
+        const paraLh = Number.isFinite(Number(p.para_space)) ? Number(p.para_space) : rmDefaultPrefs(rmPrefsMedia()).para_space;
+        stage.style.setProperty('--rm-para-gap', RM_LH_UNIT ? `${paraLh}lh` : `${(paraLh * p.line_height).toFixed(3)}em`);
+        stage.style.setProperty('--rm-para-gap-px', `${(paraLh * p.line_height * p.font_size).toFixed(2)}px`);
         if (typeof rmSyncBoxVars === 'function') rmSyncBoxVars(stage, p);
         else {
-          const sp = (p.scroll_size_pct || 75) + '%';
-          stage.style.setProperty('--rm-max-w', sp);
-          stage.style.setProperty('--rm-max-h', sp);
+          stage.style.setProperty('--rm-max-w', (p.scroll_width_pct || 75) + '%');
+          stage.style.setProperty('--rm-max-h', (p.scroll_height_pct || 85) + '%');
         }
         stage.style.fontFamily = rmFontStack(p.font_family);
         stage.classList.toggle('rm-furi-off', p.furigana === 'off');
         stage.classList.toggle('rm-furi-hover', p.furigana === 'hover');
-        stage.classList.toggle('rm-hide-ts', !p.sub_timestamps);
+        stage.classList.toggle('rm-hide-ts', !rmTimesShown(p));
         stage.classList.toggle('rm-boxes-hover', p.manga_boxes === 'hover');
         stage.classList.toggle('rm-boxes-always', p.manga_boxes === 'always');
         stage.classList.toggle('rm-boxes-off', p.manga_boxes === 'off');
@@ -620,7 +849,8 @@
           }
         } else if (prevDir !== rmState.dir || prevLayout !== rmState.layout) {
           if (typeof rmPreparePart === 'function') rmPreparePart(rmState.part);
-          if (typeof rmUpdateExtraActions === 'function') rmUpdateExtraActions(rmState.part);
+          rmPrepareAudioPart(rmState.part);
+          rmFillExtraActions(rmState.part);
           rmRenderPartContent({ targetAnchor: prevAnchor, targetRatio: prevAnchor ? prevAnchor.scroll_ratio : 0 });
         } else if (rmState.layout === 'paginated') {
           rmApplyStageLayoutClasses();
@@ -637,7 +867,6 @@
       }
       const setp = document.getElementById('rm-settings-panel');
       if (rebuildSettings && setp && !setp.hidden) rmRenderSettingsPanel();
-      rmSyncPartNavButtons();
       rmSyncFuriganaAria();
       rmSyncEdgeZones();
     }
@@ -667,7 +896,7 @@
           if (br.width > 0) {
             const gapL = Math.max(0, br.left - rect.left);
             const gapR = Math.max(0, rect.right - br.right);
-            if (window.innerWidth > 720 || Math.min(gapL, gapR) >= 16) {
+            if (!rmPhoneLayout() || Math.min(gapL, gapR) >= 16) {
               left = Math.min(left, gapL);
               right = Math.min(right, gapR);
             }
@@ -702,13 +931,18 @@
       return null;
     }
 
-    // A tap on a page edge while text is selected turns no page. On a touch screen it clears the
-    // selection, as a tap on empty space would, so the next edge tap turns the page.
+    // A tap or click on a page edge while text is selected turns no page. It clears the selection,
+    // as a tap or click on empty space would (the edge's mousedown keeps it otherwise), so the next
+    // one turns the page.
     function rmEdgeTapSelection() {
-      const sel = window.getSelection && window.getSelection();
-      if (!sel || !String(sel).trim()) return false;
-      if (TOUCH_ONLY) sel.removeAllRanges();
+      if (!rmTextSelected()) return false;
+      window.getSelection().removeAllRanges();
       return true;
+    }
+
+    function rmTextSelected() {
+      const sel = window.getSelection && window.getSelection();
+      return !!(sel && String(sel).trim());
     }
 
     function rmSetEdgeHint(side) {
@@ -836,7 +1070,10 @@
         if (node.nodeType !== 1) return;
         const tag = node.tagName;
         if (tag === 'SCRIPT' || tag === 'STYLE' || (node.classList && node.classList.contains('rm-sent-break'))) return;
-        if (tag === 'IMG' || tag === 'SVG' || tag === 'HR') {
+        // A code box across vertical text counts by its border, not its text, so centring never
+        // pushes its edge off the page.
+        if (tag === 'IMG' || tag === 'SVG' || tag === 'HR'
+          || (vertical && (tag === 'PRE' || (node.classList && node.classList.contains('rm-code-block'))))) {
           const r = node.getBoundingClientRect();
           if (r.width >= 0.5 && r.height >= 0.5) {
             const c = vertical ? ((r.top + r.bottom) * 0.5) : ((r.left + r.right) * 0.5);
@@ -850,6 +1087,21 @@
             }
           }
           return;
+        }
+        // A Markdown card runs on over pages: each page's piece counts by its border, its text
+        // inside it.
+        if (node.classList && node.classList.contains('rm-mdbox')) {
+          const rs = node.getClientRects();
+          for (let i = 0; i < rs.length; i++) {
+            const r = rs[i];
+            if (r.width < 0.5 || r.height < 0.5) continue;
+            const c = vertical ? ((r.top + r.bottom) * 0.5) : ((r.left + r.right) * 0.5);
+            if (c < (vertical ? vr.top : vr.left) - 2 || c > (vertical ? vr.bottom : vr.right) + 2) continue;
+            const b0 = vertical ? r.left : r.top;
+            const b1 = vertical ? r.right : r.bottom;
+            if (b0 < minB) minB = b0;
+            if (b1 > maxB) maxB = b1;
+          }
         }
         const br = node.getBoundingClientRect();
         if (vertical ? (br.bottom < vr.top - 4 || br.top > vr.bottom + 4) : (br.right < vr.left - 4 || br.left > vr.right + 4)) return;
@@ -1004,6 +1256,12 @@
       const resolveAnchor = () => {
         if (opts.atEnd) return null;
         if (opts.targetAnchor && opts.targetAnchor.anchor_v) return opts.targetAnchor;
+        // A sentence jumped to (a card, the reader's search) sits mid-screen in scroll view
+        if (opts.targetText) {
+          const at = rmTextAnchor(opts.targetText, opts.targetNth || 0);
+          if (at) at.center = true;
+          return at;
+        }
         if (opts.restoreExactPos && opts.restoreExactPos.anchor && opts.restoreExactPos.anchor.anchor_v) return opts.restoreExactPos.anchor;
         if (opts.restorePos && rmState.work && rmState.work.anchor_v) return rmState.work;
         return null;
@@ -1021,6 +1279,8 @@
         };
         if (rmHtmlPart(part)) {
           const doc = rmParseSafeDoc(part.html || '');
+          if (rmAutoTcyWanted(part)) rmAutoTcy(doc.body);
+          rmIndentSpaces(doc.body);
           const spineEls = [...doc.body.querySelectorAll(':scope > section.rm-epub-spine')]
             .filter(sec => (sec.textContent || '').trim() || sec.querySelector('img, svg, hr, table'));
           rmState.sections = spineEls.length ? spineEls.map(sec => sec.innerHTML) : [doc.body.innerHTML];
@@ -1062,6 +1322,7 @@
         }
         rmState.sections = [''];
         const finishPaginatedLines = () => {
+          if (rmAutoTcyWanted(part)) rmAutoTcy(root);
           rmSyncFuriganaAria();
           rmBuildPartCharIndex(root);
           rmBindStageInteractions();
@@ -1104,6 +1365,8 @@
 
       const root = document.getElementById('rm-epub-root');
       const finish = () => {
+        if (rmAutoTcyWanted(part)) rmAutoTcy(root);
+        if (rmHtmlPart(part)) rmIndentSpaces(root);
         {
           const vert = rmState.dir === 'vertical';
           const nav = document.createElement('div');
@@ -1169,4 +1432,169 @@
         }
         rmRenderChunked(root, lines, ln => `<p class="rm-db-line">${ln.html || ''}</p>`, finish);
       }
+    }
+
+    // A chapter reads as a script: each sentence with its ▶ before it, which plays on to
+    // the chapter's end, and before the ▶ its time in the audio when 文の時刻表示 is on (off at first,
+    // first in the line as a subtitle's time is),
+    // copy audio at its end and ＊ where the speech model wrote it; the player docks
+    // under the text. Sections of 200 sentences, as a script's, keep a long chapter quick to lay out.
+    const RM_AUDIO_SECTION = 200;
+    function rmPrepareAudioPart(part) {
+      if (!part || part.media !== 'audio') return;
+      const ui = html => html.replace('<button ', '<button data-rm-ui="1" ');
+      const lineHtml = r => {
+        const play = typeof audioButton === 'function' ? ui(audioButton(r, false, null, { chapter: r.chapter_no })) : '';
+        const copy = typeof audioCopyButton === 'function' ? audioCopyButton(r, 'icon-btn') : '';
+        const own = typeof ownMarkHTML === 'function' ? ui(ownMarkHTML(r)) : '';
+        const ts = r.time ? `<span class="rm-sub-ts">${esc(r.time)}</span>` : '';
+        return `<div class="episode-line audiobook-line" data-rowid="${r.rowid}">${ts}${play}<span class="main-sentence">${own}${r.html || ''}</span>${copy ? `<div class="actions-box" data-rm-ui="1">${copy}</div>` : ''}</div>`;
+      };
+      const lines = part.lines || [];
+      const spines = [];
+      for (let i = 0; i < lines.length; i += RM_AUDIO_SECTION) {
+        spines.push(`<section class="rm-epub-spine rm-audio-section" data-member="sec-${spines.length}">${lines.slice(i, i + RM_AUDIO_SECTION).map(lineHtml).join('')}</section>`);
+      }
+      part.html = spines.join('\n');
+    }
+    function rmAudioHeard(part) {
+      return !!part && part.media === 'audio' && (part.lines || []).some(r => r.audio);
+    }
+    function rmAudioPlayingBook(part) {
+      return typeof pagePlayer !== 'undefined' && pagePlayer && pagePlayer.state !== 'closed'
+        && !!part && pagePlayer.file?.file === part.book;
+    }
+    // The top bar's ▶: a sub-profile's own (rmUpdateExtraActions); an audiobook's plays from where the
+    // player already is in the book, else from the first sentence on the screen, on through every chapter
+    // to the book's end, and on into the next volume, the reader turning to each chapter as it comes
+    function rmFillExtraActions(part) {
+      const slot = document.getElementById('rm-extra-actions');
+      if (part && part.media === 'audio') {
+        const first = rmAudioHeard(part) ? part.lines.find(r => r.audio) : null;
+        if (slot) slot.innerHTML = first && typeof audioButton === 'function' ? audioButton(first, false, null, null)
+          .replace('class="icon-btn audio-play"', 'class="sq-btn audio-play rm-topbar-play" data-audio-then="volume"')
+          .replace(/aria-label="[^"]*"/, `aria-label="${esc(t('player_book'))}" title="${esc(t('player_book'))}"`) : '';
+      } else if (typeof rmUpdateExtraActions === 'function') rmUpdateExtraActions(part);
+      else if (slot) slot.innerHTML = '';
+      if (typeof audioMarkTopPlay === 'function') audioMarkTopPlay();
+    }
+    // The first line on the screen with its own ▶, where the top ▶ starts while the player is elsewhere
+    function rmFirstPlayableOnScreen() {
+      const sc = rmScrollerEl(), root = document.getElementById('rm-epub-root');
+      if (!sc || !root) return null;
+      const vr = sc.getBoundingClientRect(), vertical = rmState.dir === 'vertical', paginated = rmState.layout === 'paginated';
+      const topPad = (!paginated && !vertical) ? rmAnchorTopPad() : 2;
+      for (const btn of root.querySelectorAll('.audiobook-line .audio-play[data-audio-row], .custom-line .audio-play[data-audio-row]')) {
+        const line = btn.closest('.audiobook-line, .custom-line');
+        if (rmRectInViewport(line.getBoundingClientRect(), vr, vertical, paginated, topPad)) return btn.dataset.audioRow;
+      }
+      return null;
+    }
+    // Another chapter stops the one playing: its lines are no longer on the screen to follow. The
+    // whole book's turning to its next chapter is no such change (rmState.audioTurning).
+    function rmAudioPartWillChange(nextItem) {
+      const part = rmState.part;
+      if (rmState.audioTurning || !part || part.media !== 'audio' || !nextItem || nextItem.file === part.file) return;
+      if (rmAudioPlayingBook(part)) pagePlayer.close();
+    }
+    // A sentence of another chapter of the book playing: the reader turns to that chapter while the
+    // player follows, or while the sentence before it was on the screen. True while it turns.
+    function rmAudioTurnTo(go) {
+      const row = typeof pagePlayer !== 'undefined' && pagePlayer ? pagePlayer.row : null;
+      const book = row && pagePlayer.file?.file;
+      if (!book) return false;
+      const index = rmState.files.findIndex(f => f.book === book && f.file === book + String.fromCharCode(92) + row.section);
+      if (index < 0 || index === rmState.partIndex) return false;
+      if (!go || rmState.audioTurning) return !!rmState.audioTurning;
+      rmState.audioTurning = true;
+      rmLoadPart(index, {}).finally(() => {
+        rmState.audioTurning = false;
+        const now = pagePlayer.row;
+        if (now && pagePlayer.state !== 'closed') rmAudioFollowRow(now.rowid, true);
+      });
+      return true;
+    }
+    // The top bar's ▶ at the end of a volume: the next volume's first chapter, played on
+    function rmAudioBookEnded(file) {
+      if (!isReadingModeOpen() || !rmState.files) return;
+      let index = -1;
+      for (let i = rmState.files.length - 1; i >= 0 && rmState.files[i].book !== file; i--) index = i;
+      if (index < 0 || !rmState.files.some(f => f.book === file)) return;
+      rmState.audioTurning = true;
+      rmLoadPart(index, {}).then(() => {
+        document.querySelector('#rm-extra-actions .rm-topbar-play')?.click();
+      }).finally(() => { rmState.audioTurning = false; });
+    }
+    // Follow the sentence playing: marked, and scrolled to the middle while the player follows; with
+    // follow off, a sentence that runs off the screen while the one before it was on screen turns the
+    // page, as a reader following along would scroll
+    let rmAudioLastLine = null;
+    function rmAudioLineShown(el, area) {
+      if (!el || !el.isConnected || !area) return false;
+      const r = el.getBoundingClientRect();
+      return r.height > 0 && r.top >= area.top - 2 && r.bottom <= area.bottom + 2;
+    }
+    function rmAudioFollowRow(rowid, shouldFollow, setScrollGuard) {
+      const dlg = document.getElementById('reading-mode');
+      if (!dlg || dlg.hidden) return null;
+      const line = dlg.querySelector(`.audiobook-line[data-rowid="${CSS.escape(String(rowid))}"]`);
+      const prev = rmAudioLastLine;
+      const sc = rmScrollerEl();
+      const area = sc && sc.getBoundingClientRect();
+      if (!line) {
+        if (!rmAudioTurnTo(shouldFollow || rmAudioLineShown(prev, area))) rmAudioLastLine = null;
+        return null;
+      }
+      rmAudioLastLine = line;
+      line.classList.add('audio-playing');
+      const turn = !shouldFollow && prev && prev !== line && rmAudioLineShown(prev, area);
+      if (!shouldFollow && !turn) return line;
+      if (turn && rmAudioLineShown(line, area)) return line;
+      const smooth = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
+      // Across the page in horizontal text, by bands (core.js audioFollowScroll); vertical text keeps the middle
+      if (shouldFollow && sc && rmState.dir !== 'vertical') {
+        if (audioFollowNeeds(line, sc) === null) return line;
+        if (typeof setScrollGuard === 'function') setScrollGuard();
+        audioFollowScroll(line, sc, smooth);
+        return line;
+      }
+      if (typeof setScrollGuard === 'function') setScrollGuard();
+      if (shouldFollow || !sc) line.scrollIntoView({ block: 'center', behavior: smooth });
+      else {
+        const pad = parseFloat(getComputedStyle(line).lineHeight) || 24;
+        sc.scrollBy({ top: line.getBoundingClientRect().top - area.top - pad, behavior: smooth });
+      }
+      return line;
+    }
+    // ← and → step the audio a sentence back or on, Space plays and pauses; with
+    // nothing of this book playing, → starts at the first sentence from the top of the screen down.
+    // A book without its audio keeps the reader's own keys.
+    function rmAudioKey(e) {
+      const part = rmState.part;
+      if (!rmAudioHeard(part) || typeof pagePlayer === 'undefined' || !pagePlayer) return false;
+      // A and D are ← and → here too, as they are for the pages
+      const key = { a: 'ArrowLeft', A: 'ArrowLeft', d: 'ArrowRight', D: 'ArrowRight' }[e.key] || e.key;
+      if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== ' ') return false;
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
+      const onThis = rmAudioPlayingBook(part);
+      if (e.key === ' ') {
+        if (!onThis || !['playing', 'loading', 'paused'].includes(pagePlayer.state)) return false;
+        if (!e.repeat) pagePlayer.toggle();
+        return true;
+      }
+      if (e.repeat) return true;
+      const forward = key === 'ArrowRight';
+      if (onThis) {
+        if (typeof audioFollowOn === 'function') audioFollowOn();
+        if (forward) pagePlayer.next(undefined, true, true);
+        else pagePlayer.previous();
+        return true;
+      }
+      if (!forward) return true;
+      const sc = rmScrollerEl();
+      const area = sc && sc.getBoundingClientRect();
+      const btns = [...document.querySelectorAll('#rm-epub-root .audiobook-line .audio-play[data-audio-row]')];
+      const btn = btns.find(b => { const r = b.getBoundingClientRect(); return area && r.height > 0 && r.top >= area.top; });
+      if (btn) btn.click();
+      return true;
     }

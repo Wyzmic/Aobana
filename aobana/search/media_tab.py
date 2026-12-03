@@ -4,7 +4,7 @@ import re
 import sqlite3
 import threading
 from aobana import paths
-from aobana.utils import media_connections
+from aobana.utils import media_connections, MEDIA_TABLES
 from aobana.search.result_cache import (
     db_fingerprint,
 )
@@ -38,7 +38,7 @@ def get_media_library(dbs, db_epub=None, db_manga=None):
         return _compute_media_library(dbs, key=key)
 
 
-MEDIA_SECONDS_PER_GB = 3.2
+MEDIA_SECONDS_PER_GB = 0.1
 _MEDIA_COMPUTE = {"started": None, "expected": None}
 
 
@@ -124,9 +124,8 @@ def warm_media_library():
     conns = {}
     try:
         on = paths.media_state()
-        for media, (path, kind) in {"subs": (paths.subs_db(), "subs"), "epub": (paths.epub_db(), "books"), "manga": (paths.manga_db(), "manga"), "custom": (paths.custom_db(), "custom")}.items():
-            conns[media] = (sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
-                            if on[kind] and os.path.exists(path) else None)
+        for media, (path, kind) in {"subs": (paths.subs_db(), "subs"), "epub": (paths.epub_db(), "books"), "manga": (paths.manga_db(), "manga"), "custom": (paths.custom_db(), "custom"), "audio": (paths.audio_db(), "audio")}.items():
+            conns[media] = paths.open_index(path, MEDIA_TABLES[media], check_same_thread=False) if on[kind] else None
         with _BACKGROUND_READERS_LOCK:
             _BACKGROUND_READERS.update(c for c in conns.values() if c is not None)
         get_media_library(conns)
@@ -229,6 +228,10 @@ def _count_media_library(dbs, db_epub=None, db_manga=None):
                 it["lines"] += lines.get(sid, 0)
         except sqlite3.Error:
             raise
+    if dbs.get('audio') is not None:
+        # An audiobook title: its volumes and their sentences
+        for title, volumes, lines in dbs['audio'].execute("SELECT title, COUNT(*), SUM(lines) FROM sources GROUP BY title"):
+            items[('audio', title)] = {'media': 'audio', 'folder': title, 'author': '', 'episodes': volumes, 'lines': lines or 0}
     if dbs.get('custom') is not None:
         from aobana.search.custom import all_sources, lone_file
         sources = None
@@ -339,11 +342,12 @@ def _build_inner_names(dbs):
     from aobana.search import titles
     out = []
     progress = _INNER_PROGRESS
-    subs, epub, manga, custom = dbs.get("subs"), dbs.get("epub"), dbs.get("manga"), dbs.get("custom")
+    subs, epub, manga, audio, custom = dbs.get("subs"), dbs.get("epub"), dbs.get("manga"), dbs.get("audio"), dbs.get("custom")
     progress["total"] = (
         (subs.execute("SELECT COUNT(*) FROM sources").fetchone()[0] * INNER_SUBS_WEIGHT if subs is not None else 0)
         + (epub.execute("SELECT COUNT(*) FROM chapters").fetchone()[0] if epub is not None and has_chapters(epub) else 0)
         + (manga.execute("SELECT COUNT(*) FROM sources").fetchone()[0] if manga is not None else 0)
+        + (audio.execute("SELECT COUNT(*) FROM sources").fetchone()[0] if audio is not None else 0)
         + (custom.execute("SELECT COUNT(*) FROM sources").fetchone()[0] if custom is not None else 0))
 
     def add(kind, media, work, name, trail, **link):
@@ -382,6 +386,10 @@ def _build_inner_names(dbs):
         for series, volume in manga.execute("SELECT title, volume FROM sources ORDER BY relpath"):
             file = f"{series}\\{volume}"
             add("file", "manga", series, titles.format_manga_title(file), [], file=file)
+    if dbs.get("audio") is not None:
+        for title, volume in dbs["audio"].execute("SELECT title, volume FROM sources ORDER BY relpath"):
+            file = f"{title}\\{volume}"
+            add("file", "audio", title, titles.format_audiobook_title(file), [], file=file)
     if custom is not None:
         from aobana.search.custom import all_sources, lone_file_map
         metadata, sources = all_sources(custom)
@@ -443,4 +451,5 @@ def media_page(items, media="all", needle="", offset=0, limit=0, folder=None, so
             "shows": sum(1 for it in items if it["media"] == "subs"),
             "books": sum(1 for it in items if it["media"] == "epub"),
             "manga": sum(1 for it in items if it["media"] == "manga"),
-            "custom": sum(1 for it in items if it["media"] == "custom")}
+            "custom": sum(1 for it in items if it["media"] == "custom"),
+            "audio": sum(1 for it in items if it["media"] == "audio")}

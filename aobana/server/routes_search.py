@@ -15,6 +15,13 @@ def api_capabilities():
                     "known_words": {"schema": known_words.ENVELOPE, "version": known_words.ENVELOPE_VERSION}})
 
 
+def asked_media(args):
+    value = args.get("media", "all")
+    if args.get("client", "").startswith("reibun-") and value.strip().lower() in ("", "all"):
+        value = ",".join(name for name in server.MEDIA_NAMES if name != "audio")
+    return server.parse_media(value)
+
+
 @app.route("/api/search", methods=["GET"])
 def api_search():
     client_key = server._client_key()
@@ -30,7 +37,7 @@ def api_search():
     limit = request.args.get("limit", 500, type=int)
     offset = request.args.get("offset", 0, type=int)
     file_param = request.args.get("file", "")
-    media = server.parse_media(request.args.get("media", "all"))
+    media = asked_media(request.args)
     seed = request.args.get("seed", type=int)
     learn = server._learn_param()
     if learn is None:
@@ -104,7 +111,7 @@ def api_search_counts():
     q = server.fold_compat(server.normalize_query(request.args.get("q", "")))
     sort = server.parse_sort(request.args.get("sort", "recommended"))
     seed = request.args.get("seed", type=int)
-    media = server.parse_media(request.args.get("media", "all"))
+    media = asked_media(request.args)
     exact = request.args.get("exact") == "on"
     ruby_only = request.args.get("ruby_only") == "on"
     if request.args.get("learn") == "only":
@@ -154,7 +161,7 @@ def api_search_progress():
     q = server.fold_compat(server.normalize_query(request.args.get("q", "")))
     sort = server.parse_sort(request.args.get("sort", "recommended"))
     seed = request.args.get("seed", type=int)
-    media = server.parse_media(request.args.get("media", "all"))
+    media = asked_media(request.args)
     exact = request.args.get("exact") == "on"
     ruby_only = request.args.get("ruby_only") == "on"
     folders = tuple(sorted(f for f in request.args.getlist("folder") if f))

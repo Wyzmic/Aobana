@@ -38,8 +38,8 @@ RESULT_CACHE_ENABLED = True
 RESULT_CACHE_MAX_ROWS = 4_000_000
 _RESULT_CACHE = OrderedDict()
 _RESULT_CACHE_LOCK = threading.Lock()
-_MEDIA_CODES = {"subs": 0, "epub": 1, "manga": 2, "custom": 3}
-_MEDIA_NAMES = ("subs", "epub", "manga", "custom")
+_MEDIA_CODES = {"subs": 0, "epub": 1, "manga": 2, "custom": 3, "audio": 4}
+_MEDIA_NAMES = ("subs", "epub", "manga", "custom", "audio")
 _FOLDER_KEY_PREFIXES = tuple(f"{m}::" for m in _MEDIA_NAMES)
 
 
@@ -102,6 +102,20 @@ def _result_cache_key(q, sort, seed, media, exact, folder, file, targets, ruby_o
     # order saved under an older rule is never served
     if learn:
         key += ('learn', learn, 'groups-typed')
+    # The audiobooks' sentences the speech model wrote, left out while Settings says so
+    if any(kind == 'audio' for _, _, kind in targets):
+        from aobana.search.audiobook import own_words_out
+        if own_words_out():
+            key += ('own-words-out',)
+    # ♪ narrows the audiobooks' sentences; the books whose audio is there now are part of the search
+    if any(kind == 'audio' for _, _, kind in targets):
+        from aobana.search.custom import audio_only
+        if audio_only():
+            key += ('audio-only',)
+            for _, conn, kind in targets:
+                if kind == 'audio' and conn is not None:
+                    from aobana.search.audiobook import heard_now
+                    key += (tuple(heard_now(conn)[0]),)
     return key
 
 
@@ -142,18 +156,18 @@ _LEAN_LINE, _LEAN_ROWID, _LEAN_MEDIA, _LEAN_FOLDER, _LEAN_SCORE, _LEAN_CHARS = r
 
 
 def _result_entry(valid_results):
-    names, folder_counts = {}, {}
-    for r in valid_results:
-        f = (r[_LEAN_MEDIA], r[_LEAN_FOLDER])
-        names.setdefault(f, len(names))
-        folder_counts[f] = folder_counts.get(f, 0) + 1
+    from collections import Counter
+    from operator import itemgetter
+    keys = list(map(itemgetter(_LEAN_MEDIA, _LEAN_FOLDER), valid_results))
+    folder_counts = dict(Counter(keys))
+    names = {k: i for i, k in enumerate(folder_counts)}
     return {
-        "media": array("b", (_MEDIA_CODES[r[_LEAN_MEDIA]] for r in valid_results)),
-        "fidx": array("i", (names[(r[_LEAN_MEDIA], r[_LEAN_FOLDER])] for r in valid_results)),
+        "media": array("b", map(_MEDIA_CODES.__getitem__, map(itemgetter(_LEAN_MEDIA), valid_results))),
+        "fidx": array("i", map(names.__getitem__, keys)),
         "folders": list(names),
-        "rowid": array("q", (r[_LEAN_ROWID] for r in valid_results)),
-        "score": array("d", (r[_LEAN_SCORE] for r in valid_results)),
-        "char_count": array("q", (r[_LEAN_CHARS] for r in valid_results)),
+        "rowid": array("q", map(itemgetter(_LEAN_ROWID), valid_results)),
+        "score": array("d", map(itemgetter(_LEAN_SCORE), valid_results)),
+        "char_count": array("q", map(itemgetter(_LEAN_CHARS), valid_results)),
         "folder_counts": folder_counts,
     }
 

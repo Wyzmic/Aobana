@@ -22,7 +22,8 @@ if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 
 SUB_EXTS = MEDIA_EXTS["subs"]
-VERSION = 14
+VERSION = 15
+SHAPE_ONLY_FROM = 14
 BOOK_VERSION = 13
 CUSTOM_VERSION = 2
 CUSTOM_WALL_CHARS = 1200
@@ -171,6 +172,16 @@ def _counts(lines):
     return len(lines), c["ja"], c["zh"], c["mix"], c["en"]
 
 
+def _audiobook_shape(path):
+    if not path.lower().endswith(".srt"):
+        return False
+    from aobana.indexing import audiobook_input
+    try:
+        return audiobook_input.kind(audiobook_input.read_subtitle(path)) == audiobook_input.AUDIOBOOK
+    except (OSError, ValueError):
+        return False
+
+
 def stored_text_sha(clean_texts):
     h = hashlib.sha256()
     for text in clean_texts:
@@ -204,6 +215,8 @@ def _measure_sub(job):
     details["text_sha"] = stored_text_sha(fold_compat(c) for c in cleaned)
     from aobana.indexing.duplicate_rules import has_author_furigana
     details["author_furigana"] = has_author_furigana(lines)
+    if _audiobook_shape(path):
+        details["audiobook"] = True
     return relpath, {"sha": sha, "n": n, "ja": ja, "zh": zh, "mix": mix, "en": en, "utf8": utf8,
                      "keys": _pack(line_keys(cleaned, SUB_KEY_CHARS)), "distinct": 0, "details": details,
                      "title": "", "author": ""}, None
@@ -360,6 +373,45 @@ def _walk(root, media, progress=None, duplicates=None):
     return out
 
 
+def _shape_only(conn, files, progress=None):
+    stat = {name: (size, mtime) for _, name, _, size, mtime in files}
+    where = {name: path for _, name, path, _, _ in files}
+    old, unread = {}, []
+    for name, size, mtime, error, details in conn.execute(
+            "SELECT relpath, size, mtime, error, details FROM files WHERE media = 'subs' AND version = ?",
+            (SHAPE_ONLY_FROM,)):
+        if stat.get(name) != (size, mtime):
+            continue
+        if error:
+            unread.append(name)
+        else:
+            old[name] = details
+    conn.executemany("UPDATE files SET version = ? WHERE media = 'subs' AND relpath = ? AND version = ?",
+                     [(VERSION, name, SHAPE_ONLY_FROM) for name in unread])
+    conn.commit()
+    if not old:
+        return
+    if progress:
+        progress.begin('reading', len(old), stage='subs', cached=len(files) - len(old), files=len(files))
+    last = time.monotonic()
+    for i, name in enumerate(old, 1):
+        if stop_requested():
+            break
+        if progress:
+            progress.tick(i, current=name)
+        shaped = _audiobook_shape(where[name])
+        details = json.loads(old[name] or "{}")
+        details.pop("audiobook", None)
+        if shaped:
+            details["audiobook"] = True
+        conn.execute("UPDATE files SET version = ?, details = ? WHERE media = 'subs' AND relpath = ? AND version = ?",
+                     (VERSION, json.dumps(details), name, SHAPE_ONLY_FROM))
+        if time.monotonic() - last > 2:
+            conn.commit()
+            last = time.monotonic()
+    conn.commit()
+
+
 def _measure(conn, media, root, files, workers, skip=(), progress=None):
     version = CUSTOM_VERSION if media == 'custom' else BOOK_VERSION if media == 'epub' else VERSION
     conn.execute('CREATE TABLE IF NOT EXISTS root_inputs (media TEXT PRIMARY KEY, roots TEXT)')
@@ -376,6 +428,8 @@ def _measure(conn, media, root, files, workers, skip=(), progress=None):
         )
         conn.execute("UPDATE files SET version = 10 WHERE media = 'epub' AND version = 9 AND n > 0")
         conn.commit()
+    if media == "subs":
+        _shape_only(conn, files, progress)
     cached = {r[0]: r for r in conn.execute(
         "SELECT relpath, size, mtime, version FROM files WHERE media = ?", (media,))}
     todo = [(p, name) for _, name, p, size, mtime in files
@@ -741,6 +795,8 @@ def _run_checked(only,progress):
             if len(paths.root_list(root)) > 1:
                 items[-1]['root'] = file_roots[name]
         flagged = set()
+        from aobana.indexing import audiobook_move
+        kept_as_shows = audiobook_move.kept_as_shows() if media == 'subs' else set()
         progress.begin('language',len(rows))
         for position,name in enumerate(sorted(rows),1):
             progress.tick(position,current=name)
@@ -753,6 +809,8 @@ def _run_checked(only,progress):
                 continue
             if media == 'subs' and r.get('details',{}).get('encoding') in ('cp932','utf-16'):
                 add(name,'encoding',**({} if os.access(file_paths[name],os.W_OK) else {'read_only':True}))
+            if media == 'subs' and r.get('details', {}).get('audiobook') and name_key(name) not in kept_as_shows:
+                add(name, 'audiobook')
         left = {n: r for n, r in rows.items() if n not in flagged}
         progress.begin('duplicates')
         dups, dups_key = cached_duplicates(conn, media, left, disk, lambda: sub_duplicates(left, disk, progress)
@@ -910,11 +968,14 @@ def _run_checked(only,progress):
             if attempt == 59:
                 raise
             time.sleep(0.5)
+    progress.closed.set()
+    progress.thread.join()
     emit("summary", f"ANALYSIS_DONE {json.dumps(summary, ensure_ascii=False)}", summary=summary)
     return report
 
 
-DB_BYTES_PER_CHAR = {"subs": 33.491, "epub": 25.2075, "manga": 28.9054, "custom": 31.5327}
+DB_BYTES_PER_CHAR = {"subs": 33.491, "epub": 25.2075, "manga": 28.9054, "custom": 31.5327,
+                     "audio": 26.695}
 # 12 workers; line_lengths and ruby_lexicon scale for fewer workers, others are serial.
 TABLE_COST_WORKERS = 12
 TABLE_COST_PER_ROW = {
@@ -926,7 +987,9 @@ TABLE_COST_PER_ROW = {
               'kanji': (15.99744, 0.00000340153)},
 }
 TABLE_COST_PER_ROW['custom'] = dict(TABLE_COST_PER_ROW['manga'])
-for _media, _seconds in (('subs', 0.00000500), ('epub', 0.00000763), ('manga', 0.00000108), ('custom', 0.00000380)):
+TABLE_COST_PER_ROW['audio'] = {k: v for k, v in TABLE_COST_PER_ROW['subs'].items() if k != 'source_ranges'}
+for _media, _seconds in (('subs', 0.00000500), ('epub', 0.00000763), ('manga', 0.00000108), ('custom', 0.00000380),
+                         ('audio', 0.00000500)):
     TABLE_COST_PER_ROW[_media]['repeats'] = (0.125, _seconds)
 REPEATS_POOL_PER_ROW = {'subs': 15.0 / 53_622_566, 'epub': 152.4 / 136_963_885}
 
@@ -940,19 +1003,21 @@ def _repeats_seconds(media, rows, workers):
     if pooled is None:
         return rows * one / workers
     return rows * pooled * max(1, TABLE_COST_WORKERS / workers)
-PARALLEL_EFFICIENCY = {"subs": 0.9, "epub": 0.89, "manga": 0.89, "custom": 0.89}
-SAMPLE = {"subs": 40, "epub": 40, "manga": 40, "custom": 400}
-SCALE_BY_BYTES = {"custom"}
+PARALLEL_EFFICIENCY = {"subs": 0.9, "epub": 0.89, "manga": 0.89, "custom": 0.89, "audio": 0.8}
+SAMPLE = {"subs": 40, "epub": 40, "manga": 40, "custom": 400, "audio": 12}
+SCAN_SECONDS_PER_HOUR = 2.4
+SCALE_BY_BYTES = {"custom", "audio"}
 WRITE_SECONDS_PER_ROW = {"custom": 0.00031}
 ESTIMATE_MEDIA = {"subs": (lambda: paths.roots_value('subs'), paths.subs_db, "subtitles", "subs"),
                   "epub": (lambda: paths.roots_value('epub'), paths.epub_db, "epubs", "books"),
                   "manga": (lambda: paths.roots_value('manga'), paths.manga_db, "manga", "manga"),
-                  "custom": (lambda: paths.roots_value('custom'), paths.custom_db, "custom", "custom")}
+                  "custom": (lambda: paths.roots_value('custom'), paths.custom_db, "custom", "custom"),
+                  "audio": (lambda: paths.roots_value('audio'), paths.audio_db, "audio", "audio")}
 WARN_TOTAL_BYTES = 10 * 1024 ** 3
 
 
 def _sample_job(job):
-    media, path, relpath = job
+    media, path, relpath, *book = job
     if media == "subs":
         from aobana.indexing import indexer
         indexer.get_tokenizer()
@@ -962,18 +1027,35 @@ def _sample_job(job):
     elif media == "custom":
         from aobana.indexing import custom_indexer
         custom_indexer.get_tokenizer()
+    elif media == "audio":
+        from aobana.indexing import audiobook_indexer
+        audiobook_indexer.get_tokenizer()
     else:
         from aobana.indexing import epub_indexer
         epub_indexer.get_tokenizer()
     t = time.perf_counter()
     try:
-        c, r = _sample_one(media, path, relpath)
+        c, r, *heard = _sample_one(media, path, relpath, *book)
     except Exception:
-        c = r = 0
-    return c, r, time.perf_counter() - t
+        c, r, heard = 0, 0, ()
+    return c, r, time.perf_counter() - t, heard[0] if heard else 0
 
 
-def _sample_one(media, path, relpath):
+def _sample_one(media, path, relpath, book=None):
+    if media == "audio":
+        # The indexer's own preparation of one book and its loudness: the voice pass and the
+        # measure read the audio with ffmpeg, the costliest part of a book
+        from aobana.indexing import audiobook_indexer, audiobook_input
+        kind, _, _, payload = audiobook_indexer._prepare(dict(book, state=None))
+        if kind != "rows":
+            return 0, 0, 0
+        facts, _, rows = payload
+        ffmpeg = paths.ffmpeg_path()
+        if facts['audio'] and ffmpeg:
+            spans = [(r[1], r[2]) for r in rows] if facts['audio_fits'] != 0 else None
+            audiobook_input.loudness(book['audio'], facts['seconds'], ffmpeg, spans)
+        scanned = (facts['seconds'] or 0) if facts['audio'] and facts['audio_fits'] != 0 and rows else 0
+        return sum(len(r[4]) for r in rows), len(rows), scanned
     if media == "subs":
         from aobana.indexing import indexer
         rows = indexer.index_rows(indexer.kept_lines(path, relpath), relpath)
@@ -1031,28 +1113,47 @@ def _estimate_key(media, new, workers, reread=()):
     return h.hexdigest()
 
 
-def _sample_files(media, files, workers, rng):
+def _audio_books(known, excluded):
+    from aobana.indexing import audiobook_indexer as books
+    jobs, _ = books.jobs_of(paths.media_roots("audio"), paths.audio_media_roots())
+    rows, by_name = [], {}
+    for job in jobs:
+        if job['key'] in excluded:
+            continue
+        stats = [books.audio_stat(p) for p in job['subtitles']]
+        name = next((r for r in job['relpaths'] if name_key(r) in known), job['relpaths'][0])
+        stamp = repr((stats, job['audio_rel'], books.audio_stat(job['audio']) if job['audio'] else None))
+        rows.append((name, name, job['subtitles'][0], sum(size or 0 for size, _ in stats), stamp))
+        title = job['names'][0] if job.get('names') else books.job_names(job, name)[0]
+        by_name[name_key(name)] = (job, title)
+    return rows, by_name
+
+
+def _sample_files(media, files, workers, rng, books=None):
     by_ext = defaultdict(list)
     for f in files:
         by_ext[os.path.splitext(f[0])[1].lower()].append(f)
-    chars = rows = serial = 0.0
+    chars = rows = serial = heard = 0.0
     sampled = {}
     for ext, group in sorted(by_ext.items()):
         sample = rng.sample(group, min(len(group), SAMPLE[media]))
-        s_chars = s_rows = busy = 0.0
-        for c, r, secs in parallel_map(_sample_job, [(media, p, name) for p, name, _ in sample],
-                                       min(workers, len(sample))):
+        s_chars = s_rows = busy = s_heard = 0.0
+        jobs = [(media, p, name) + ((books[name_key(name)][0],) if books else ()) for p, name, _ in sample]
+        for c, r, secs, a in parallel_map(_sample_job, jobs,
+                                          min(workers, len(sample))):
             busy += secs
             s_chars += c
             s_rows += r
+            s_heard += a
         scale = len(group) / max(1, len(sample))
         if media in SCALE_BY_BYTES:
             scale = sum(f[2] for f in group) / max(1, sum(f[2] for f in sample))
         chars += s_chars * scale
         rows += s_rows * scale
         serial += busy * scale
+        heard += s_heard * scale
         sampled[ext] = len(sample)
-    return chars, rows, serial, sampled
+    return chars, rows, serial, sampled, heard
 
 
 def estimate(only=None):
@@ -1068,10 +1169,12 @@ def estimate(only=None):
         size_now = os.path.getsize(db) if os.path.isfile(db) else 0
         m = {"db_now": size_now, "new_files": 0, "new_bytes": 0, "db_add": 0, "rows_add": 0, "seconds": 0}
         out["media"][media] = m
-        if (only and media != only) or not root or any(not os.path.isdir(folder) for folder in paths.root_list(root)) or not paths.media_enabled(switch):
+        folders = paths.root_list(root) + (paths.audio_media_roots() if media == "audio" else [])
+        if (only and media != only) or not root or any(not os.path.isdir(folder) for folder in folders) or not paths.media_enabled(switch):
             continue
         indexed = set()
         stale = set()
+        waiting = {}
         title_rows, title_of = {}, {}
         excluded = {name_key(r['name']) for r in filtered_rows(paths.filtered_list()) if r['media'] == media}
         if os.path.isfile(db):
@@ -1099,6 +1202,12 @@ def estimate(only=None):
                         trim, on = paths.custom_trim(), paths.custom_ruby()
                         stale |= {name_key(r[1]) for r in src_rows
                                   if trim_outdated(r[3], r[4], trim) or ruby_outdated(r[3], r[5], on)}
+                    if media == "audio" and {"audio", "audio_fits", "seconds", "lines"} <= cols:
+                        # The books a run finds the silence of without reading them again
+                        found = c.execute("SELECT 1 FROM sqlite_master WHERE name = 'audio_silences'").fetchone()
+                        waiting = {name_key(r[0]): r[1] or 0 for r in c.execute(
+                            "SELECT relpath, seconds FROM sources WHERE audio IS NOT NULL AND COALESCE(audio_fits, 1) != 0"
+                            " AND lines > 0" + (" AND id NOT IN (SELECT source_id FROM audio_silences)" if found else ""))}
                     from aobana.utils import missing_tables, held_removals
                     m['tables'] = missing_tables(c, media)
                     if m['tables']:
@@ -1111,7 +1220,11 @@ def estimate(only=None):
                         title_of = {name_key(r[1]): of_source[r[0]] for r in src_rows if r[0] in of_source}
             except sqlite3.Error:
                 pass
-        inventory = list(_walk(root, media))
+        books = None
+        if media == "audio":
+            inventory, books = _audio_books(indexed, excluded)
+        else:
+            inventory = list(_walk(root, media))
         present = {name_key(name) for _, name, _, _, _ in inventory} - excluded
         from aobana.utils import held_removals
         removals, _ = held_removals(len(indexed), indexed-present, excluded, False)
@@ -1137,35 +1250,46 @@ def estimate(only=None):
                         if name_key(name) in stale and name_key(name) not in excluded]
         reread = [(p, name, size) for p, name, size, _ in stale_walked]
         m["reread_files"] = len(reread)
+        m["scan_known"] = sum(seconds for name, seconds in waiting.items() if name in present and name not in stale)
         if title_rows:
             names = {name_key(name) for _, name, _ in new + reread} | set(removals)
-            changed = {title_of.get(name) or (media != 'epub' and _result_folder(media, name)) for name in names}
+            changed = {title_of.get(name) or (books[name][1] if books and name in books else
+                       media not in ('epub', 'audio') and _result_folder(media, name)) for name in names}
             m['repeats_rows'] = sum(title_rows.get(t, 0) for t in changed if t)
         if not new and not reread:
             continue
         key = _estimate_key(media, walked, workers, stale_walked)
         kept = cache.get(media)
         if isinstance(kept, dict) and kept.get("key") == key:
-            m.update({k: kept[k] for k in ("db_add", "rows_add", "seconds", "sampled") if k in kept})
+            m.update({k: kept[k] for k in ("db_add", "rows_add", "seconds", "sampled", "scan_audio") if k in kept})
             if removal_seconds is not None:
                 m['seconds'] += int(removal_seconds)
             m["kept"] = True
             continue
         rng = random.Random(0)
-        chars, rows, serial, m["sampled"] = _sample_files(media, new, workers, rng)
-        _, reread_rows, reread_serial, _ = _sample_files(media, reread, workers, rng)
+        chars, rows, serial, m["sampled"], heard = _sample_files(media, new, workers, rng, books)
+        _, reread_rows, reread_serial, _, reread_heard = _sample_files(media, reread, workers, rng, books)
+        m["scan_audio"] = int(heard + reread_heard)
         serial += reread_serial
         m["db_add"] = int(chars * DB_BYTES_PER_CHAR[media])
         m["rows_add"] = int(rows)
         m["seconds"] = int(serial / max(1.0, workers * PARALLEL_EFFICIENCY[media])) if workers > 1 else int(serial)
         m["seconds"] += int((rows + reread_rows) * WRITE_SECONDS_PER_ROW.get(media, 0))
-        cache[media] = {"key": key, **{k: m[k] for k in ("db_add", "rows_add", "seconds", "sampled")}}
+        cache[media] = {"key": key, **{k: m[k] for k in ("db_add", "rows_add", "seconds", "sampled", "scan_audio")}}
         if removal_seconds is not None:
             m['seconds'] += int(removal_seconds)
         cache_changed = True
     if cache_changed:
         _save_estimate_cache(cache)
+    # The audiobooks' silence while the Library's switch is on: the books read now and the ones
+    # found before only by their text
+    from aobana.indexing.audiobook_indexer import SCAN_SHARE
+    scan = paths.silence_scan() and paths.ffmpeg_path()
     for media, m in out['media'].items():
+        heard = m.pop('scan_known', 0) + m.get('scan_audio', 0)
+        if scan and heard:
+            m['scan_seconds'] = int(heard / 3600 * SCAN_SECONDS_PER_HOUR / max(1, workers // SCAN_SHARE))
+            m['seconds'] += m['scan_seconds']
         costs = TABLE_COST_PER_ROW.get(media, {})
         missing = m.get('tables', [])
         if any(name not in costs for name in missing):

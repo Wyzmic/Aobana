@@ -63,7 +63,7 @@
       if (cov.running) {
         const part = cov.total ? Math.min(100, 100 * cov.done / cov.total) : 0;
         box.querySelector('.progress > div').style.width = part.toFixed(1) + '%';
-        box.querySelector('.progress-text').textContent = cov.remaining == null ? t('duration_unknown') : fmtEta(cov.remaining);
+        box.querySelector('.progress-text').textContent = cov.remaining == null ? t('duration_unknown') : fmtEta(cov.remaining, 'coverage');
       }
     }
     async function dismissCoverageNotice(id) {
@@ -94,7 +94,7 @@
     }
 
     function setupMode() { return MEDIA_BOOT.setup || store.get('setup_again') === '1'; }
-    const setupState = MEDIA_BOOT.setup ? { subs: true, books: true, manga: false, custom: false } : { ...MEDIA_BOOT.on };
+    const setupState = MEDIA_BOOT.setup ? { subs: true, books: true, manga: false, audio: false, custom: false } : { ...MEDIA_BOOT.on };
     function openSetupStep() {
       const card = document.getElementById('welcome-card');
       card.style.minHeight = card.offsetHeight + 'px';
@@ -152,7 +152,7 @@
       const val = which => (document.querySelector(`#setup-rows input[data-which="${which}"]`) || {}).value || '';
       const btns = document.querySelectorAll('#setup-step .setup-finish');
       btns.forEach(b => b.disabled = true);
-      const res = await apiPost('/api/setup', { media: setupState, subs_dir: val('subs'), books_dir: val('books'), manga_dir: val('manga'), custom_dir: val('custom') })
+      const res = await apiPost('/api/setup', { media: setupState, subs_dir: val('subs'), books_dir: val('books'), manga_dir: val('manga'), custom_dir: val('custom'), audio_dir: val('audio') })
         .catch(() => ({ error: 'network' }));
       btns.forEach(b => b.disabled = false);
       if (res.error) {
@@ -192,7 +192,7 @@
           return;
         }
       }
-      const tables = lib ? [['subs', lib.subs_tables], ['epub', lib.books_tables], ['manga', lib.manga_tables], ['custom', lib.custom_tables]]
+      const tables = lib ? [['subs', lib.subs_tables], ['epub', lib.books_tables], ['manga', lib.manga_tables], ['audio', lib.audio_tables], ['custom', lib.custom_tables]]
         .flatMap(([kind, missing]) => MEDIA_ON[kind] ? (missing || []).filter(m => m === 'repeats' || (m === 'kanji' && kind !== 'custom')) : []) : [];
       if (tables.length && !outdated.length && store.get('tables_told') !== APP_VERSION) {
         store.set('tables_told', APP_VERSION);

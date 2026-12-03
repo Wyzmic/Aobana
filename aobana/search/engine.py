@@ -17,7 +17,7 @@ from aobana.indexing.subtitle_ruby import has_native_ruby
 
 from aobana.utils import (
     KANJI_CHARS, count_rows, fold_compat, fts_query_error, has_line_lengths, has_token_lengths, index_busy,
-    katakana_to_hiragana, media_has, parse_media, token_surfaces,
+    katakana_to_hiragana, media_has, parse_media, read_before_fold, reraise_interrupted, token_surfaces,
 )
 from aobana.search.furigana import (
     bound_auxiliary, calculate_display_length, detect_script, drawn_ruby_re, drop_lexicon,
@@ -80,6 +80,8 @@ def get_db_total(db_subs, db_epub, media='all', db_manga=None):
 
     if media_has(media, 'custom') and dbs.get('custom') is not None:
         total += count_rows(dbs['custom'], 'custom')
+    if media_has(media, 'audio') and dbs.get('audio') is not None:
+        total += count_rows(dbs['audio'], 'audio')
     GLOBAL_DB_TOTALS[key] = total
     return total
 
@@ -103,6 +105,9 @@ def media_query(text: str, m_type) -> str:
         for old, new in CUSTOM_STR_REPLACEMENTS:
             text = text.replace(old, new)
         return text
+    if m_type == 'audio':
+        from aobana.indexing.audiobook_input import tidy
+        return tidy(text) if text else text
     return text.translate(_SUBS_QUERY_FOLD) if text and (m_type or "subs") == "subs" else text
 
 
@@ -225,6 +230,21 @@ def _own_lemma(chunk, words):
     return own[:1] or words
 
 
+def _words_before_fold(text):
+    before = read_before_fold(text)
+    if before is None:
+        return ()
+    with tagger() as (tokenizer_obj, mode):
+        return _own_lemma(before, list(tokenizer_obj.as_written.tokenize(before, mode)))
+
+
+def _query_chunks(q):
+    for chunk in q.split():
+        yield chunk, False
+        if read_before_fold(chunk):
+            yield chunk, True
+
+
 def _learn_target(q):
     with tagger() as (tokenizer_obj, mode):
         words = tokenizer_obj.tokenize(q, mode)
@@ -259,6 +279,10 @@ def _analyze_query_cached(q):
             kana = word.reading_form()
             if kana:
                 hiragana_readings.append(katakana_to_hiragana(kana))
+        for word in _words_before_fold(q):
+            norm = word.normalized_form()
+            if norm != q and norm not in content_bases:
+                content_bases.append(norm)
         readings = hiragana_readings
 
         base_parts = [f'base_forms:{fts_phrase(q)}']
@@ -268,7 +292,9 @@ def _analyze_query_cached(q):
         sql_bases = [f'({"|" .join(base_parts).replace("|", " OR ")})']
         base_groups = [[b] for b in content_bases]
     else:
-        for chunk in q.split():
+        for chunk, old in _query_chunks(q):
+            if not old:
+                at_chunk = len(sql_bases)
             sa_verb_match = re.fullmatch(r'(屯|たむろ)(する|し|して|した|してる|している|してるんだ|します|しません|しよう)', chunk)
             ru_verb_match = re.fullmatch(r'(屯|たむろ)(る|り|れ|ろ|ら|って|った|っ|ってる|っている|ってて|ってた|ってろ|ってない|ってたい)', chunk)
             stem_match = re.fullmatch(r'(屯|たむろ)', chunk)
@@ -298,9 +324,12 @@ def _analyze_query_cached(q):
             chunk_readings = []
             stripped_particles = 0
             kept_at = []
-            with tagger() as (tokenizer_obj, mode):
-                words = tokenizer_obj.tokenize(chunk, mode)
-                words = _own_lemma(chunk, words)
+            if old:
+                words = _words_before_fold(chunk)
+            else:
+                with tagger() as (tokenizer_obj, mode):
+                    words = tokenizer_obj.tokenize(chunk, mode)
+                    words = _own_lemma(chunk, words)
             for at, word in enumerate(words):
                 pos = word.part_of_speech()[0]
                 base = word.normalized_form()
@@ -311,9 +340,10 @@ def _analyze_query_cached(q):
                 
                 kana = word.reading_form()
                 reading = katakana_to_hiragana(kana) if kana else surface
-                
-                readings.append(reading)
-                
+
+                if not old:
+                    readings.append(reading)
+
                 is_symbol = pos == '補助記号' and _is_symbol(pos, surface)
                 if (pos not in ('助動詞', '助詞') and not is_symbol) or script_type in ('hiragana', 'katakana'):
                     content_bases.append(base)
@@ -357,7 +387,9 @@ def _analyze_query_cached(q):
                         base_groups.append([chunk])
                 else:
                     sql_bases.append(f"({phrase})")
-                
+            if old and len(sql_bases) > at_chunk + 1:
+                sql_bases[at_chunk:] = [f"({' OR '.join(dict.fromkeys(sql_bases[at_chunk:]))})"]
+
         if not content_bases:
             content_bases = readings
             if readings:
@@ -375,16 +407,25 @@ def analyze_query(q):
 @functools.lru_cache(maxsize=256)
 def excluded_sequence(term, media):
     if media == 'custom':
-        from aobana.indexing.custom_indexer import analyze_tokens
-        return analyze_tokens(fold_compat(media_query(term, media)))[0]
-    from aobana.indexing import indexer, epub_indexer, manga_indexer
-    modules = {'subs': indexer, 'epub': epub_indexer, 'manga': manga_indexer}
-    module = modules[media]
-    clean = module.get_clean_text(term) if media == 'manga' else module.get_clean_text_for_mecab(term)
-    clean = fold_compat(media_query(clean, media))
-    if media == 'epub':
-        clean = module.drawn_gloss_text(clean)
-    return module.analyze_with_sudachi(clean)[0]
+        from aobana.indexing.custom_indexer import analyze_tokens as analyze
+        clean = fold_compat(media_query(term, media))
+    elif media == 'audio':
+        from aobana.indexing.audiobook_indexer import analyze_tokens as analyze
+        clean = fold_compat(media_query(term, media))
+    else:
+        from aobana.indexing import indexer, epub_indexer, manga_indexer
+        module = {'subs': indexer, 'epub': epub_indexer, 'manga': manga_indexer}[media]
+        clean = module.get_clean_text(term) if media == 'manga' else module.get_clean_text_for_mecab(term)
+        clean = fold_compat(media_query(clean, media))
+        if media == 'epub':
+            clean = module.drawn_gloss_text(clean)
+        analyze = module.analyze_with_sudachi
+    sequences = [analyze(clean)[0]]
+    before = read_before_fold(clean)
+    if before:
+        with tagger() as (tokenizer_obj, mode):
+            sequences.append(" ".join(w.normalized_form() for w in tokenizer_obj.as_written.tokenize(before, mode)))
+    return tuple(dict.fromkeys(s for s in sequences if s))
 
 
 def query_highlight_args(q, m_type="all"):
@@ -442,6 +483,11 @@ def sentence_score(line, query, is_exact, length=None):
     return score
 
 
+# sentence_score of a line by its length alone, for pass 1's rows; read from sentence_score itself,
+# so a change to the score reaches it (lazy_order's length bands follow the same score)
+_SCORE_BY_LENGTH = [sentence_score('', '', False, n) for n in range(4096)]
+
+
 def add_manga_pages(rows, db_manga):
     rowids = [r["rowid"] for r in rows if r.get("media_type") == "manga"]
     if not rowids or db_manga is None:
@@ -457,6 +503,12 @@ def add_manga_pages(rows, db_manga):
     for r in rows:
         if r.get("media_type") == "manga" and r["rowid"] in pages:
             r["page"] = pages[r["rowid"]]
+
+
+def add_audio_times(rows, db_audio):
+    if db_audio is not None and any(r.get("media_type") == "audio" for r in rows):
+        from aobana.search import audiobook
+        audiobook.decorate(rows, db_audio)
 
 
 _LENGTHS_READY = {}
@@ -647,7 +699,12 @@ def _small_table(conn, table):
 
 
 def _scan_chunk_worker(db_path, media, q, sort, exact, seed, lo, hi, abort_flag=None, folder=None, ruby_only=False,
-                       learn=''):
+                       learn='', work_page=None):
+    # A work page's search and Aobana Reibun's read every line, ♪ or not: a worker that read the ♪
+    # from config.json kept only the voiced rows of its share
+    if work_page is not None:
+        from aobana.search.custom import set_work_page_search
+        set_work_page_search(work_page)
     conn = sqlite3.connect(Path(db_path).as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only=ON")
@@ -691,8 +748,10 @@ def _parallel_scan_remainder(conn, table, media, q, sort, exact, seed, lo, base,
         if locked:
             try:
                 pool = _search_pool(workers)
+                work_page = _work_page_now()
                 futures = [pool.submit(_scan_chunk_worker, db_path, media, q, sort, exact,
-                                       seed, a, b, ruby_only=ruby_only, learn=learn) for a, b in bounds]
+                                       seed, a, b, ruby_only=ruby_only, learn=learn, work_page=work_page)
+                           for a, b in bounds]
                 if entry is not None and len(futures) > 1:
                     entry["workers"] = min(workers, len(futures))
             except (ImportError, OSError, NotImplementedError, BrokenProcessPool):
@@ -800,7 +859,7 @@ def _parallel_chrono_runs(conn, table, media, q, exact, seed, runs, folder_set, 
                     index,(lo,hi) = next(cursor)
                 except StopIteration:
                     break
-                pending[index] = pool.submit(_scan_chunk_worker,db_path,media,q,'chrono',exact,seed,lo,hi,None,tuple(folder_set or ()),ruby_only,learn)
+                pending[index] = pool.submit(_scan_chunk_worker,db_path,media,q,'chrono',exact,seed,lo,hi,None,tuple(folder_set or ()),ruby_only,learn,_work_page_now())
             if not pending:
                 break
             index = min(pending)
@@ -851,10 +910,6 @@ def _scan_columns(conn, table, tokens=False):
     return cols
 
 
-class _ChronoHandoff(Exception):
-    pass
-
-
 def _scan_rows(conn, cols, where_clause, params, sort, m_type, pass1, abort_flag, entry,
                raw_lines=None, split_state=None, folder_filter=None):
     rowid = cols.split(".", 1)[0] + ".rowid"
@@ -864,8 +919,6 @@ def _scan_rows(conn, cols, where_clause, params, sort, m_type, pass1, abort_flag
         base = entry.get("pass_base", 0) if entry is not None else 0
         for r in cur:
             seen += 1
-            if entry is not None and entry.get('chrono_deadline') is not None and seen % 100 == 0 and time.monotonic() >= entry['chrono_deadline']:
-                raise _ChronoHandoff()
             if abort_flag and abort_flag[0] and seen % 100 == 0:
                 return None, seen
             if entry is not None and seen % 2000 == 0:
@@ -1023,13 +1076,18 @@ def _source_runs(conn, table, m_type, folder_set):
     folder_runs = _SOURCE_INDEX.get(key)
     if folder_runs is None:
         try:
-            if m_type == "manga":
+            if m_type in ("manga", "audio"):
                 names = {r[0]: (r[1], f"{r[1]}\\{r[2]}")
                          for r in conn.execute("SELECT id, title, volume FROM sources")}
             else:
                 names = {r[0]: (r[1], r[2]) for r in conn.execute('SELECT id, category, relpath FROM sources')}
-            spans = sorted(tuple(r) for r in conn.execute(
-                f"SELECT MIN(id), MAX(id), c0 FROM {table}_content GROUP BY c0"))
+            if m_type == "audio":
+                # A book's run is in its chapters: grouping it out of the sentences read every one of them
+                from aobana.search.audiobook import book_spans
+                spans = sorted(book_spans(conn))
+            else:
+                spans = sorted(tuple(r) for r in conn.execute(
+                    f"SELECT MIN(id), MAX(id), c0 FROM {table}_content GROUP BY c0"))
         except sqlite3.Error:
             return None
         if any(b[0] <= a[1] for a, b in zip(spans, spans[1:])) or any(s[2] not in names for s in spans):
@@ -1108,7 +1166,8 @@ def _search_key(q, sort, seed, media, exact, folder_set, file, targets, folder_m
     scoped = _result_cache_key(q, sort, seed, media, exact, tuple(sorted(folder_set)), file, targets, ruby_only, learn)
     if scoped is not None and _result_cache_get(scoped) is not None:
         return scoped, runs_by_media
-    if key is not None and _result_cache_get(key) is not None:
+    from aobana.search import lazy_order
+    if key is not None and (_result_cache_get(key) is not None or lazy_order.has(key)):
         return key, None
     return scoped, runs_by_media
 
@@ -1128,6 +1187,9 @@ def _match_where(table_name, sql_bases, readings, script_type):
 
 
 _MATCH_COUNTS = OrderedDict()
+# Each count's matched rows before ♪ (the rows a scan would read), for lazy_order's MIN_ROWS; the
+# keys of _MATCH_COUNTS, dropped with them
+_MATCH_READ = {}
 _COUNT_RUNS = {}
 _REPEAT_BITS = {}
 
@@ -1152,8 +1214,306 @@ def _repeat_marks(conn, m_type):
     return _REPEAT_BITS[key]
 
 
+# The counts below read a word's matched rowids into one array and count each title's rows by
+# bisecting it, in C, instead of a Python step per row. Any shape they do not expect (rowids not
+# ascending, runs that overlap) takes the row-by-row loop, which gives the same counts.
+_MARK_BYTES = {}
+_BIT_BYTES = [bytes((b >> k) & 1 for k in range(8)) for b in range(256)]
+
+
+def _mark_bytes(conn, m_type, marks):
+    key = (db_fingerprint(conn), m_type)
+    got = _MARK_BYTES.get(key)
+    if got is None:
+        if len(_MARK_BYTES) > 4:
+            _MARK_BYTES.clear()
+        got = _MARK_BYTES[key] = b"".join(map(_BIT_BYTES.__getitem__, marks))
+    return got
+
+
+def ascending(a):
+    import operator
+    from itertools import islice
+    return not any(map(operator.ge, a, islice(a, 1, None)))
+
+
+def _runs_disjoint(starts, ends):
+    import operator
+    from itertools import islice
+    return (None not in starts and None not in ends
+            and not any(map(operator.ge, starts, islice(starts, 1, None)))
+            and not any(map(operator.ge, ends, islice(starts, 1, None))))
+
+
+class _Aborted(Exception):
+    pass
+
+
+class _Shape(Exception):
+    pass
+
+
+# The matched rowids come out of SQLite a chunk of rowids at a time, each chunk as one hex blob
+# (group_concat in C), so no Python step runs per row; a row's stored length comes from a byte a
+# rowid, read once per index, else from the same blob read with a JOIN. The byte map is read while
+# line_lengths holds at most LENGTH_MAP_MAX rows (the time it takes) and the last rowid is not past
+# LENGTH_MAP_TOP (1 byte a rowid kept): a re-read file's rows go after the last rowid, so after every
+# file is read again the last rowid is about twice the rows.
+_CHUNK = 65536
+LENGTH_MAP_MAX = 16_000_000
+LENGTH_MAP_TOP = 64_000_000
+_LEN_BYTES = {}
+# unhex() is SQLite 3.41; an older one sends the same numbers as a comma list.
+_UNHEX = sqlite3.sqlite_version_info >= (3, 41, 0)
+
+
+def _packed(expr, width):
+    if _UNHEX:
+        return f"unhex(group_concat(printf('%0{width}x', {expr}), ''))"
+    return f"group_concat({expr})"
+
+
+def _unpack_lengths(got):
+    if not got:
+        return b""
+    return got if _UNHEX else bytes(map(int, got.split(",")))
+
+
+def _unpack_rowids(got):
+    from array import array
+    if not got:
+        return array("q")
+    if not _UNHEX:
+        return array("q", map(int, got.split(",")))
+    a = array("q")
+    a.frombytes(got)
+    if sys.byteorder == "little":
+        a.byteswap()
+    return a
+
+
+def _length_bytes(conn, table):
+    from collections import deque
+    key = db_fingerprint(conn)
+    if key in _LEN_BYTES:
+        return _LEN_BYTES[key]
+    got = None
+    try:
+        top = max(conn.execute(f"SELECT max(id) FROM {table}_content").fetchone()[0] or 0,
+                  conn.execute("SELECT max(rowid) FROM line_lengths").fetchone()[0] or 0)
+        stored = conn.execute("SELECT count(*) FROM line_lengths").fetchone()[0] if top else 0
+        if 0 < top <= LENGTH_MAP_TOP and stored <= LENGTH_MAP_MAX:
+            got = bytearray(b"\xff") * (top + 1)
+            lens = _packed('ifnull(min(chars, 255), 255)', 2)
+            for a in range(1, top + 1, 262144):
+                b = a + 262143
+                n, lo, hi, packed = conn.execute(
+                    f"SELECT count(*), min(rowid), max(rowid), {lens} FROM line_lengths WHERE rowid BETWEEN ? AND ?",
+                    (a, b)).fetchone()
+                if not n:
+                    continue
+                packed = _unpack_lengths(packed)
+                if len(packed) != n:
+                    got = None
+                    break
+                if hi - lo + 1 == n:
+                    got[lo:hi + 1] = packed
+                    continue
+                # Rows without a stored length leave gaps: each length goes to its own rowid (in C)
+                ids = _unpack_rowids(conn.execute(
+                    f"SELECT {_packed('rowid', 16)} FROM line_lengths WHERE rowid BETWEEN ? AND ?", (a, b)).fetchone()[0])
+                if len(ids) != n:
+                    got = None
+                    break
+                deque(map(got.__setitem__, ids, packed), maxlen=0)
+            if got is not None:
+                got = bytes(got)
+    except sqlite3.OperationalError as error:
+        reraise_interrupted(error)
+        got = None
+    # One entry a database (five), and a re-index clears them (reset_caches); a cap of four would
+    # clear and rebuild them on every search once a sixth database came
+    if len(_LEN_BYTES) > 16:
+        _LEN_BYTES.clear()
+    _LEN_BYTES[key] = got
+    return got
+
+
+def _spans_within(spans, first, top):
+    out = []
+    for a, b in sorted(spans):
+        a, b = max(a, first), min(b, top)
+        if a > b:
+            continue
+        if out and a <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    if sum(b - a + 1 for a, b in out) * 2 >= top - first + 1:
+        return None
+    return out
+
+
+_LEN_PENDING = set()
+_LEN_LOCK = threading.Lock()
+
+
+def _length_map_now(conn, table):
+    key = db_fingerprint(conn)
+    if key in _LEN_BYTES:
+        return _LEN_BYTES[key]
+    path = key[0][0] if key and key[0] else ""
+    if not path:
+        return None
+    with _LEN_LOCK:
+        if key in _LEN_PENDING:
+            return None
+        _LEN_PENDING.add(key)
+
+    def read():
+        try:
+            c = sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True)
+            try:
+                _length_bytes(c, table)
+            finally:
+                c.close()
+        except Exception:
+            pass
+        finally:
+            with _LEN_LOCK:
+                _LEN_PENDING.discard(key)
+
+    threading.Thread(target=read, name="aobana-length-map", daemon=True).start()
+    return None
+
+
+def _matched_chunks(conn, table, sql, params, abort_flag, lengths=False, spans=None):
+    lmap = _length_map_now(conn, table) if lengths else None
+    joined = lengths and lmap is None
+    if spans is not None:
+        yield from _span_chunks(conn, table, sql, params, abort_flag, lengths, spans, lmap)
+        return
+    # A page of rows after the last one read (FTS5 walks rowids in order and stops at the LIMIT): a
+    # word with few rows is one query, not one query for each rowid range up to the last rowid
+    inner = (f"SELECT {table}.rowid AS r, ifnull(min(line_lengths.chars, 255), 255) AS c FROM {table}"
+             f" LEFT JOIN line_lengths ON line_lengths.rowid = {table}.rowid" if joined
+             else f"SELECT {table}.rowid AS r FROM {table}")
+    stmt = (f"SELECT {_packed('r', 16)}, {_packed('c', 2) if joined else 'NULL'} FROM ({inner}"
+            f" WHERE ({sql}) AND {table}.rowid > ? ORDER BY {table}.rowid LIMIT {_CHUNK})")
+    last = 0
+    while True:
+        if abort_flag and abort_flag[0]:
+            raise _Aborted()
+        b, lens = conn.execute(stmt, [*params, last]).fetchone()
+        a = _unpack_rowids(b)
+        if not len(a):
+            return
+        lens = _chunk_lengths(a, lens, lmap, joined)
+        _lazy_tick(abort_flag, len(a))
+        yield a, lens
+        if len(a) < _CHUNK:
+            return
+        last = a[-1]
+
+
+def _chunk_lengths(a, lens, lmap, joined):
+    if lmap is not None:
+        if max(a) >= len(lmap) or min(a) < 1:
+            raise _Shape()
+        return bytes(map(lmap.__getitem__, a))
+    if joined:
+        lens = _unpack_lengths(lens)
+        if len(lens) != len(a):
+            raise _Shape()
+        return lens
+    return None
+
+
+def _span_chunks(conn, table, sql, params, abort_flag, lengths, spans, lmap):
+    # The first and last matched rowid (FTS5 walks rowids in order); min() and max() over the whole
+    # table would read all of it.
+    first = conn.execute(f"SELECT {table}.rowid FROM {table} WHERE {sql} ORDER BY {table}.rowid LIMIT 1",
+                         params).fetchone()
+    if first is None:
+        return
+    first = first[0]
+    top = conn.execute(f"SELECT {table}.rowid FROM {table} WHERE {sql} ORDER BY {table}.rowid DESC LIMIT 1",
+                       params).fetchone()[0]
+    ranges = [(first, top)]
+    # ♪ with few books heard: their rowid runs alone, not every matched row of the index
+    within = _spans_within(spans, first, top)
+    if within is not None:
+        ranges = within
+    joined = lengths and lmap is None
+    ids = _packed(f"{table}.rowid", 16)
+    if joined:
+        stmt = (f"SELECT {ids}, {_packed('ifnull(min(line_lengths.chars, 255), 255)', 2)}"
+                f" FROM {table} LEFT JOIN line_lengths ON line_lengths.rowid = {table}.rowid"
+                f" WHERE ({sql}) AND {table}.rowid BETWEEN ? AND ?")
+    else:
+        stmt = f"SELECT {ids}, NULL FROM {table} WHERE ({sql}) AND {table}.rowid BETWEEN ? AND ?"
+    chunks = [(lo, min(lo + _CHUNK - 1, end)) for start, end in ranges for lo in range(start, end + 1, _CHUNK)]
+    for lo, hi in chunks:
+        if abort_flag and abort_flag[0]:
+            raise _Aborted()
+        b, lens = conn.execute(stmt, [*params, lo, hi]).fetchone()
+        if not b:
+            continue
+        a = _unpack_rowids(b)
+        _lazy_tick(abort_flag, len(a))
+        yield a, _chunk_lengths(a, lens, lmap, joined)
+
+
+def _rows_up_to(conn, table, sql, params):
+    from aobana.search.lazy_order import MIN_ROWS
+    return conn.execute(f"SELECT count(*) FROM (SELECT 1 FROM {table} WHERE {sql} LIMIT ?)",
+                        [*params, MIN_ROWS]).fetchone()[0]
+
+
+def _matched(conn, table, sql, params, abort_flag, lengths=False, spans=None):
+    from array import array
+    rowids = array("q")
+    lens = bytearray() if lengths else None
+    for a, l in _matched_chunks(conn, table, sql, params, abort_flag, lengths, spans):
+        rowids += a
+        if lengths:
+            lens += l
+    return rowids, lens
+
+
+def _count_slices(conn, m_type, rowids, starts, ends, run_by_line, run_out, marks):
+    from array import array
+    flags = None
+    if marks is not None and len(rowids):
+        mb = _mark_bytes(conn, m_type, marks)
+        if rowids[-1] >= len(mb):
+            mb = mb + bytes(rowids[-1] + 1 - len(mb))
+        flags = bytes(map(mb.__getitem__, rowids))
+    per_run = [0] * len(starts)
+    later = array("q")
+    # From one matched row to the run it falls in, then past that run's rows: a word with few rows
+    # visits their runs alone, not every title's
+    j, n, last = 0, len(rowids), len(starts) - 1
+    while j < n:
+        k = bisect.bisect_right(starts, rowids[j]) - 1
+        if k < 0 or rowids[j] > ends[k]:
+            i = j
+            j = bisect.bisect_left(rowids, starts[k + 1], j) if k < last else n
+            later.extend(rowids[i:j])
+            continue
+        i = j
+        j = bisect.bisect_right(rowids, ends[k], i)
+        if run_out[k]:
+            continue
+        if run_by_line[k]:
+            later.extend(rowids[i:j])
+            continue
+        per_run[k] = (j - i) - (flags.count(1, i, j) if flags is not None else 0)
+    return per_run, list(later)
+
+
 def folder_match_counts(db_subs, q, exact=False, db_epub=None, media='all', db_manga=None, abort_flag=None,
-                        search_workers=1, search_delay=10, search_started=None, sort='chrono'):
+                        search_workers=1, search_delay=10, search_started=None, sort='chrono', keep=None):
     import time
     if search_started is None:
         search_started = time.monotonic()
@@ -1170,7 +1530,7 @@ def folder_match_counts(db_subs, q, exact=False, db_epub=None, media='all', db_m
     script_type = detect_script(clean_q)
     if readings and (not sql_bases or (len(readings) >= 2 and script_type == 'hiragana')):
         return None
-    targets = _search_targets(db_subs, db_epub, media, db_manga)
+    targets = _search_targets(db_subs, db_epub, media, db_manga, _audio_only_search(q))
     wheres = {}
     for table, conn, m_type in targets:
         if conn is None:
@@ -1178,14 +1538,39 @@ def folder_match_counts(db_subs, q, exact=False, db_epub=None, media='all', db_m
         wheres[table] = _match_where(table, sql_bases, readings, script_type)
         if wheres[table] is None:
             return None
+        if m_type == 'audio' and _audio_only_search(q):
+            # ♪, a sentence whose book has its audio: kept by its book's rowid run in _count_by_runs
+            # (heard_spans), so no row's source_id is read
+            pass
+        if m_type == 'audio':
+            from aobana.search.audiobook import own_where, own_words_out
+            if own_words_out():
+                if fold:
+                    return None
+                own_sql, own_params = own_where(f"{table}.rowid")
+                sql, params = wheres[table]
+                wheres[table] = (f"{sql} AND {own_sql}", params + own_params)
     key = (q, media, fold, db_fingerprint(*[c for _, c, _ in targets]))
-    if result_cache.RESULT_CACHE_ENABLED and key in _MATCH_COUNTS:
+    if any(kind == 'audio' for _, _, kind in targets):
+        from aobana.search.audiobook import own_words_out
+        if own_words_out():
+            key += ('own-words-out',)
+    if _audio_only_search(q):
+        key += ('audio-only',)
+        for _, conn, kind in targets:
+            if kind == 'audio' and conn is not None:
+                from aobana.search.audiobook import heard_now
+                key += (tuple(heard_now(conn)[0]),)
+    if result_cache.RESULT_CACHE_ENABLED and key in _MATCH_COUNTS and (keep is None or key in _MATCH_READ):
         _MATCH_COUNTS.move_to_end(key)
+        if keep is not None:
+            keep["_read"] = _MATCH_READ.get(key, 0)
         return _MATCH_COUNTS[key]
     from aobana import utils
     colliding = (_colliding_folders(_folder_list_for(targets, abort_flag)[1])
                  if sum(1 for _, c, _ in targets if c is not None) > 1 else set())
     counts = {}
+    tally = [0]
     for table, conn, m_type in targets:
         if conn is None:
             continue
@@ -1195,19 +1580,28 @@ def folder_match_counts(db_subs, q, exact=False, db_epub=None, media='all', db_m
                                      search_workers=search_workers,
                                      search_delay=search_delay,
                                      search_started=search_started,
-                                     marked=fold and _repeat_marks(conn, m_type) is not None)
+                                     marked=fold and _repeat_marks(conn, m_type) is not None, keep=keep)
         else:
-            got = _count_by_runs(conn, table, m_type, sql, params, fold, abort_flag)
+            got = _count_by_runs(conn, table, m_type, sql, params, fold, abort_flag,
+                                 _heard_mixed(conn) if m_type == 'audio' and _audio_only_search(q) else (),
+                                 heard_spans(conn) if m_type == 'audio' and _audio_only_search(q) else None,
+                                 keep=keep, tally=tally)
         if got is None:
             return None
         for f, n in got.items():
             k = format_folder_key(m_type, f, colliding)
             counts[k] = counts.get(k, 0) + n
     out = (counts, sorted(counts, key=lambda f: counts[f], reverse=True), sum(counts.values()))
+    if keep is not None:
+        keep["_read"] = tally[0]
     if result_cache.RESULT_CACHE_ENABLED:
         _MATCH_COUNTS[key] = out
-        if len(_MATCH_COUNTS) > 16:
-            _MATCH_COUNTS.popitem(last=False)
+        _MATCH_READ[key] = tally[0]
+        # A count leaves with its rows read: a count kept without them gave the page _read 0, and the
+        # whole scan ran again
+        while len(_MATCH_COUNTS) > 16:
+            old, _ = _MATCH_COUNTS.popitem(last=False)
+            _MATCH_READ.pop(old, None)
     return out
 
 
@@ -1220,16 +1614,50 @@ def _lines_by_rowid(conn, table, rowids):
     return out
 
 
-def _count_by_runs(conn, table, m_type, sql, params, fold, abort_flag):
+def _heard_mixed(conn):
+    from aobana.search.audiobook import heard_now
+    return heard_now(conn)[1]
+
+
+def heard_spans(conn):
+    from aobana.search.audiobook import book_spans, heard_now
+    ids = set(heard_now(conn)[0])
+    return {(lo, hi) for lo, hi, sid in book_spans(conn) if sid in ids}
+
+
+def _count_by_runs(conn, table, m_type, sql, params, fold, abort_flag, also_by_line=(), heard=None,
+                   keep=None, tally=None):
     runs = _count_runs_of(conn, m_type)
     starts, ends, names, by_line = runs if runs is not None else ([], [], [], set())
+    if also_by_line:
+        by_line = set(by_line) | set(also_by_line)
     marks = _repeat_marks(conn, m_type) if fold else None
     run_by_line = [fold and name in by_line for name in names]
-    per_run = [0] * len(starts)
-    later = []
+    run_out = [False] * len(starts) if heard is None else [(a, b) not in heard for a, b in zip(starts, ends)]
+    fast = None
+    if runs is not None and _runs_disjoint(starts, ends):
+        try:
+            rowids, lens = _matched(conn, table, sql, params, abort_flag, keep is not None, heard)
+        except _Aborted:
+            return None
+        except _Shape:
+            rowids = None
+        if rowids is not None and ascending(rowids):
+            fast = _count_slices(conn, m_type, rowids, starts, ends, run_by_line, run_out, marks)
+            if tally is not None:
+                # The rows a scan reads: every row the word matches, before ♪ keeps its books' runs
+                tally[0] += len(rowids) if heard is None else _rows_up_to(conn, table, sql, params)
+            if keep is not None:
+                keep[table] = (sql, list(params), rowids, lens)
+    if fast is not None:
+        per_run, later = fast
+        cur = ()
+    else:
+        per_run = [0] * len(starts)
+        later = []
+        cur = conn.execute(f"SELECT rowid FROM {table} WHERE {sql}", params)
     i, lo, hi, here_by_line = -1, 1, 0, False
-    cur = conn.execute(f"SELECT rowid FROM {table} WHERE {sql}", params)
-    while True:
+    while cur:
         batch = cur.fetchmany(20000)
         if not batch:
             break
@@ -1243,6 +1671,8 @@ def _count_by_runs(conn, table, m_type, sql, params, fold, abort_flag):
                     later.append(rowid)
                     continue
                 i, lo, hi, here_by_line = k, starts[k], ends[k], run_by_line[k]
+            if run_out[i]:
+                continue
             if here_by_line:
                 later.append(rowid)
             elif marks is not None and (rowid >> 3) < len(marks) and marks[rowid >> 3] >> (rowid & 7) & 1:
@@ -1381,7 +1811,7 @@ def _parallel_count_remainder(conn, table, sql, params, lo, base_counts, workers
 
 
 def _count_by_chapters(conn, table, sql, params, abort_flag, search_workers=1, search_delay=10, search_started=None,
-                       marked=False):
+                       marked=False, keep=None):
     import time
     chapters = conn.execute("SELECT first_rowid, last_rowid, file FROM chapters ORDER BY first_rowid").fetchall()
     if not chapters:
@@ -1399,6 +1829,40 @@ def _count_by_chapters(conn, table, sql, params, abort_flag, search_workers=1, s
             return None
         if merged is not None:
             return merged
+    if _runs_disjoint(starts, ends):
+        from array import array
+        flat = [False] * len(starts)
+        rowids = array("q")
+        lens = bytearray() if keep is not None else None
+        chunks = _matched_chunks(conn, table, sql, params, abort_flag, keep is not None)
+        while True:
+            try:
+                a, l = next(chunks)
+            except StopIteration:
+                break
+            except _Aborted:
+                return None
+            except _Shape:
+                rowids = None
+                break
+            rowids += a
+            if lens is not None:
+                lens += l
+            if parallel_ok and time.monotonic() >= deadline and ascending(rowids):
+                per_chapter, stray = _count_slices(conn, "epub", rowids, starts, ends, flat, flat, marks)
+                base_counts = _finish_chapter_counts(conn, table, names, per_chapter, stray, marks is not None)
+                merged = _parallel_count_remainder(conn, table, sql, params, rowids[-1] + 1,
+                                                   base_counts, search_workers, abort_flag, marks is not None)
+                if merged is None and abort_flag and abort_flag[0]:
+                    return None
+                if merged is not None:
+                    return merged
+                parallel_ok = False
+        if rowids is not None and ascending(rowids):
+            per_chapter, stray = _count_slices(conn, "epub", rowids, starts, ends, flat, flat, marks)
+            if keep is not None:
+                keep[table] = (sql, list(params), rowids, lens)
+            return _finish_chapter_counts(conn, table, names, per_chapter, stray, marks is not None)
     per_chapter = [0] * len(chapters)
     stray = []
     i, lo, hi = 0, starts[0], ends[0]
@@ -1463,7 +1927,7 @@ def _result_flight_release(held):
             ev.set()
 
 
-SEARCH_COST = {"subtitles": 20e-6, "epubs": 16e-6, "manga": 20e-6, "custom": 20e-6, "pass": 0.0, "like": 0.6e-6, "fixed": 0.5,
+SEARCH_COST = {"subtitles": 20e-6, "epubs": 16e-6, "manga": 20e-6, "custom": 20e-6, "audio": 20e-6, "pass": 0.0, "like": 0.6e-6, "fixed": 0.5,
                "reading": 0.2e-3}
 _READING_SLICES, _READING_SLICE_ROWS = 16, 2000
 _SLICE_LO, _SLICE_HI = object(), object()
@@ -1473,6 +1937,192 @@ def _in_slice(params, lo, hi):
     return [lo if p is _SLICE_LO else hi if p is _SLICE_HI else p for p in params]
 _SEARCH_PROGRESS = {}
 _SEARCH_PROGRESS_LOCK = threading.Lock()
+# A lazy page's progress entry by its search's abort_flag, which every read of the count and of the
+# bands is given: the rows read so far, for search_progress. Without it the line said one figure, the
+# whole scan's, all through
+_LAZY_READS = {}
+# A lazy page's bands as this machine reads them (seconds a row read), a moving average over the pages
+# that ran alone; None until measured, and the line shows nothing while it needs one. A fixed second for
+# the steps after the count, measured on the Mac, said 0 s left all through a phone's 16 s
+_LAZY_COST = {"bands": None}
+# Bands of fewer rows than this are read in about no time on any machine, before their cost is known
+_LAZY_SMALL_BAND = 2000
+# Bands longer than this at the speed learned are not priced by it: a page's bands read 4 times faster
+# when an earlier search warmed the same pages
+_LAZY_GUESS_MAX = 3.0
+# The bands' own speed counts once they have run this long or read this share of their rows: their
+# first rows come slower than the rest
+_LAZY_BAND_SETTLE = (2.0, 0.25)
+
+
+def _lazy_entry(abort_flag):
+    return _LAZY_READS.get(id(abort_flag)) if abort_flag is not None else None
+
+
+def _lazy_tick(abort_flag, rows):
+    entry = _lazy_entry(abort_flag)
+    if entry is not None:
+        entry["lazy_done"] += rows
+
+
+def _lazy_counted(abort_flag, reused=False):
+    entry = _lazy_entry(abort_flag)
+    if entry is not None and entry.get("lazy_counted") is None:
+        entry["lazy_counted"] = time.monotonic()
+        entry["lazy_reused"] = reused
+
+
+def _lazy_step(abort_flag, name, **info):
+    entry = _lazy_entry(abort_flag)
+    if entry is None:
+        return
+    now = time.monotonic()
+    prev = entry.get("lazy_step")
+    with _COMPUTING_LOCK:
+        alone = len(_LAZY_READS) == 1 and not _COMPUTING
+    if prev is not None and alone and not prev.get("cold"):
+        _lazy_learn(prev, now - prev["start"], entry["lazy_done"] - prev["base"])
+    entry["lazy_step"] = dict(info, name=name, start=now, base=entry["lazy_done"], done=0)
+
+
+def _lazy_step_tick(abort_flag):
+    entry = _lazy_entry(abort_flag)
+    if entry is not None and entry.get("lazy_step") is not None:
+        entry["lazy_step"]["done"] += 1
+
+
+def _lazy_learn(step, seconds, rows):
+    if step["name"] == "bands" and rows >= 1000:
+        got, old = seconds / rows, _LAZY_COST["bands"]
+        _LAZY_COST["bands"] = got if old is None else 0.5 * old + 0.5 * got
+
+
+# The title order's speed is that of its last seconds: its titles take longer as it goes
+_LAZY_PACE_WINDOW = 2.0
+
+
+def _lazy_order_pace(step, now, n):
+    marks = step.setdefault("marks", [])
+    marks.append((now, n))
+    while len(marks) > 2 and now - marks[1][0] >= _LAZY_PACE_WINDOW:
+        marks.pop(0)
+    t0, n0 = marks[0]
+    if now - t0 >= 1.0 and n > n0:
+        return (now - t0) / (n - n0)
+    return None
+
+
+def _lazy_after(p, now):
+    cost, step = _LAZY_COST, p.get("lazy_step")
+    name = step["name"] if step is not None else None
+    if name == "end":
+        return 0.0
+    # Nothing before the order: its time a title is the word's own, not this machine's
+    if name in (None, "tables"):
+        return None
+    el = now - step["start"]
+    left = 0.0
+    if name == "order":
+        n, tied = step["done"], step.get("tied", 0)
+        pace = _lazy_order_pace(step, now, n) if n >= 10 else None
+        if pace is None:
+            return None
+        left += max(tied - n, 0) * pace
+    if name == "bands":
+        rows, read = step.get("rows"), p["lazy_done"] - step["base"]
+        if rows is None:
+            return None
+        settle, share = _LAZY_BAND_SETTLE
+        if read >= 2000 and el >= 0.5 and (el >= settle or read >= share * rows):
+            return left + _lazy_band_left(step, now, rows, read, el)
+        if cost["bands"] is not None and cost["bands"] * rows <= _LAZY_GUESS_MAX:
+            rest = cost["bands"] * rows - el
+            return None if rest < 0 else left + rest
+        return left if rows < _LAZY_SMALL_BAND else None
+    rows = step.get("bands")
+    if rows is None:
+        return None
+    if cost["bands"] is not None and cost["bands"] * rows <= _LAZY_GUESS_MAX:
+        return left + cost["bands"] * rows
+    return left if rows < _LAZY_SMALL_BAND else None
+
+
+def _lazy_band_left(step, now, rows, read, el):
+    last = step.get("last")
+    if last is not None and read == last[1]:
+        return max(last[2] - (now - last[0]), 0.0)
+    got = max(rows - read, 0) * el / read
+    if last is not None:
+        got = min(got, last[2])
+    step["last"] = (now, read, got)
+    return got
+
+
+# Drawing the page (its furigana and marks, Pass 4) at this machine's speed a row, learned from each page
+# drawn with no other search running; the fixed price until one is. The first page after a start
+# teaches nothing: it draws about twice as slowly as the next ones
+_RENDER_ROW = {"seconds": None, "warm": False}
+
+
+def _render_learn(entry):
+    rows, start = entry.get("render_rows", 0), entry.get("render_start")
+    if start is None or rows < 50 or not entry.get("render_alone"):
+        return
+    with _SEARCH_PROGRESS_LOCK:
+        if len(_SEARCH_PROGRESS) != 1:
+            return
+    if not _RENDER_ROW["warm"]:
+        _RENDER_ROW["warm"] = True
+        return
+    got = (time.monotonic() - start) / rows
+    old = _RENDER_ROW["seconds"]
+    _RENDER_ROW["seconds"] = got if old is None else 0.5 * old + 0.5 * got
+
+
+# The merge and the sort after a whole scan (from the merge's start to the page) at this machine's speed
+# a matched row, for each order on one process or the workers: the last two scans that ended with no
+# other search running, used once they agree within a factor 2; until then the merge timed by one
+# process's speed (merge_seconds)
+_FINISH_ROW = {}
+_FINISH_GUESS_MAX = 3.0
+
+
+def _finish_known(key):
+    seen = _FINISH_ROW.get(key)
+    if not seen or len(seen) < 2 or max(seen) > 2 * min(seen):
+        return None
+    return sum(seen) / len(seen)
+
+
+def _finish_learn(entry):
+    start = entry.get("merge_start") or entry.get("finalize_start")
+    rows = entry.get("expected_rows")
+    if start is None or not rows or not entry.get("render_alone"):
+        return
+    matched = sum(n for kind, n in rows.values() if kind == "match")
+    if matched < 100_000:
+        return
+    got = (entry["render_start"] - start) / matched
+    seen = _FINISH_ROW.setdefault((entry.get("sort"), entry.get("workers", 1) > 1), [])
+    seen.append(got)
+    del seen[:-2]
+
+
+def _render_left(p, now, matched):
+    per = _RENDER_ROW["seconds"]
+    if per is None:
+        return SEARCH_COST["fixed"]
+    start = p.get("render_start")
+    if start is not None:
+        return max(per * p.get("render_rows", 0) - (now - start), 0.0)
+    limit = p.get("limit") or 0
+    return per * (min(limit, matched) if matched else limit)
+
+
+def _lazy_left(p, now):
+    if p.get("lazy_reused") or p.get("lazy_counted") is None:
+        return None
+    return _lazy_after(p, now)
 
 
 def _file_lookup(conn, table, kind, file):
@@ -1483,7 +2133,7 @@ def _file_lookup(conn, table, kind, file):
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sources'").fetchone()
     if has_sources and kind == 'subs':
         return 'SELECT 1 FROM sources WHERE relpath = ? LIMIT 1', [file]
-    if has_sources and kind == 'manga':
+    if has_sources and kind in ('manga', 'audio'):
         return 'SELECT 1 FROM sources WHERE title || char(92) || volume = ? LIMIT 1', [file]
     return f'SELECT 1 FROM {table} WHERE file = ? LIMIT 1', [file]
 
@@ -1505,7 +2155,22 @@ def reader_target(targets, file, rowid=None):
     return None
 
 
-def _search_targets(db_subs, db_epub, media, db_manga=None):
+def _audio_only_now():
+    from aobana.search.custom import audio_only
+    return audio_only()
+
+
+def _work_page_now():
+    from aobana.search.custom import _WORK_PAGE
+    return bool(_WORK_PAGE.get())
+
+
+def _audio_only_search(q):
+    from aobana.search.custom import audio_only
+    return bool(q) and audio_only()
+
+
+def _search_targets(db_subs, db_epub, media, db_manga=None, audio_only=False):
     from aobana.utils import media_connections
     dbs = media_connections(db_subs, db_epub, db_manga)
     db_subs, db_epub, db_manga = (dbs.get(m) for m in ('subs', 'epub', 'manga'))
@@ -1518,6 +2183,10 @@ def _search_targets(db_subs, db_epub, media, db_manga=None):
         targets.append(('manga', db_manga, 'manga'))
     if media_has(media, 'custom') and dbs.get('custom') is not None:
         targets.append(('custom', dbs['custom'], 'custom'))
+    if media_has(media, 'audio') and dbs.get('audio') is not None:
+        targets.append(('audio', dbs['audio'], 'audio'))
+    if audio_only:
+        return [target for target in targets if target[2] == 'audio']
     if not targets and db_subs is not None:
         targets.append(('subtitles', db_subs, 'subs'))
     return targets
@@ -1541,6 +2210,67 @@ def _computing_enter():
 def _computing_exit(me):
     with _COMPUTING_LOCK:
         _COMPUTING.pop(id(me), None)
+
+
+# How much longer a row takes on the workers than on one process, by order, learned from the searches
+# that read tables both ways, for the time left of a table on the workers before one has finished
+_WORKER_ROW_RATIO = {}
+
+
+# Seconds a row of each table took this machine, by order, kind and whether the workers read it (a
+# table that crossed the delay counts as theirs), its merge's share and its waits included: a moving
+# average over the searches that ran alone. Another order than 時系列順 prices the tables it has still
+# to read by these, and shows nothing until each is known. The learned costs' ratios between tables
+# are another machine's, and the workers are not that many times faster everywhere
+_TABLE_ROW = {}
+
+
+def _learn_table_row(sort, table, kind, workers, seconds, rows):
+    if rows >= 20000 and seconds > 0:
+        key = (sort, table, kind, workers)
+        old = _TABLE_ROW.get(key)
+        _TABLE_ROW[key] = seconds / rows if old is None else 0.5 * old + 0.5 * seconds / rows
+
+
+def _table_rows_left(p, to_read, at, on_workers, rate, kind_now):
+    sort = p.get("sort")
+    deadline = p["start"] + p.get("delay", 10)
+    many = max(1, p.get("max_workers", p.get("workers", 1))) > 1
+    mine = _TABLE_ROW.get((sort, p["table"], kind_now, on_workers))
+    scale = rate / mine if mine else 1.0
+    # Within the usual spread of one table's speed, none: the learned speed has its merge in it
+    scale = scale if scale > 1.5 or scale < 0.67 else 1.0
+    left = 0.0
+    for t, kind, n in to_read:
+        wk = on_workers or (many and at >= deadline)
+        c = _TABLE_ROW.get((sort, t, kind, wk))
+        if c is None and many and not wk:
+            # Started before the delay, it may cross it, and was learned as the workers'
+            c = _TABLE_ROW.get((sort, t, kind, True))
+        if c is None and n < 20000:
+            c = rate
+        elif c is not None:
+            c *= scale
+        if c is None:
+            return None
+        left += n * c
+        at += n * c
+    return left
+
+
+def _learn_worker_ratio(entry):
+    runs = list(entry.get("table_runs", {}).values())
+    one = [(s, n) for s, wk, n in runs if not wk and n >= 20000]
+    many = [(s, n) for s, wk, n in runs if wk and n >= 20000]
+    if not one or not many:
+        return
+    r_one = sum(s for s, _ in one) / sum(n for _, n in one)
+    r_many = sum(s for s, _ in many) / sum(n for _, n in many)
+    if r_one <= 0:
+        return
+    ratio = min(max(r_many / r_one, 0.2), 5.0)
+    old = _WORKER_ROW_RATIO.get(entry.get("sort"))
+    _WORKER_ROW_RATIO[entry.get("sort")] = ratio if old is None else 0.5 * old + 0.5 * ratio
 
 
 def _learn_cost(name, seconds, rows, alone=True, workers=1, min_rows=20000):
@@ -1629,7 +2359,7 @@ def search_progress(db_subs, db_epub, q, sort="recommended", seed=None, media="a
                     folder=None, file=None, db_manga=None, status_only=False, abort_flag=None,
                     ruby_only=False, learn=''):
     import time
-    targets = _search_targets(db_subs, db_epub, media, db_manga)
+    targets = _search_targets(db_subs, db_epub, media, db_manga, _audio_only_search(q))
     if isinstance(folder, (list, tuple)):
         folder_set = {f for f in folder if f} or None
     else:
@@ -1720,13 +2450,50 @@ def search_progress(db_subs, db_epub, q, sort="recommended", seed=None, media="a
     matched = sum(n for kind, n in rows.values() if kind == "match")
     w = max(1, p.get("workers", 1))
     eff_w = min(w, 8)
-    finalize_est = matched * (3.3e-6 if w > 1 else 2.0e-6)
-    sql_left = 0.0
-
     def cost(kind, table):
         return SEARCH_COST["like"] if kind == "like" else SEARCH_COST["reading"] if kind == "reading" \
             else SEARCH_COST[table]
 
+    def row_seconds(kind, on_workers, same_only=False):
+        # Seconds per row over the tables of this kind already read, their sorting and waits included,
+        # those read on the same processes first. The learned costs are no measure here: each table
+        # learns on its own, so one search mixes costs learned at different times
+        runs = [(spent, rows[t][1], wk) for t, (spent, wk, _) in list(p.get("table_runs", {}).items())
+                if t in rows and rows[t][0] == kind and rows[t][1] > 0]
+        pool = [(s, n) for s, n, wk in runs if wk == on_workers]
+        scale = 1.0
+        if not pool and not same_only:
+            # Read the other way only: by how much slower the workers have read a row than one process
+            pool = [(s, n) for s, n, _ in runs]
+            ratio = _WORKER_ROW_RATIO.get(p.get("sort"), 1.0)
+            scale = ratio if on_workers else 1.0 / ratio
+        spent, n = sum(s for s, _ in pool), sum(n for _, n in pool)
+        return spent / n * scale if n >= 20000 and spent >= 0.3 else None
+
+    guessed = [False]
+
+    def merge_seconds(workers):
+        learned = _finish_known((p.get("sort"), workers > 1))
+        guessed[0] = learned is None
+        if learned is not None:
+            return matched * learned
+        # The merge reads each matched row on one process, at about a tenth of a row's time in its
+        # table on one process (a sixth after the workers); the workers' speed per row is no measure
+        one = p.get("row_one")
+        if one is None:
+            one = row_seconds("match", False)
+        if one is None:
+            return matched * (3.3e-6 if workers > 1 else 2.0e-6) * min(p.get("speed", 1.0), 1.0)
+        return matched * (0.165 if workers > 1 else 0.1) * one
+
+    finalize_est = merge_seconds(w)
+    sql_left = 0.0
+
+    if p["phase"] == "lazy":
+        left = _lazy_left(p, now)
+        return {"running": True, "elapsed": round(now - p["start"], 1),
+                "remaining": None if left is None else round(left + _render_left(p, now, matched), 1),
+                "workers": p.get("workers", 1), "delay": p.get("delay", 10)}
     if p["phase"] == "query":
         in_table = now - p["table_start"]
         cur = rows.get(p["table"])
@@ -1737,25 +2504,76 @@ def search_progress(db_subs, db_epub, q, sort="recommended", seed=None, media="a
         if cur and cur[1] > 0 and done >= int(cur[1] * 0.95) and p.get("merge_start") is None:
             p["merge_start"] = now
         p_start = p.get("parallel_start")
-        p_base = p.get("parallel_base", 0)
-        p_first = p.get("parallel_first_done", 0)
         counted = cur and cur[0] in ("match", "reading")
-        if counted and p_start and (done - p_base - p_first) >= 2000 * eff_w and (now - p_start) > 0.35:
-            rate = (now - p_start) / (done - p_base - p_first)
-            sql_left = max(cur[1] - done, 0) * rate + rest
-        elif counted and p_start and (done - p_base) >= 2000 * eff_w:
-            rate = max(now - p_start, 0.25) / (done - p_base)
-            sql_left = max(cur[1] - done, 0) * rate + rest
-        elif counted and done >= 2000 and in_table > 0.5:
-            rate = (in_table / done) / (eff_w if w > 1 and p_base > 0 else 1)
-            sql_left = max(cur[1] - done, 0) * rate + rest
+        # This search's own speed: the rows read between polls of this table, its workers' once they
+        # start. A 時系列順 scan sorts its rows before the first comes, so the rows over the whole time
+        # in the table read as far too slow; a learned cost is another machine's, or a quiet one's
+        # Measured from the first poll that finds rows moving: the workers' start, like the sort,
+        # reads none
+        # A new window, too, when the workers are called: while they start, the one process reads slower
+        window = p.get("rate_window")
+        if window is None or window[0] != (p["table"], p_start, p.get("workers", 1)):
+            window = p["rate_window"] = ((p["table"], p_start, p.get("workers", 1)), now, done, False)
+        elif not window[3] and done > window[2]:
+            window = p["rate_window"] = (window[0], now, done, True)
+        # Rows that stopped since the last poll measure nothing: the figure counts down. Over a
+        # window whose rows had stopped, the speed fell each poll and the figure climbed
+        moved = done != p.get("last_done")
+        p["last_done"] = done
+        rate = ((now - window[1]) / (done - window[2])
+                if moved and window[3] and done - window[2] >= 2000 and now - window[1] >= 0.5 else None)
+        if (rate is None and moved and p.get("sort") != "chrono" and not p_start and p.get("workers", 1) == 1
+                and done >= 2000 and now - p["table_start"] >= 0.5):
+            # Another order's rows move from the start on one process: before the polls have a window,
+            # its speed since the table started. Not on the workers, whose first rows come slowly
+            rate = (now - p["table_start"]) / done
+        last = p.get("last_left")
+        if counted:
+            later = eff_w if p_start else 1
+            to_read = [(t, kind, n) for t, (kind, n) in rows.items() if t not in p["sql_seconds"] and t != p["table"]]
+            if rate is not None:
+                # The tables still to read at that speed a row, a table of another kind by the learned
+                # costs' ratio, on the workers when they start past the delay (a table started then
+                # reads on them, P8)
+                cur_left = max(cur[1] - done, 0) * rate
+                here = cost(cur[0], p["table"]) / (eff_w if p_start else 1)
+                later = (min(max(1, p.get("max_workers", w)), 8)
+                         if now + cur_left >= p["start"] + p.get("delay", 10) else (eff_w if p_start else 1))
+                p["speed"] = min(max(rate / here, 0.1), 10.0)
+                if not p_start and cur[0] == "match" and p.get("workers", 1) == 1:
+                    p["row_one"] = rate
+                per_row = rate * (eff_w if p_start else 1) / later
+                if p.get("sort") != "chrono":
+                    rest = _table_rows_left(p, to_read, now + cur_left, bool(p_start), rate, cur[0])
+                else:
+                    rest = sum(n * per_row * (1.0 if kind == cur[0] else cost(kind, t) / cost(cur[0], p["table"]))
+                               for t, kind, n in to_read)
+                sql_left = None if rest is None else cur_left + rest
+                finalize_est = merge_seconds(later)
+            else:
+                # Not measured yet, or the rows stopped: the last estimate counted down, or no line
+                # before the first
+                sql_left = None if last is None else max(last[1] - (now - last[0]), 0.0)
+            # At least what the tables already read took a row: a 時系列順 table on the workers reads
+            # no row while it sorts, so its moving rows alone said まもなく完了 with 9 s left
+            # Only there: another order's rows move from the start, and each table reads at its own
+            # speed, so the first table's speed set for the others said too much
+            here_row = row_seconds(cur[0], bool(p_start)) if p.get("sort") == "chrono" else None
+            if here_row is not None:
+                floor = max(cur[1] * here_row - in_table, 0.0)
+                for t, kind, n in to_read:
+                    floor += n * (row_seconds(kind, later > 1) or 0.0)
+                sql_left = floor if sql_left is None else max(sql_left, floor)
         else:
             sql_left = max(cur_total - in_table, 0.1 * cur_total) + rest
         m_start = p.get("merge_start")
         pass_left = max(finalize_est - (now - m_start), 0.0) if m_start else finalize_est
     elif p["phase"] == "finalize":
+        # A lazy page has no merge: its rows are the page's own
+        lazy_end = (p.get("lazy_step") or {}).get("name") == "end"
         m_start = p.get("merge_start") or p.get("finalize_start") or now
-        pass_left = max(finalize_est - (now - m_start), 0.0)
+        pass_left = 0.0 if lazy_end else max(finalize_est - (now - m_start), 0.0)
+        guessed[0] = guessed[0] and not lazy_end
     elif p["phase"] == "pass":
         done, total = p["pass_done"], p["pass_total"]
         spent = now - p["pass_start"]
@@ -1763,9 +2581,28 @@ def search_progress(db_subs, db_epub, q, sort="recommended", seed=None, media="a
         pass_left = (total - done) * rate
     else:
         pass_left = 0.0
-    return {"running": True, "elapsed": round(now - p["start"], 1),
-            "remaining": round(sql_left + pass_left + SEARCH_COST["fixed"], 1),
-            "workers": p.get("workers", 1), "delay": p.get("delay", 10)}
+    left = None if sql_left is None else sql_left + pass_left
+    # A merge not timed on this machine yet, and long by the Mac's ratio: no line rather than that guess
+    if left is not None and guessed[0] and p["phase"] in ("query", "finalize") and finalize_est > _FINISH_GUESS_MAX:
+        left = None
+    if sql_left is not None and p["phase"] == "query":
+        p["last_left"] = (now, sql_left)
+    out = {"running": True, "elapsed": round(now - p["start"], 1),
+           "remaining": None if left is None else round(left + _render_left(p, now, matched), 1),
+           "workers": p.get("workers", 1), "delay": p.get("delay", 10)}
+    # No time to tell: how many of the rows to read the scan has read, or that it is putting them in
+    # order. A count read row by row only: a LIKE scan's count is its table's rows, not those it yields
+    if left is None:
+        if p["phase"] == "query" and rows and all(kind in ("match", "reading") for kind, _ in rows.values()):
+            total = sum(n for _, n in rows.values())
+            cur = rows.get(p["table"])
+            read = sum(n for t, (_, n) in rows.items() if t in p["sql_seconds"] and t != p["table"])
+            read += min(p["pass_done"], cur[1]) if cur else 0
+            if total > 0:
+                out["read"], out["rows"] = min(read, total), total
+        elif p["phase"] == "finalize" and (p.get("lazy_step") or {}).get("name") != "end":
+            out["sorting"] = True
+    return out
 
 
 def is_reading_search(q):
@@ -1877,7 +2714,7 @@ def _folder_list_for(targets, abort_flag=None):
                 for r in db_conn.execute('SELECT DISTINCT category FROM sources'):
                     all_folders_set.add(r['category'])
                     folder_media.setdefault(r['category'], set()).add(m_type)
-            elif m_type == 'manga':
+            elif m_type in ('manga', 'audio'):
                 for r in db_conn.execute("SELECT DISTINCT title FROM sources"):
                     all_folders_set.add(r["title"])
                     folder_media.setdefault(r["title"], set()).add(m_type)
@@ -1937,7 +2774,7 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
         load_book_authors(db_epub)
 
     dbs = db if isinstance(db, dict) else {'subs': db_subs, 'epub': db_epub, 'manga': db_manga}
-    targets = _search_targets(dbs, db_epub, media, db_manga)
+    targets = _search_targets(dbs, db_epub, media, db_manga, _audio_only_search(q))
 
     if isinstance(folder, (list, tuple)):
         folder_set = {f for f in folder if f} or None
@@ -1973,7 +2810,6 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
 
     if not q:
         all_folders = list(all_folders_list)
-        by_media = {m_type: (table_name, db_conn, m_type) for table_name, db_conn, m_type in targets}
         global_counts = {f: 0 for f in all_folders}
         if not folder or not _folder_in_media(folder, folder_media):
             return [], global_counts, 0, all_folders, False
@@ -2074,6 +2910,7 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
                     row_dict["display_line"] = highlight_and_furigana(line, [], "", mark=False, bold=False, work=work_key(target_media, row_dict["file"]))
                 results.append(row_dict)
             add_manga_pages(results, db_manga)
+            add_audio_times(results, dbs.get('audio'))
 
             has_more = (offset + len(rows)) < total_in_folder
             db_total = get_db_total(dbs, db_epub, media, db_manga)
@@ -2135,9 +2972,9 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
                 term = n['subs_term'] if subs else n['term']
                 if term in clean_text or term in line:
                     return None
-                sequence = n['sequences'].get(m_type or 'subs', '')
-                if sequence and (' ' + sequence + ' ') in (' ' + (row_bases or '') + ' '):
-                    return None
+                for sequence in n['sequences'].get(m_type or 'subs', ()):
+                    if (' ' + sequence + ' ') in (' ' + (row_bases or '') + ' '):
+                        return None
             if bound and bound_auxiliary_in_row(bound, row_bases, row_readings) is False:
                 return None
             if (not r_terms and not is_exact_phrase and ' ' not in clean_q
@@ -2168,8 +3005,14 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
                     return None
             native = subs and has_native_ruby(line)
             char_count = r[6] if r[6] is not None and not native else calculate_display_length(line, m_type or "subs")
-            return (line, r[0], m_type, _result_folder(m_type, r[2]),
-                    sentence_score(line, row_q, is_exact, char_count), char_count)
+            fkey = (m_type, r[2])
+            folder_name = folder_memo.get(fkey)
+            if folder_name is None:
+                folder_name = folder_memo[fkey] = _result_folder(m_type, r[2])
+            score = (_SCORE_BY_LENGTH[char_count] if 0 <= char_count < len(_SCORE_BY_LENGTH)
+                     else sentence_score(line, row_q, False, char_count))
+            return (line, r[0], m_type, folder_name, score + 0.5 if is_exact else score, char_count)
+        folder_memo = {}
         q_reading = "".join(readings)
         subs_q = media_query(clean_q, 'subs')
 
@@ -2348,11 +3191,21 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
                 wheres.append("instr(line, ?) = 0")
                 where_params.append(own(n['term']))
                 kind = next(kind for table, _, kind in targets if table == table_name)
-                sequence = n['sequences'].get(kind, '')
-                if sequence:
+                for sequence in n['sequences'].get(kind, ()):
                     wheres.append("instr(' ' || base_forms || ' ', ?) = 0")
                     where_params.append(' ' + sequence + ' ')
 
+            if table_name == 'audio' and _audio_only_now():
+                from aobana.search.audiobook import heard_where
+                heard_sql, heard_params = heard_where(next(c for t, c, _ in targets if t == 'audio'), "audio.source_id")
+                wheres.append(heard_sql)
+                where_params.extend(heard_params)
+            if table_name == 'audio':
+                from aobana.search.audiobook import own_where, own_words_out
+                if own_words_out():
+                    own_sql, own_params = own_where("audio.rowid")
+                    wheres.append(own_sql)
+                    where_params.extend(own_params)
             if file:
                 wheres.append("file = ?")
                 where_params.append(file)
@@ -2390,15 +3243,50 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
         if cached is None and cache_key is not None and progress is not None:
             now = time.monotonic()
             entry = {"start": search_started or now, "phase": "query", "table": None, "table_start": now,
-                     "sql_seconds": {}, "pass_done": 0, "pass_base": 0, "pass_total": 0, "pass_start": None,
-                     "workers": 1, "delay": search_delay,
-                     "expected_rows": None,
+                     "sql_seconds": {}, "table_runs": {}, "pass_done": 0, "pass_base": 0, "pass_total": 0,
+                     "pass_start": None,
+                     "workers": 1, "delay": search_delay, "max_workers": search_workers, "limit": limit,
+                     "expected_rows": None, "sort": sort,
                      "counts": [(t, *_count_sql(t, m)) for t, c, m in scan_targets if c is not None]}
             with _SEARCH_PROGRESS_LOCK:
                 _SEARCH_PROGRESS[cache_key] = entry
             progress.append(cache_key)
         else:
             entry = None
+
+        # A plain one-word search of many rows reads only the rows its page needs (lazy_order); any other
+        # search, or one it cannot answer, takes the whole scan below with the same answers
+        lazy_out = None
+        if cached is None and runs is None and not scan_only and cache_key is not None:
+            from aobana.search import lazy_order
+            if entry is not None and abort_flag is not None:
+                entry.update(phase="lazy", lazy_start=time.monotonic(), lazy_done=0, lazy_counted=None)
+                _LAZY_READS[id(abort_flag)] = entry
+            try:
+                lazy_out = lazy_order.try_page({
+                    "engine": sys.modules[__name__], "targets": scan_targets, "build_where": build_where,
+                    "pass1": pass1, "sort": sort, "offset": offset, "limit": limit, "folder_set": folder_set,
+                    "colliding": colliding, "folder_media": folder_media, "dbs": dbs, "q": q, "exact": exact,
+                    "media": media, "db_epub": db_epub, "db_manga": db_manga, "abort_flag": abort_flag,
+                    "search_workers": search_workers, "search_delay": search_delay,
+                    "search_started": search_started, "cache_key": cache_key, "r_terms": r_terms,
+                    "r_neg": r_neg, "neg_info": neg_info, "is_exact_phrase": is_exact_phrase,
+                    "literal_terms": literal_terms, "bound": bound, "learn_mode": learn_mode,
+                    "base_groups": base_groups, "clean_q": clean_q, "file": file,
+                    "keep_text": learn_vocab is not None})
+            except lazy_order.Fallback:
+                lazy_out = None
+            finally:
+                if lazy_out is not None:
+                    _lazy_step(abort_flag, "end")
+                if abort_flag is not None and _LAZY_READS.get(id(abort_flag)) is entry:
+                    _LAZY_READS.pop(id(abort_flag), None)
+                if entry is not None and lazy_out is None:
+                    # Not one the bands answer: the whole scan below, timed as before
+                    entry["phase"] = "query"
+        if lazy_out is not None:
+            cached = {"lazy": True}
+            cached_page = lazy_out[0]
 
         if cached is None and computing is not None:
             computing.append(_computing_enter())
@@ -2429,15 +3317,13 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
             f_filter = target_folders if runs is not None else None
             m_runs = runs.get(m_type) if isinstance(runs, dict) else (runs if m_type == "epub" else None)
             run_clause, run_params = where_clause, where_params
-            if m_runs is not None and not named and table_name in leads:
+            if m_runs is not None and table_name in leads:
                 run_wheres, run_params, _ = build_where(table_name, (_SLICE_LO, _SLICE_HI))
                 run_clause = f"WHERE ({' AND '.join(run_wheres)})"
             table_workers =search_workers if search_workers > 1 and not _small_table(db_conn, table_name) else 1
             table_parallel = parallel_ok and table_workers > 1
-            if entry is not None:
-                entry.pop('chrono_deadline', None)
-            if entry is not None and not scan_only and q and sort == 'chrono' and table_workers > 1 and not file:
-                entry['chrono_deadline'] = deadline
+            # No handoff in the middle of a 時系列順 scan: the workers started over and threw its work
+            # away. A later table still starts on them once the deadline has passed.
             try:
                 chrono_parallel = None
                 if not scan_only and q and sort == 'chrono' and table_workers > 1 and not file and time.monotonic() >= deadline:
@@ -2484,16 +3370,6 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
                     lean, seen = _scan_runs(db_conn, cols, run_clause, run_params, m_runs, table_name,
                                             sort, m_type, pass1, abort_flag, entry,
                                             folder_filter=f_filter)
-            except _ChronoHandoff:
-                entry.pop('chrono_deadline',None)
-                combined = _parallel_chrono_runs(db_conn,table_name,m_type,q,exact,seed,m_runs,target_folders,search_workers,abort_flag,entry,ruby_only,learn)
-                if combined is not None:
-                    lean,seen = combined
-                else:
-                    if m_runs is not None:
-                        lean,seen = _scan_runs(db_conn,cols,run_clause,run_params,m_runs,table_name,sort,m_type,pass1,abort_flag,entry,folder_filter=f_filter)
-                    else:
-                        lean,seen = _scan_rows(db_conn,cols,where_clause,where_params,sort,m_type,pass1,abort_flag,entry)
             except sqlite3.OperationalError as e:
                 if "interrupted" in str(e):
                     raise
@@ -2536,12 +3412,19 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
             if entry is not None:
                 spent = time.monotonic() - entry["table_start"]
                 entry["sql_seconds"][table_name] = spent
+                entry["table_runs"][table_name] = (spent, entry.get("parallel_start") is not None, seen)
                 alone = not (computing and computing[-1]["shared"])
+                if alone:
+                    _learn_table_row(sort, table_name, "reading" if r_terms or r_neg else
+                                     "match" if "MATCH" in wheres[0] else "like",
+                                     entry.get("parallel_start") is not None, spent, seen)
                 if r_terms or r_neg:
                     _learn_cost("reading", spent, seen, alone=alone, workers=entry.get("workers", 1), min_rows=2000)
                 elif "MATCH" in wheres[0]:
                     _learn_cost(table_name, spent, seen, alone=alone, workers=entry.get("workers", 1))
 
+    if entry is not None:
+        _learn_worker_ratio(entry)
     if scan_only:
         return valid_results, scan_raw_lines, total_seen
 
@@ -2583,13 +3466,20 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
         cached_page = _result_cache_page(cached, cached_sel[offset:offset + limit], targets,
                                          keep_text=learn_vocab is not None) or []
     if entry is not None:
-        entry["phase"] = "render"
+        entry.update(phase="render", render_start=time.monotonic(), render_rows=len(cached_page or ()))
+        with _SEARCH_PROGRESS_LOCK:
+            entry["render_alone"] = len(_SEARCH_PROGRESS) == 1
+        if lazy_out is None:
+            _finish_learn(entry)
     paginated_chunk = cached_page
-    folder_counts = {}
-    for (m_type, raw), n in cached["folder_counts"].items():
-        k = format_folder_key(m_type, raw, colliding)
-        folder_counts[k] = folder_counts.get(k, 0) + n
-    n_valid = len(cached_sel)
+    if q and lazy_out is not None:
+        folder_counts, n_valid = lazy_out[1], lazy_out[2]
+    else:
+        folder_counts = {}
+        for (m_type, raw), n in cached["folder_counts"].items():
+            k = format_folder_key(m_type, raw, colliding)
+            folder_counts[k] = folder_counts.get(k, 0) + n
+        n_valid = len(cached_sel)
 
     hl_by_media = {}
     custom_ids = [r["rowid"] for r in paginated_chunk if r.get("media_type") == 'custom']
@@ -2616,6 +3506,7 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
             row_dict["display_line"] = highlight_and_furigana(line, hl["content_bases"], hl["q"], mark=False, bold=True, base_groups=hl["base_groups"], readings=hl["readings"], reading_terms=hl["reading_terms"], mark_guessed=True, work=work_key(row_dict.get("media_type") or "subs", row_dict["file"]))
         results.append(row_dict)
     add_manga_pages(results, db_manga)
+    add_audio_times(results, dbs.get('audio'))
 
     if q:
         global_counts = folder_counts
@@ -2624,6 +3515,8 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
     else:
         global_total = get_db_total(dbs, db_epub, media, db_manga)
     has_more = (offset + limit) < n_valid
+    if entry is not None:
+        _render_learn(entry)
     return results, global_counts, global_total, all_folders, has_more
 
 
@@ -2637,3 +3530,6 @@ def reset_caches():
     GLOBAL_MANGA_TITLES.clear()
     GLOBAL_DB_TOTALS.clear()
     GLOBAL_FOLDER_COUNTS.clear()
+    _LEN_BYTES.clear()
+    from aobana.search import lazy_order
+    lazy_order.reset()

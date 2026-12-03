@@ -16,10 +16,45 @@
         store.set('aobana_boot', boot);
       }
     })();
+    // A page being left: Firefox fails every request still running as soon as the next page starts
+    // loading (a tab, a link, a reload, the address bar), and this one stays on screen until that
+    // page arrives. Such a failure counts as a cancel (an AbortError, which every caller passes
+    // over), so the page being left shows no 「エラーが発生しました。」. The
+    // page's own moves say so as they start (the Navigation API); the browser's own (a reload, the
+    // address bar) only through beforeunload, listened to only while a request runs: Firefox keeps
+    // no page with a request running in its back-forward cache anyway. A load that never ends
+    // (stopped, a download) frees the page again after 10 s.
+    let pageLeavingAt = 0;
+    function pageLeaving() { return pageLeavingAt > 0 && Date.now() - pageLeavingAt < 10000; }
+    function markPageLeaving() { pageLeavingAt = Date.now(); }
+    if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+      window.navigation.addEventListener('navigate', e => {
+        if (e.destination && !e.destination.sameDocument && !e.downloadRequest) markPageLeaving();
+      });
+    }
+    window.addEventListener('pageshow', () => { pageLeavingAt = 0; });
+    function isCancel(e) { return !!e && e.name === 'AbortError'; }
+    function asLeftPage(err) {
+      return pageLeaving() && !isCancel(err) ? new DOMException('The page is being left', 'AbortError') : err;
+    }
+    (function () {
+      let running = 0;
+      const begin = () => { if (running++ === 0) window.addEventListener('beforeunload', markPageLeaving); };
+      const end = () => { if (--running === 0) window.removeEventListener('beforeunload', markPageLeaving); };
+      const watched = promise => { begin(); return promise.catch(err => { throw asLeftPage(err); }).finally(end); };
+      const pageFetch = window.fetch.bind(window);
+      window.fetch = (...args) => watched(pageFetch(...args));
+      for (const m of ['json', 'text', 'blob', 'arrayBuffer']) {
+        const read = Response.prototype[m];
+        if (read) Response.prototype[m] = function () { return watched(read.call(this)); };
+      }
+    })();
     function esc(s) {
       return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
     }
     function fmt(n) { return Number(n || 0).toLocaleString(LANG === 'ja' ? 'ja-JP' : 'en-US'); }
+    // A count after a label: 「メモ（2）」 in Japanese (style guide J6), "Notes (2)" in English
+    function countLabel(label, n) { return LANG === 'ja' ? `${label}（${fmt(n)}）` : `${label} (${fmt(n)})`; }
     if (document.getAnimations) {
       let animSync = 0;
       new MutationObserver(() => {
@@ -61,10 +96,10 @@
     const TOUCH_ONLY = !!(window.matchMedia && matchMedia('(hover: none) and (pointer: coarse)').matches);
     const LABEL_CONTROLS = '.brand, .nav-tab, .seg-btn, .dd-btn, .dd-item, .exact-chip, .sq-btn, .btn, .icon-btn, '
       + '.search-btn, .reveal-btn, .path-back, .path-crumbs, .modal-close, .menu-btn, .sidebar-more, .media-kind, summary, label[for], '
-      + '.rm-topbar-title, .rm-drawer-head, .rm-set-label, .rm-range-val, .rm-footer, .rm-toc-group, .rm-toc-item, '
+      + '.rm-topbar-title, .rm-drawer-head, .rm-set-label, .rm-range-val, .rm-footer, .rm-toc-bm-item, '
       + '.rm-bm-where, .rm-bm-name, .rm-toast, .rm-sub-ts, .rm-font-btn, .rm-font-opt, .rm-note-place, .rm-fallback-banner, '
-      + '.anki-check, .anki-deck, .known-cols label, .an-keeper-label, .history-chip button, .filter-chip button, .guide-toc-list a, .quit-note'
-      + (TOUCH_ONLY ? ', .folder-link, .media-row, .filter-chip' : '');
+      + '.anki-check, .anki-deck, .known-cols label, .an-keeper-label, .audio-volume, .history-chip button, .filter-chip button, .guide-toc-list a, .quit-note'
+      + (TOUCH_ONLY ? ', .folder-link, .media-row, .filter-chip, .history-chip a, .rm-search-row, .episode-header, .rm-toc-group, .rm-toc-item' : '');
     function hideLabelText(node) {
       const parent = node.parentElement;
       if (!parent || !node.data.trim() || parent.closest('svg, style, script, textarea, select, option')) return;
@@ -237,6 +272,7 @@
       ['#rm-bm-menu:not([hidden])', '#rm-bm-menu, #rm-bm-btn'],
       ['.topbar.open', '.topbar'],
       ['.guide-toc-list:not([hidden])', '.guide-toc'],
+      ['.audio-speed.open', '.audio-speed'],
     ];
     let outsideShield = null;
     function clearOutsideShield() {
@@ -284,6 +320,13 @@
         shieldTapPoint(hit.x, hit.y);
       }
     }
+    const FIELD_GROUPS = '.lib-edit, .fav-box, .fav-note, .rm-notes-composer, .rm-note-item';
+    document.addEventListener('mousedown', e => {
+      const field = document.activeElement;
+      if (!field || !field.matches || !field.matches('input[type=text], input:not([type]), textarea')) return;
+      const group = e.target.closest && e.target.closest('button') && e.target.closest(FIELD_GROUPS);
+      if (group && group.contains(field)) e.preventDefault();
+    }, true);
     let activeControlClick = null;
     document.addEventListener('pointerdown', clearTapShield, true);
     document.addEventListener('mousedown', e => {
@@ -325,6 +368,27 @@
         reclaimFoldSpacer(findFoldScroller(e.target, true));
       }
     }, true);
+    // A button a click or a tap focused takes the keyboard's focus ring in Chromium at the next key
+    // (:focus-visible), even a key the page acts on elsewhere: ▷ kept the ring while ← and → moved
+    // the audio to other lines. Such a key lets the click's focus go (releaseClickFocus); a focus
+    // the keyboard gave stays, ring and all.
+    let clickFocused = null, pointerLast = false;
+    document.addEventListener('pointerdown', () => { pointerLast = true; }, true);
+    document.addEventListener('keydown', () => { pointerLast = false; }, true);
+    document.addEventListener('focusin', e => { clickFocused = pointerLast ? e.target : null; }, true);
+    function isClickFocus(el) {
+      return !!el && el === clickFocused && el === document.activeElement
+        && !el.matches('input, textarea, select, [contenteditable="true"], [role="textbox"], [role="slider"]');
+    }
+    function releaseClickFocus() {
+      const el = document.activeElement;
+      if (!isClickFocus(el)) return;
+      clickFocused = null;
+      // Reading mode keeps its keys on its page, which draws no ring
+      const stage = typeof isReadingModeOpen === 'function' && isReadingModeOpen() && document.getElementById('rm-stage');
+      if (stage && stage !== el) { try { stage.focus({ preventScroll: true }); } catch (e) {} }
+      else el.blur();
+    }
     function setLang(lang) {
       store.set('lang', lang);
       location.reload();
@@ -336,7 +400,6 @@
     // (prefers-color-scheme), so a browser set to light or dark on its own wins over the system.
     // index.html paints the same.
     // In each pair the tinted theme comes first, as shown in Settings; Paper and Night are the defaults.
-    const THEMES = ['haze', 'paper', 'night', 'midnight'];
     const THEMES_LIGHT = ['haze', 'paper'];
     const THEMES_DARK = ['night', 'midnight'];
     // Each theme's page colour, for the phone browser's bar (meta theme-color).
@@ -554,12 +617,14 @@
       try { return JSON.parse(document.getElementById('aobana-media').textContent); }
       catch (e) { return { on: { subs: true, books: true }, setup: false }; }
     })();
-    const MEDIA_ON = { subs: !!MEDIA_BOOT.on.subs, epub: !!MEDIA_BOOT.on.books, manga: !!MEDIA_BOOT.on.manga, custom: !!MEDIA_BOOT.on.custom };
-    const MEDIAS_ALL = ['all', 'subs', 'epub', 'manga', 'custom'];
+    const MEDIA_ON = { subs: !!MEDIA_BOOT.on.subs, epub: !!MEDIA_BOOT.on.books, manga: !!MEDIA_BOOT.on.manga, custom: !!MEDIA_BOOT.on.custom, audio: !!MEDIA_BOOT.on.audio };
+    const MEDIAS_ALL = ['all', 'subs', 'epub', 'manga', 'audio', 'custom'];
     const MEDIAS_ON = MEDIAS_ALL.slice(1).filter(m => MEDIA_ON[m]);
     const MEDIAS = MEDIAS_ON.length > 1 ? ['all', ...MEDIAS_ON] : MEDIAS_ON.length ? MEDIAS_ON : ['all'];
-    function mediaLabel(m) {
-      return t(m === 'all' ? (MEDIAS_ON.length === 2 ? 'media_both' : 'media_all') : 'media_' + m);
+    // `button`: a media button's label, an audiobook's short (ｵｰﾃﾞｨｵﾌﾞｯｸ, Audio); a menu and a sentence name it in full
+    function mediaLabel(m, button) {
+      if (m === 'all') return t(MEDIAS_ON.length === 2 ? 'media_both' : 'media_all');
+      return t(button && m === 'audio' ? 'media_audio_button' : 'media_' + m);
     }
     const SORT = SORTS.includes(PARAMS.get('sort')) ? PARAMS.get('sort')
                : (SORTS.includes(store.get('sort')) ? store.get('sort') : 'recommended');
@@ -680,8 +745,8 @@
     }
 
     const FAV_TEXT = new Set(['id', 'legacy_id', 'line', 'file', 'media_type', 'title', 'folder', 'original_q',
-      'readings', 'base_forms', 'clean_text']);
-    const FAV_INT = new Set(['rowid', 'page', 'char_count']);
+      'readings', 'base_forms', 'clean_text', 'note']);
+    const FAV_INT = new Set(['rowid', 'page', 'char_count', 'note_at']);
     const FAV_HTML = new Set(['display_line', 'context']);
     function cleanFavorite(s) {
       if (!s || typeof s !== 'object' || typeof s.line !== 'string') return null;
@@ -776,7 +841,28 @@
     const API_HEADERS = { 'X-Aobana': '1' };
     function apiPost(url, body) {
       return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...API_HEADERS }, body: JSON.stringify(body || {}) })
-        .then(r => r.json());
+        .then(r => r.json()).then(res => { if (res && res.error === 'file_busy') showFileBusy(); return res; });
+    }
+    // A save another program kept from its file (app.py _file_busy): one notice, in Reading mode's
+    // own place when it is open, else at the foot of the page; the old file is kept
+    function showFileBusy() {
+      showFileBusy.at = Date.now();
+      if (typeof isReadingModeOpen === 'function' && isReadingModeOpen() && typeof rmToast === 'function') { rmToast(t('file_busy')); return; }
+      let el = document.querySelector('.app-toast');
+      if (!el) {
+        el = document.createElement('div');
+        el.className = 'rm-toast app-toast';
+        el.setAttribute('role', 'alert');
+        document.body.appendChild(el);
+      }
+      el.textContent = t('file_busy');
+      el.hidden = false;
+      clearTimeout(showFileBusy.timer);
+      showFileBusy.timer = setTimeout(() => { el.hidden = true; }, 5000);
+    }
+    // A request of its own (a DELETE) that a held file answered gives the same notice
+    function checkFileBusy(r) {
+      if (r && r.status === 503) r.clone().json().then(d => { if (d && d.error === 'file_busy') showFileBusy(); }).catch(() => {});
     }
     let serverSearchInFlight = 0;
     function cancelServerSearch(grace) {
@@ -823,6 +909,38 @@
         empty.textContent = t('no_results');
       }
     }
+    // The line playing moves down a still page, and the page moves only when the line leaves the
+    // band from a fifth to two thirds of the view, putting it a third of the way down. Centring every
+    // line lit each one below the middle and then slid it back up, sentence after sentence.
+    // sc: the scroller, or the window. A caller with a scroll guard raises it only when this scrolls.
+    function audioFollowNeeds(line, sc) {
+      const box = sc ? sc.getBoundingClientRect() : null;
+      const top = box ? box.top : 0;
+      const bar = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--audio-bar-height')) || 0;
+      const h = box ? box.height : window.innerHeight - (document.documentElement.classList.contains('audio-open') ? bar : 0);
+      const r = line.getBoundingClientRect();
+      if (r.height <= 0 || h <= 0) return null;
+      if (r.top - top >= h * 0.2 && r.bottom - top <= h * 0.66) return null;
+      return r.top - (top + h / 3);
+    }
+    function audioFollowScroll(line, sc, behavior) {
+      const dy = audioFollowNeeds(line, sc);
+      if (dy === null) return false;
+      (sc || window).scrollBy({ top: dy, behavior });
+      return true;
+    }
+    // The middle of the page the player bar leaves (player-ui.js: a search card playing)
+    function audioCentreScroll(el, behavior) {
+      const bar = document.documentElement.classList.contains('audio-open')
+        ? parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--audio-bar-height')) || 0 : 0;
+      // Between the top bar (with any row docked in it) and the player's bar; the bar's height, as
+      // it stands once stuck to the top: still at the page's start, it floats a gap lower
+      const top = document.querySelector('.topbar')?.getBoundingClientRect().height || 0;
+      const r = el.getBoundingClientRect();
+      if (r.height <= 0) return;
+      window.scrollBy({ top: (r.top + r.bottom) / 2 - (top + window.innerHeight - bar) / 2, behavior });
+    }
+
     function busyLine(pad) {
       return `<div class="status-line" style="padding:${pad};">${esc(t('search_busy'))}</div>`;
     }
@@ -923,10 +1041,11 @@
       if (typeof setMenu === 'function') setMenu(false);
     }
     const BACK_LAYERS = [
-      ['reader', () => typeof isReadingModeOpen === 'function' && isReadingModeOpen(), () => closeReadingMode(true)],
+      ['reader', () => typeof isReadingModeOpen === 'function' && isReadingModeOpen(), () => rmCloseFromBack()],
       ['rm-toc', () => shownById('rm-toc-drawer'), () => rmToggleToc(false)],
       ['rm-settings', () => shownById('rm-settings-panel'), () => rmToggleSettings(false)],
       ['rm-notes', () => shownById('rm-notes-panel'), () => rmToggleNotes(false)],
+      ['rm-search', () => shownById('rm-search-panel'), () => rmToggleSearch(false)],
       ['rm-bm', () => shownById('rm-bm-menu'), () => { document.getElementById('rm-bm-menu').hidden = true; rmFocusStage(); }],
       ['modal', () => !!closableModal(), () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))],
       ['sheet', () => document.documentElement.classList.contains('sheet-open'), () => closeTitleSheet()],

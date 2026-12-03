@@ -8,7 +8,7 @@ from pathlib import Path
 from aobana.search.result_cache import _result_folder
 
 VERSION = '1'
-TABLES = {'subs': 'subtitles', 'epub': 'epubs', 'manga': 'manga', 'custom': 'custom'}
+TABLES = {'subs': 'subtitles', 'epub': 'epubs', 'manga': 'manga', 'custom': 'custom', 'audio': 'audio'}
 POOL_MIN_ROWS = 2_000_000
 SAVE_EVERY = 30.0
 
@@ -30,7 +30,9 @@ def ready(conn, media):
     try:
         row = conn.execute("SELECT v FROM meta WHERE k = ?", (_key(table),)).fetchone()
         return row is not None and row[0] == _stamp(conn, table)
-    except sqlite3.Error:
+    except sqlite3.Error as error:
+        from aobana.utils import reraise_interrupted
+        reraise_interrupted(error)
         return False
 
 
@@ -70,6 +72,13 @@ def _titles(conn, media):
             if kind not in ('txt', 'md') or has_clip:
                 by_line.add(_result_folder(media, file))
             rows.append((sid, file_hash, file, lo, hi))
+    elif media == 'audio':
+        # An audiobook's rows are named by their own file column (title\volume), not by its relpath.
+        # A book's rows are one run, which its chapters and its line count give: the sentences are not read
+        from aobana.search.audiobook import book_spans
+        names = {i: (h, title + chr(92) + volume) for i, h, title, volume in conn.execute(
+            "SELECT id, file_hash, title, volume FROM sources")}
+        rows = [(sid, *names[sid], lo, hi) for lo, hi, sid in book_spans(conn)]
     else:
         names = {i: (h, rel) for i, h, rel in conn.execute("SELECT id, file_hash, relpath FROM sources")}
         rows = ((sid, *names.get(sid, ('', str(sid))), lo, hi) for sid, lo, hi in conn.execute(
@@ -95,7 +104,9 @@ def runs(conn, media):
         if media == 'epub' and conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'chapters'").fetchone() is None:
             return None
         titles, by_line = _titles(conn, media)
-    except sqlite3.Error:
+    except sqlite3.Error as error:
+        from aobana.utils import reraise_interrupted
+        reraise_interrupted(error)
         return None
     spans = sorted((lo, hi, title) for title, rs in titles.items() for _, _, lo, hi in rs)
     if any(b[0] <= a[1] for a, b in zip(spans, spans[1:])):

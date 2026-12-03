@@ -18,9 +18,15 @@
         const card = document.createElement('div');
         card.className = 'rm-manga-db-page';
         card.dataset.page = String(pg.page);
-        const head = `<div class="rm-manga-db-head">${esc(t('page_n', { n: fmt(pg.page) }))}</div>`;
+        // In Japanese the page number stands upright up to three digits (12 ページ); English stays sideways as a whole
+        const num = String(pg.page);
+        const label = LANG === 'ja' && /^[0-9]{1,3}$/.test(num)
+          ? esc(t('page_n', { n: '#' })).replace('#', `<span class="rm-tcy">${num}</span>`)
+          : esc(t('page_n', { n: fmt(pg.page) }));
+        const head = `<div class="rm-manga-db-head">${label}</div>`;
         const body = (pg.blocks || []).map(b => `<p class="rm-db-line">${b.html || esc(b.text || '')}</p>`).join('') || `<p class="muted">${esc(t('rm_no_content'))}</p>`;
         card.innerHTML = head + body;
+        rmAutoTcy(card);
         return card;
       }
       const pageEl = document.createElement('div');
@@ -100,7 +106,7 @@
         rmSyncZoomPill();
         return;
       }
-      const useEdgeInset = window.innerWidth > 720;
+      const useEdgeInset = !rmPhoneLayout();
       const edgePx = useEdgeInset ? Math.ceil(mStage.clientWidth * RM_EDGE_ROOM) : 0;
       const padX = (useEdgeInset && mStage.clientWidth - edgePx * 2 >= 260) ? (edgePx * 2 + 12) : 4;
       const sw = Math.max(100, mStage.clientWidth - padX);
@@ -363,7 +369,18 @@
           if (e.shiftKey) rmPz.tx -= e.deltaY;
           else { rmPz.tx -= e.deltaX; rmPz.ty -= e.deltaY; }
           rmApplyPzTransform();
+          return;
         }
+        // At fit, the wheel turns the page (スクロールでページ送り), as in the text reader: down or left is the next page
+        const raw = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : -e.deltaX;
+        if (Math.abs(raw) < 4) return;
+        e.preventDefault();
+        if (rmGetPrefs().scroll_turn_page === false) return;
+        if (rmTextSelected()) return;
+        const now = Date.now();
+        if (now - rmWheelLock < 120) return;
+        rmWheelLock = now;
+        rmTurnMangaPage(raw > 0 ? 1 : -1);
       }, { passive: false });
 
       mStage.addEventListener('mousedown', e => {
@@ -387,7 +404,18 @@
       });
 
       mStage.addEventListener('click', e => {
-        if (isStrip) return;
+        if (isStrip) {
+          // Text cards on a touch screen: with furigana on hover, a tap shows one word's reading.
+          if (isText && window.matchMedia && window.matchMedia('(hover: none)').matches && rmGetPrefs().furigana === 'hover'
+              && !(window.getSelection && String(window.getSelection()).trim())) {
+            const ruby = e.target.closest('ruby');
+            const was = !!(ruby && ruby.classList.contains('rm-ruby-open'));
+            mStage.querySelectorAll('ruby.rm-ruby-open').forEach(r => r.classList.remove('rm-ruby-open'));
+            if (ruby && !was) ruby.classList.add('rm-ruby-open');
+            rmSyncFuriganaAria();
+          }
+          return;
+        }
         if (rmPz.moved) { rmPz.moved = false; return; }
         if (e.target.closest('.rm-text-box, a, button')) return;
         if (rmEdgeNavActive() && rmEdgeHitSide(e.clientX, mStage)) {
@@ -403,15 +431,18 @@
 
       mStage.ontouchstart = e => {
         if (isStrip || e.touches.length !== 1 || rmPz.scale > rmPz.fitScale * 1.05) return;
-        rmState.touchStart = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now() };
+        rmState.touchStart = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now(), sel: rmTextSelected() };
       };
       mStage.ontouchend = e => {
         if (isStrip || !rmState.touchStart || !e.changedTouches.length) return;
         const dx = e.changedTouches[0].clientX - rmState.touchStart.x;
         const dy = e.changedTouches[0].clientY - rmState.touchStart.y;
         const dt = Date.now() - rmState.touchStart.t;
+        const hadSel = rmState.touchStart.sel;
         rmState.touchStart = null;
         if (rmGetPrefs().scroll_turn_page === false) return;
+        // As in the text reader: with a box's text selected a swipe turns nothing; the keys and the edge taps do
+        if (hadSel || rmTextSelected()) return;
         if (dt < 500 && Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.5) {
           rmTurnMangaPage(dx > 0 ? 1 : -1);
         }

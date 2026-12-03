@@ -46,7 +46,7 @@ if hasattr(sys.stdout, 'reconfigure'):
 if hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
-from sudachipy import tokenizer, dictionary
+from sudachipy import tokenizer
 from datetime import datetime
 
 from aobana import paths
@@ -56,18 +56,18 @@ DB_PATH = paths.epub_db()
 
 _TOKENIZER = None
 mode = tokenizer.Tokenizer.SplitMode.A
-from aobana.utils import sudachi_dictionary, sudachi_pieces as _sudachi_pieces
+from aobana.utils import sudachi_tokenizer, sudachi_pieces as _sudachi_pieces
 
 
 def get_tokenizer():
     global _TOKENIZER
     if _TOKENIZER is None:
-        _TOKENIZER = sudachi_dictionary().create()
+        _TOKENIZER = sudachi_tokenizer()
     return _TOKENIZER
 
 from aobana.utils import (
     BOOK_RUBY_RE, BOOK_BAR_RUBY_RE,
-    norm_relpath, INDEX_FORMAT, is_outdated, ensure_format_column, compact_if_worth, stop_requested, write_tokenizer_meta, ruby_index_extras, fold_compat, parallel_map, append_filtered_rows, refresh_auto_filtered,
+    norm_relpath, INDEX_FORMAT, is_outdated, ensure_format_column, compact_if_worth, stop_requested, write_tokenizer_meta, ruby_index_extras, fold_compat, append_filtered_rows, refresh_auto_filtered,
     held_removals, ALLOW_REMOVAL_FLAG, name_key, start_output, emit, say, file_sha256, ensure_stat_columns,
 )
 

@@ -83,6 +83,52 @@ def _anki_sources():
     return sorted(out, key=lambda x: x[0], reverse=True)
 
 
+def _choice(sel):
+    return {"profile": sel.get("profile"), "subdecks": sel.get("subdecks", True) is not False,
+            "decks": {int(d["id"]): str(d.get("name") or "") for d in sel.get("decks") or []},
+            "rule": sel.get("rule") or {"kind": "mature", "ivl": DEFAULT_IVL},
+            "skip": bool(sel.get("skip_suspended")), "fields": sel.get("fields") or {}}
+
+
+def same_decks(a, b):
+    a, b = _choice(a), _choice(b)
+    return (a["profile"] == b["profile"] and set(a["decks"]) == set(b["decks"])
+            and a["subdecks"] == b["subdecks"] and set(a["fields"]) == set(b["fields"]))
+
+
+_RULE_WIDTH = {"mature": 0, "reviewed": 1, "all": 2}
+
+
+def inside(a, b):
+    a, b = _choice(a), _choice(b)
+    if a["profile"] != b["profile"] or (a["subdecks"] and not b["subdecks"]):
+        return False
+    parents = [n + "::" for n in b["decks"].values() if n] if b["subdecks"] else []
+    if any(did not in b["decks"] and not any(name.startswith(p) for p in parents)
+           for did, name in a["decks"].items()):
+        return False
+    if any(b["fields"].get(mid) != pair for mid, pair in a["fields"].items()):
+        return False
+    if b["skip"] and not a["skip"]:
+        return False
+    wa, wb = _RULE_WIDTH.get(a["rule"].get("kind"), 0), _RULE_WIDTH.get(b["rule"].get("kind"), 0)
+    if wa != wb:
+        return wb > wa
+    return wa != 0 or int(b["rule"].get("ivl", DEFAULT_IVL)) <= int(a["rule"].get("ivl", DEFAULT_IVL))
+
+
+def _tidy(sid):
+    lists = _anki_sources()
+    mine = next((sel for _s, found, sel in lists if found == sid), None)
+    if mine is None:
+        return [], None
+    others = [(found, sel) for _s, found, sel in lists if found != sid]
+    gone = [found for found, sel in others if same_decks(mine, sel) or inside(sel, mine)]
+    bigger = next((found for found, sel in others if found not in gone and inside(mine, sel)), None)
+    names = {r["id"]: r["name"] for r in known_words._read_sources()}
+    return [names[g] for g in known_words.remove_lists(gone) if g in names], bigger
+
+
 def guess_fields(fields, saved=None):
     if saved and saved.get("expression") in fields and (not saved.get("reading") or saved["reading"] in fields):
         return saved["expression"], saved.get("reading") or ""
@@ -204,7 +250,15 @@ def import_selection(raw, replace=None):
                                          fmt="reibun")
     except known_words.KnownWordsError as error:
         raise _no_words(error)
-    return {**counts, "source": source}
+    removed, bigger = _tidy(source["id"])
+    if bigger:
+        try:
+            got = update(bigger)
+        except (AnkiError, known_words.KnownWordsError):
+            return {**counts, "source": source, "removed": removed}
+        return {**got, "into": source["name"],
+                "removed": [n for n in removed + got.get("removed", []) if n != source["name"]]}
+    return {**counts, "source": source, "removed": removed}
 
 
 def update(sid):

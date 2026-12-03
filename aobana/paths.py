@@ -26,7 +26,7 @@ INSTALLED = os.path.exists(MARKER_PATH)
 
 DATA_FOLDER = "data"
 
-DB_NAMES = ("subs.db", "epub.db", "manga.db", "custom.db")
+DB_NAMES = ("subs.db", "epub.db", "manga.db", "custom.db", "audio.db")
 DB_COMPANION_DBS = ("search_cache.db", "analysis.db")
 DB_COMPANIONS = ("filtered.tsv", "analysis.json", "analysis.view.jsonl", "analysis-attempt.json", "estimate.json",
                  "media_cache.json", "media_inner.json.gz", "coverage_cache.json", "library_summary.json", "library_figures.json",
@@ -189,7 +189,7 @@ def start_companions():
     _COMPANION_ERRORS.clear()
     outcomes = []
     roots = dict.fromkeys(os.path.dirname(os.path.abspath(getter()))
-                         for getter in (subs_db, epub_db, manga_db, custom_db))
+                         for getter in (subs_db, epub_db, manga_db, custom_db, audio_db))
     for root in roots:
         _FLAT_COMPANION_ROOTS.discard(root)
         try:
@@ -229,6 +229,7 @@ def _source_store():
 STORE_DIR = _user_data_dir() if INSTALLED else (os.environ.get("AOBANA_DATA_DIR") or _source_store())
 CONFIG_PATH = os.path.join(STORE_DIR, "config.json")
 KEPT_TAB_PATH = os.path.join(STORE_DIR, "kept-tab")
+START_PLACE_PATH = os.path.join(STORE_DIR, "start-place")
 
 
 def _read_json(path, preserve_bad=False):
@@ -251,7 +252,7 @@ def _read_json(path, preserve_bad=False):
         return {}
 
 
-MEDIA_NAMES = ("Subtitles", "Books", "Manga", "Custom")
+MEDIA_NAMES = ("Subtitles", "Books", "Manga", "Custom", "Audiobooks")
 
 
 def make_source_folders():
@@ -344,8 +345,9 @@ def _load_config():
     return cfg
 
 
-MEDIA_KINDS = ("subs", "books", "manga", "custom")
-MEDIA_DIR_KEYS = {"subs": "subs_dir", "books": "books_dir", "manga": "manga_dir", "custom": "custom_dir"}
+MEDIA_KINDS = ("subs", "books", "manga", "custom", "audio")
+MEDIA_DIR_KEYS = {"subs": "subs_dir", "books": "books_dir", "manga": "manga_dir", "custom": "custom_dir",
+                  "audio": "audio_dir"}
 MEDIA_DIR_LIST_KEYS = {kind: key + 's' for kind, key in MEDIA_DIR_KEYS.items()}
 
 
@@ -356,6 +358,10 @@ def media_enabled(kind, cfg=None):
         return bool(media[kind])
     if kind == "custom":
         return False
+    if kind == "audio":
+        # On once a folder was named for it: no copy from before it has one, and its default
+        # folder is made by nobody
+        return bool(cfg.get("audio_dirs") or cfg.get("audio_dir") or os.environ.get("AUDIO_ROOT_DIR"))
     if kind == "manga":
         if "manga_dirs" in cfg or "manga_dir" in cfg or os.environ.get("MANGA_ROOT_DIR"):
             return bool(manga_dir())
@@ -404,13 +410,27 @@ def _save_config(cfg):
     tmp = f"{CONFIG_PATH}.{os.getpid()}.{threading.get_ident()}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(cfg, fh, ensure_ascii=False, indent=2)
-    for attempt in range(20):
+    # On Windows the replace fails while another thread has config.json open for its read
+    # (load_config runs on every call): replace_file waits that read out.
+    replace_file(tmp, CONFIG_PATH)
+
+
+class FileBusy(PermissionError):
+    pass
+
+
+def replace_file(tmp, path, tries=20):
+    for attempt in range(tries):
         try:
-            os.replace(tmp, CONFIG_PATH)
+            os.replace(tmp, path)
             return
-        except PermissionError:
-            if attempt == 19:
-                raise
+        except PermissionError as error:
+            if attempt == tries - 1:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise FileBusy(*error.args) from error
             time.sleep(0.05)
 
 
@@ -447,9 +467,11 @@ def manga_dir():
 def media_roots(media):
     media = 'epub' if media == 'books' else media
     kind, i, env = {'subs': ('subs', 0, 'SUBS_ROOT_DIR'), 'epub': ('books', 1, 'EPUB_ROOT_DIR'),
-                    'manga': ('manga', 2, 'MANGA_ROOT_DIR'), 'custom': ('custom', 3, 'CUSTOM_ROOT_DIR')}[media]
+                    'manga': ('manga', 2, 'MANGA_ROOT_DIR'), 'custom': ('custom', 3, 'CUSTOM_ROOT_DIR'),
+                    'audio': ('audio', 4, 'AUDIO_ROOT_DIR')}[media]
     if os.environ.get(env):
-        return [os.environ[env]]
+        # Audiobooks keep their subtitles and their audio in two folders as often as in one
+        return os.environ[env].split(os.pathsep) if media == 'audio' else [os.environ[env]]
     cfg = load_config()
     key = MEDIA_DIR_LIST_KEYS[kind]
     if key in cfg:
@@ -506,9 +528,10 @@ def _holds(outer, inner):
 
 
 def set_roots(kind, cfg):
-    env = {"subs": "SUBS_ROOT_DIR", "books": "EPUB_ROOT_DIR", "manga": "MANGA_ROOT_DIR", "custom": "CUSTOM_ROOT_DIR"}[kind]
+    env = {"subs": "SUBS_ROOT_DIR", "books": "EPUB_ROOT_DIR", "manga": "MANGA_ROOT_DIR", "custom": "CUSTOM_ROOT_DIR",
+           "audio": "AUDIO_ROOT_DIR"}[kind]
     if os.environ.get(env):
-        return [os.environ[env]]
+        return os.environ[env].split(os.pathsep) if kind == 'audio' else [os.environ[env]]
     if MEDIA_DIR_LIST_KEYS[kind] in cfg:
         value = cfg[MEDIA_DIR_LIST_KEYS[kind]]
         return [folder for folder in value if isinstance(folder, str) and folder] if isinstance(value, list) else []
@@ -586,6 +609,48 @@ def console_shown(cfg=None):
     return (load_config() if cfg is None else cfg).get("console") == "shown"
 
 
+def search_audio_only(cfg=None):
+    if cfg is None and os.environ.get("AOBANA_VERIFY") == "1":
+        return False
+    return (load_config() if cfg is None else cfg).get("search_audio_only") is True
+
+
+def search_own_words(cfg=None):
+    if cfg is None and os.environ.get("AOBANA_VERIFY") == "1":
+        return True
+    return (load_config() if cfg is None else cfg).get("search_own_words") is not False
+
+
+LINE_PAUSE_KINDS = ("audio",)
+LINE_PAUSE_S = (0.0, 10.0, 0.5)
+
+
+def line_pause(cfg=None):
+    saved = (load_config() if cfg is None else cfg).get("line_pause")
+    saved = saved if isinstance(saved, dict) else {}
+    low, high, start = LINE_PAUSE_S
+    out = {}
+    for kind in LINE_PAUSE_KINDS:
+        item = saved.get(kind) if isinstance(saved.get(kind), dict) else {}
+        s = item.get("s")
+        fits = isinstance(s, (int, float)) and not isinstance(s, bool) and low <= s <= high
+        out[kind] = {"mode": "custom" if item.get("mode") == "custom" else "default",
+                     "s": round(float(s), 1) if fits else start}
+    return out
+
+
+def silence_scan(cfg=None):
+    return (load_config() if cfg is None else cfg).get("silence_scan") is not False
+
+
+def ffmpeg_path(cfg=None):
+    import shutil
+    saved = (load_config() if cfg is None else cfg).get("ffmpeg_path")
+    if isinstance(saved, str) and saved and os.path.isfile(saved):
+        return saved
+    return shutil.which("ffmpeg")
+
+
 def subtitle_tags(cfg=None):
     return (load_config() if cfg is None else cfg).get("subtitle_tags", True) is not False
 
@@ -654,6 +719,77 @@ def custom_db():
     return os.environ.get("CUSTOM_DB_PATH") or os.path.join(db_dir(), "custom.db")
 
 
+def audio_db():
+    return os.environ.get("AUDIO_DB_PATH") or os.path.join(db_dir(), "audio.db")
+
+
+# The first 16 bytes of every SQLite database file.
+SQLITE_HEADER = b"SQLite format 3" + bytes(1)
+
+
+def database_header(path):
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(len(SQLITE_HEADER))
+    except OSError:
+        return None
+
+
+def is_database(path):
+    return database_header(path) == SQLITE_HEADER
+
+
+def open_index(path, table, **connect):
+    if not is_database(path):
+        return None
+    import sqlite3
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, **connect)
+    wait = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    conn.execute("PRAGMA busy_timeout = 0")
+    try:
+        found = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
+    except sqlite3.OperationalError:
+        # locked by an index run: an index all the same, and the query after says busy
+        found = True
+    except sqlite3.DatabaseError:
+        found = None
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {int(wait)}")
+    if found:
+        return conn
+    conn.close()
+    return None
+
+
+def audio_dir():
+    return next(iter(media_roots('audio')), None)
+
+
+# Audiobooks have two kinds of folder. media_roots('audio') are the subtitles folders: their
+# subtitles are read, and the audio inside them is found without a second folder. These are the
+# audio folders: only audio is read from them, a subtitle there is not
+AUDIO_MEDIA_DIRS = "audio_media_dirs"
+
+
+def audio_media_roots(cfg=None):
+    if os.environ.get("AUDIO_MEDIA_DIR") is not None:
+        return [folder for folder in os.environ["AUDIO_MEDIA_DIR"].split(os.pathsep) if folder]
+    value = (load_config() if cfg is None else cfg).get(AUDIO_MEDIA_DIRS)
+    return [folder for folder in value if isinstance(folder, str) and folder] if isinstance(value, list) else []
+
+
+def audio_media_dir():
+    return next(iter(audio_media_roots()), None)
+
+
+def audio_roots_all():
+    out = []
+    for root in media_roots('audio') + audio_media_roots():
+        if root not in out:
+            out.append(root)
+    return out
+
+
 def filtered_list():
     return companion('filtered.tsv')
 
@@ -668,6 +804,20 @@ def known_words_dir():
 
 def backups_dir(*parts):
     return os.path.join(STORE_DIR, "backups", *parts)
+
+
+def moves_dir(*parts):
+    return os.path.join(STORE_DIR, "moves", *parts)
+
+
+def exports_dir():
+    if os.environ.get("AOBANA_DATA_DIR"):
+        return os.path.join(STORE_DIR, "exports")
+    if INSTALLED:
+        return os.path.join(_documents_dir(), "Aobana", "Exports")
+    if os.environ.get("AOBANA_TERMUX") == "1" or os.environ.get("TERMUX_VERSION"):
+        return os.path.join(BASE_DIR, "exports")
+    return os.path.join(STORE_DIR, "exports")
 
 
 def data_file(*parts):

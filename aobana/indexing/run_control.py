@@ -1,9 +1,11 @@
 import ctypes
+import errno
 import functools
 import json
 import os
 import shutil
 import sqlite3
+import struct
 import sys
 import threading
 import time
@@ -35,6 +37,7 @@ class WriterLease:
         if any(name != self.path and _lock_active(name) for name in self.aliases):
             raise RuntimeError('Another index writer owns this database.')
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        made = not os.path.exists(self.path)
         self.fh = open(self.path, 'a+b')
         try:
             if os.path.getsize(self.path) == 0:
@@ -45,10 +48,19 @@ class WriterLease:
                 import msvcrt
                 msvcrt.locking(self.fh.fileno(), msvcrt.LK_NBLCK, 1)
             else:
-                import fcntl
-                fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+                _posix_lock(self.fh, True)
+        except OSError as error:
             self.fh.close()
+            if os.name != 'nt' and error.errno not in _HELD:
+                # No lock can be held here, so none is: say why, and leave no lock file behind
+                # (ENOLCK on a network folder read as another writer for good)
+                if made:
+                    try:
+                        os.remove(self.path)
+                    except OSError:
+                        pass
+                raise RuntimeError(f'This folder cannot lock files ({error.strerror or error}), '
+                                   'so Index library cannot run here.') from None
             raise RuntimeError('Another index writer owns this database.') from None
         return self
 
@@ -60,6 +72,25 @@ def writer_active(db):
     names = paths.writer_lock_paths(db)
     return any(_lock_active(name) for name in names)
 
+
+_NO_FLOCK = {getattr(errno, name) for name in ('ENOSYS', 'EOPNOTSUPP', 'ENOTSUP') if hasattr(errno, name)}
+# The errors of a lock another process holds; any other means this file system cannot lock at all
+_HELD = {getattr(errno, name) for name in ('EAGAIN', 'EWOULDBLOCK', 'EACCES') if hasattr(errno, name)}
+# struct flock as Linux lays it out (macOS orders its fields differently)
+_OFD_LAYOUT = sys.platform.startswith(('linux', 'android'))
+# Linux's F_OFD_SETLK, the same on every architecture; python-build-standalone's fcntl lacks the name
+_F_OFD_SETLK = 37
+
+def _posix_lock(fh, exclusive):
+    import fcntl
+    try:
+        fcntl.flock(fh, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+    except OSError as error:
+        if error.errno not in _NO_FLOCK or not _OFD_LAYOUT:
+            raise
+        kind = fcntl.F_WRLCK if exclusive else fcntl.F_RDLCK
+        fcntl.fcntl(fh.fileno(), getattr(fcntl, 'F_OFD_SETLK', _F_OFD_SETLK),
+                    struct.pack('hhqqi4x', kind, 0, 0, 0, 0))
 
 def _lock_active(name):
     try:
@@ -75,11 +106,10 @@ def _lock_active(name):
                 return True
             msvcrt.locking(fh.fileno(),msvcrt.LK_UNLCK,1)
         else:
-            import fcntl
             try:
-                fcntl.flock(fh,fcntl.LOCK_SH|fcntl.LOCK_NB)
-            except OSError:
-                return True
+                _posix_lock(fh, False)
+            except OSError as error:
+                return error.errno in _HELD
         return False
     finally:
         fh.close()
@@ -171,8 +201,15 @@ class Run:
         self.indexed = self.removed = self.unchanged = 0
         self.peak_spool = 0
         self.end = threading.Event()
+        self.left = None
+        self.thread = None
         self.conn = None
         self.logs = []
+
+    def end_heartbeat(self):
+        self.end.set()
+        if self.thread and self.thread is not threading.current_thread():
+            self.thread.join(2)
 
     def publish(self, **kw):
         from aobana.utils import emit
@@ -182,13 +219,18 @@ class Run:
             if phase != 'rollback':
                 self.save_history()
             self.phase_started = time.monotonic()
+            self.left = None
         self.phase = phase
         self.done = kw.pop('phase_done', self.done)
         self.total = kw.pop('phase_total', self.total)
+        if 'left' in kw:
+            left = kw.pop('left')
+            self.left = None if left is None else (left, time.monotonic())
+        left = None if self.left is None else round(max(self.left[0] - (time.monotonic() - self.left[1]), 0.0), 1)
         emit('heartbeat', '', quiet=True, run_id=self.run_id, phase=self.phase,
              phase_done=self.done, phase_total=self.total, prepared_done=self.prepared,
              committed_done=self.committed, elapsed=time.monotonic()-self.started,
-             remaining=None, **{k:v for k,v in kw.items() if k != 'elapsed'})
+             remaining=left, **{k:v for k,v in kw.items() if k not in ('elapsed', 'remaining')})
 
     def save_history(self):
         if self.phase in ('rollback','traversal','preparation','writing'):
@@ -271,6 +313,25 @@ def connection(db):
             pass
     return conn
 
+def set_aside(db):
+    from aobana import paths
+    from aobana.utils import emit
+    header = paths.database_header(db)
+    if not header or header == paths.SQLITE_HEADER:
+        return None
+    sidecars = ('', '-wal', '-shm', '-journal')
+    base = aside = f"{db}.damaged-{time.strftime('%Y%m%d-%H%M%S')}"
+    n = 1
+    while any(os.path.lexists(aside + s) for s in sidecars):
+        n += 1
+        aside = f"{base}-{n}"
+    for s in sidecars:
+        if os.path.lexists(db + s):
+            os.rename(db + s, aside + s)
+    emit('note', f"{os.path.basename(db)} was not a database. It is kept as {os.path.basename(aside)}, "
+                 "and a new index is built.")
+    return aside
+
 def owned(db_getter):
     def decorate(fn):
         @functools.wraps(fn)
@@ -279,6 +340,7 @@ def owned(db_getter):
             from aobana.utils import emit, stop_requested
             db = db_getter()
             with WriterLease(db):
+                set_aside(db)
                 run = Run(db)
                 CURRENT = run
                 run.root.mkdir(parents=True, exist_ok=True)
@@ -312,7 +374,7 @@ def owned(db_getter):
                 os.environ['AOBANA_SPOOL_DIR'] = str(run.root)
                 if os.environ.get('AOBANA_TRACE_PYTHON') == '1':
                     tracemalloc.start()
-                thread = threading.Thread(target=run.heartbeat, daemon=True)
+                thread = run.thread = threading.Thread(target=run.heartbeat, daemon=True)
                 thread.start()
                 run.trace()
                 try:
@@ -366,10 +428,10 @@ def committed(indexed, unchanged, removed=0):
         CURRENT.committed = indexed
         CURRENT.publish()
 
-def phase(name, done=0, total=0):
+def phase(name, done=0, total=0, left=None):
     check_stop()
     if CURRENT:
-        CURRENT.publish(phase=name, phase_done=done, phase_total=total)
+        CURRENT.publish(phase=name, phase_done=done, phase_total=total, left=left)
 
 class StreamLog:
     def __init__(self, path, format_row):

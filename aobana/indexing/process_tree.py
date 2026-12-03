@@ -125,7 +125,12 @@ def cli_owner(module):
     paths.start_companions()
     from aobana.server.library import _child_cmd
     stop = os.environ.get('AOBANA_STOP_FILE', '')
-    tree = OwnedProcess(_child_cmd(module, sys.argv[1:]), dict(os.environ), paths.BASE_DIR, stop)
+    # The child writes UTF-8, as its lines are read here and as a server run asks; the lines are
+    # passed on in this console's own encoding, a character it lacks replaced (a pipe or a file on
+    # Windows takes cp932 or cp1252)
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(errors='replace')
+    tree = OwnedProcess(_child_cmd(module, sys.argv[1:]), dict(os.environ, PYTHONIOENCODING='utf-8'), paths.BASE_DIR, stop)
     try:
         for line in tree.proc.stdout:
             sys.stdout.write(line)

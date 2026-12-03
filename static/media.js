@@ -11,6 +11,10 @@
       if (it.media === 'custom') {
         return `${it.file ? '' : `<span class="stat-pill secondary">${esc(t('custom_files', { n: fmt(it.episodes) }))}</span>`}<span class="stat-pill">${esc(t('stat_lines', { n: fmt(it.lines) }))}</span>`;
       }
+      if (it.media === 'audio') {
+        return `<span class="stat-pill secondary">${esc(t('stat_vols', { n: fmt(it.episodes) }))}</span>
+                <span class="stat-pill">${esc(t('stat_sents', { n: fmt(it.lines) }))}</span>`;
+      }
       if (it.media === 'manga') {
         return `<span class="stat-pill secondary">${esc(t('stat_vols', { n: fmt(it.episodes) }))}</span>
                 <span class="stat-pill">${esc(t('stat_lines', { n: fmt(it.lines) }))}</span>`;
@@ -34,6 +38,73 @@
 
     const MEDIA_STATE = 'aobana_last_media';
     const MEDIA_LIST_STATE = 'aobana_media_list';
+    const MEDIA_ENTRY = 'aobana_media_entry:';
+    const MEDIA_ENTRIES = 'aobana_media_entries';
+    const MEDIA_ENTRY_KEEP = 100;
+    let mediaEntryListed = '';
+    function mediaEntryId() {
+      const s = (history.state && typeof history.state === 'object') ? history.state : {};
+      if (s.mediaEntry) return String(s.mediaEntry);
+      const id = String(s.aobanaSeq || Date.now());
+      try { history.replaceState({ ...s, mediaEntry: id }, ''); } catch (e) {}
+      return id;
+    }
+    function saveMediaEntry(state) {
+      const id = mediaEntryId();
+      try {
+        if (mediaEntryListed !== id) {
+          let ids = JSON.parse(sessionStorage.getItem(MEDIA_ENTRIES) || '[]');
+          ids = (Array.isArray(ids) ? ids : []).filter(v => v !== id);
+          ids.push(id);
+          while (ids.length > MEDIA_ENTRY_KEEP) sessionStorage.removeItem(MEDIA_ENTRY + ids.shift());
+          sessionStorage.setItem(MEDIA_ENTRIES, JSON.stringify(ids));
+          mediaEntryListed = id;
+        }
+        sessionStorage.setItem(MEDIA_ENTRY + id, JSON.stringify({ ...state, url: mediaUrl(), page: mediaPageKey() }));
+      } catch (e) {}
+    }
+    // Back, Forward or reload: what this very page showed. The path bar's ← or →: the last visit to it in this tab
+    let mediaEntryKept;
+    function readMediaEntry() {
+      if (mediaEntryKept === undefined) mediaEntryKept = findMediaEntry();
+      return mediaEntryKept;
+    }
+    function findMediaEntry() {
+      const s = (history.state && typeof history.state === 'object') ? history.state : {};
+      if (!keepsSearch()) return null;
+      const url = mediaUrl(), page = mediaPageKey();
+      const mine = v => v && (v.page ? v.page === page : v.url === url) ? { ...v, url } : null;
+      try {
+        if (s.mediaEntry) return mine(JSON.parse(sessionStorage.getItem(MEDIA_ENTRY + s.mediaEntry) || 'null'));
+        if (!mediaReturned) return null;
+        const ids = JSON.parse(sessionStorage.getItem(MEDIA_ENTRIES) || '[]');
+        for (let i = ids.length - 1; i >= 0; i--) {
+          const v = mine(JSON.parse(sessionStorage.getItem(MEDIA_ENTRY + ids[i]) || 'null'));
+          if (v) return v;
+        }
+      } catch (e) {}
+      return null;
+    }
+    // The page an address shows, however it is written: a list row opens a Custom category
+    // without custom_path, its folders' ← with it; a file's custom_return only says where ← goes.
+    function mediaPageKey() {
+      const p = new URLSearchParams(location.search), folder = p.get('folder');
+      if (!folder) return 'list';
+      if (p.get('media') === 'custom') return ['custom', folder, p.get('custom_path') ?? folder, p.get('custom_file') ?? ''].join('\n');
+      return ['title', p.get('media') || 'all', folder].join('\n');
+    }
+    // Pressed ← or →: the page it opens comes back as it was left, as with Back. A part of the path opens it clean.
+    const MEDIA_RETURN = 'aobana_media_return';
+    const mediaReturned = (() => {
+      let to = null;
+      try { to = sessionStorage.getItem(MEDIA_RETURN); sessionStorage.removeItem(MEDIA_RETURN); } catch (e) {}
+      return !!to && to === location.pathname + location.search;
+    })();
+    document.addEventListener('click', e => {
+      const a = e.target.closest && e.target.closest('.path-bar a.path-back');
+      if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      try { sessionStorage.setItem(MEDIA_RETURN, a.pathname + a.search); } catch (err) {}
+    });
     if (TAB === 'media' && 'scrollRestoration' in history) history.scrollRestoration = 'manual';
     let mediaRestoring = false;
     let mediaDetailFiles = [];
@@ -62,6 +133,7 @@
           media: mediaTabFilter(), sort: mediaSort(), loaded: mediaOffset, y: Math.round(window.scrollY),
           at: mediaListAnchor(), mode: mediaListMode, hits: mediaHitsQ, exact: opts.exact, ruby_only: opts.rubyOnly };
         try { sessionStorage.setItem(MEDIA_LIST_STATE, JSON.stringify(listState)); } catch (e) {}
+        saveMediaEntry(listState);
         store.set(MEDIA_STATE, JSON.stringify({ url: mediaUrl(), open: [], y: listState.y }));
         return;
       }
@@ -69,10 +141,12 @@
       const qEl = document.getElementById('media-detail-q');
       if (mediaDetailMode === 'content' && mediaDetailContentActive && qEl && qEl.value.trim()) {
         const opts = mediaDetailOptions();
-        store.set(MEDIA_STATE, JSON.stringify({
+        const hits = {
           url: mediaUrl(), mode: 'content', q: qEl.value.trim(), exact: opts.exact, ruby_only: opts.rubyOnly,
           open: [], y: Math.round(window.scrollY), at: mediaAnchor()
-        }));
+        };
+        store.set(MEDIA_STATE, JSON.stringify(hits));
+        saveMediaEntry(hits);
         return;
       }
       const open = [];
@@ -83,11 +157,13 @@
       });
       const titleQ = (mediaDetailMode === 'title' && filterEl) ? filterEl.value.trim() : '';
       const reader = typeof rmCurrentRecipe === 'function' ? rmCurrentRecipe() : null;
-      store.set(MEDIA_STATE, JSON.stringify({
+      const page = {
         url: mediaUrl(), mode: mediaDetailMode, q: titleQ, open,
         groups: [...mediaGroupState], y: Math.round(window.scrollY), at: mediaAnchor(),
         ...(reader ? { reader } : {}),
-      }));
+      };
+      store.set(MEDIA_STATE, JSON.stringify(page));
+      saveMediaEntry(page);
     }
     function mediaAnchor() {
       const bar = document.querySelector('.topbar');
@@ -180,6 +256,7 @@
     }
 
     function keepsSearch() {
+      if (mediaReturned) return true;
       const nav = performance.getEntriesByType ? performance.getEntriesByType('navigation')[0] : null;
       return !nav || nav.type === 'back_forward' || nav.type === 'reload';
     }
@@ -200,9 +277,19 @@
       }
     }
 
-    function fmtEta(sec) {
+    // 「まもなく完了」 shows for 2 s once the time left is under 2 s; a line still running then says at
+    // once that it takes longer. key: the line's own name, so each line keeps its own clock; a line
+    // not asked for 5 s starts again
+    const etaSoon = new Map();
+    function fmtEta(sec, key = '') {
       if (sec == null) return '';
-      if (sec < 2) return t('eta_soon');
+      if (sec < 2) {
+        const now = Date.now(), was = etaSoon.get(key);
+        const since = was && now - was.last < 5000 ? was.since : now;
+        etaSoon.set(key, { since, last: now });
+        return t(now - since >= 1900 ? 'eta_longer' : 'eta_soon');
+      }
+      etaSoon.delete(key);
       const s = Math.ceil(sec);
       if (s < 60) return t('eta_left', { t: t('eta_s', { n: s }) });
       const m = Math.floor(s / 60), r = s % 60;
@@ -314,7 +401,7 @@
         data = await fetchMedia(params, mediaCtrl.signal, st => {
           if (gen !== mediaGen || mediaOffset) return;
           listEl.innerHTML = `<div class="status-line" style="padding:2em;text-align:center;">${esc(t('media_preparing'))}…` +
-            `<div class="load-eta">${esc(st.requires_index ? t('media_index_needed') : st.requires_tables ? t('media_tables_needed') : st.remaining == null ? t('duration_unknown') : fmtEta(st.remaining))}</div></div>`;
+            `<div class="load-eta">${esc(st.requires_index ? t('media_index_needed') : st.requires_tables ? t('media_tables_needed') : st.remaining == null ? t('duration_unknown') : fmtEta(st.remaining, 'media'))}</div></div>`;
         });
       } catch (e) {
         if (e.name !== 'AbortError' && gen === mediaGen) {
@@ -387,12 +474,12 @@
       if (!data.inner_pending || mediaHasMore) return;
       const left = data.inner_pending.remaining;
       document.getElementById('media-more').innerHTML = `<div class="status-line" style="padding:1em;text-align:center;">${esc(t('media_inner_preparing'))}` +
-        (left == null ? '' : `<div class="load-eta">${esc(fmtEta(left))}</div>`) + '</div>';
+        (left == null ? '' : `<div class="load-eta">${esc(fmtEta(left, 'media-inner'))}</div>`) + '</div>';
       mediaInnerTimer = setTimeout(() => { if (gen === mediaGen && !mediaBusy) loadMediaPage(false, true); }, 1500);
     }
 
     function showMediaSummary(data) {
-      const counts = { subs: data.shows, epub: data.books, manga: data.manga, custom: data.custom };
+      const counts = { subs: data.shows, epub: data.books, manga: data.manga, custom: data.custom, audio: data.audio };
       const one = MEDIAS_ON.length === 1 ? MEDIAS_ON[0] : mediaTabFilter() === 'all' ? null : mediaTabFilter();
       const summary = one ? t('media_summary_' + one, { n: fmt(counts[one] || 0) })
         : [t('media_summary_total', { n: fmt(MEDIAS_ON.reduce((sum, m) => sum + (counts[m] || 0), 0)) }),
@@ -407,9 +494,10 @@
       const href = media === 'custom' ? customUrl(r.folder, r.folder) : '/?' + new URLSearchParams({ tab: 'media', folder: r.folder, media });
       // The page as text: pageLabel's link to the image would end the row's own link there
       const page = r.page ? ` · ${esc(t('page_n', { n: fmt(r.page) }))}` : '';
+      const play = media === 'audio' ? audioButton(r) : '';
       return `<a class="media-row custom-hit" href="${esc(href)}" data-key="${esc(key)}" draggable="false">
           <span class="media-kind ${media}">${esc(t('kind_' + media))}</span>
-          <span class="media-names"><div class="media-name">${esc(r.title || r.folder)}${page}</div><div class="main-sentence">${r.display_line}</div></span>
+          <span class="media-names"><div class="media-name">${esc(r.title || r.folder)}${page}</div><div class="main-sentence">${play}${r.display_line}</div></span>
         </a>`;
     }
 
@@ -493,13 +581,13 @@
       if (!d || !d.status) return {};
       if (media === 'custom') {
         const url = d.status === 'file_gone' ? customUrl(row.folder, row.folder) : customUrl(d.folder, d.path, d.file);
-        return { url: url + (d.status === 'ok' ? `&at=${encodeURIComponent(d.rowid)}` : `&at_note=${d.status}`) };
+        return { url: url + (d.status === 'ok' ? `&at=${encodeURIComponent(d.rowid)}` : `&at_note=${d.status}`), place: d };
       }
       const p = new URLSearchParams({ tab: 'media', folder: d.folder, media });
       if (d.status !== 'file_gone') p.set('at_file', d.file);
       if (d.status === 'ok') { p.set('at', String(d.rowid)); p.set('at_offset', String(d.offset)); }
       else p.set('at_note', d.status);
-      return { url: '/?' + p.toString() };
+      return { url: '/?' + p.toString(), place: d };
     }
 
     function watchMediaEnd() {
@@ -532,6 +620,8 @@
     async function initMediaTab() {
       const folder = PARAMS.get('folder');
       const clean = !keepsSearch();
+      // Read before anything this page saves can take its place
+      readMediaEntry();
       // custom.js ends rm-booting once it knows whether Reading mode opens again
       if (folder && PARAMS.get('media') === 'custom') return initCustomBrowser(folder);
       if (folder) return initMediaDetail(folder, clean);
@@ -540,8 +630,8 @@
       document.getElementById('media-list').before(document.getElementById('main-loading'));
       initMediaListSearch();
       watchDockRow(document.querySelector('#media-body .media-toolbar-wrap'));
-      let prior = null;
-      try { prior = JSON.parse(sessionStorage.getItem(MEDIA_LIST_STATE) || 'null'); } catch (e) {}
+      let prior = readMediaEntry();
+      if (!prior) try { prior = JSON.parse(sessionStorage.getItem(MEDIA_LIST_STATE) || 'null'); } catch (e) {}
       // Opened by a click: the list without its search, at the top; its mode, chips, sort and media stay
       if (clean && prior && (prior.q || prior.hits)) prior = { ...prior, q: '', hits: '', loaded: 0, y: 0, at: null };
       mediaRestoring = true;
@@ -703,8 +793,39 @@
     }
     function goToTargetLine(line) {
       for (let d = line.closest('details'); d; d = d.parentElement.closest('details')) d.open = true;
+      // Taken off and put back, so a second jump to the same line lights it again; off once faded
+      line.classList.remove('reader-target');
+      void line.offsetWidth;
       line.classList.add('reader-target');
+      const faded = e => {
+        if (e.animationName !== 'reader-target') return;
+        line.classList.remove('reader-target');
+        line.removeEventListener('animationend', faded);
+      };
+      line.addEventListener('animationend', faded);
       line.scrollIntoView({ block: 'center' });
+      // The cards above it take their real height only once near the screen (content-visibility),
+      // and nothing holds the page still (overflow-anchor: none, app.css): the line rose as they
+      // shrank, 84 to 292 px in a manga, up to a second later. It is centred again while it is lit
+      // (1.5 s), until the reader scrolls, taps or presses a key: as the list changes size, before
+      // the frame is drawn, and each frame (the top bar's height can change too).
+      const until = performance.now() + 1500, evs = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
+      let stop = false;
+      const centre = () => { if (!stop) line.scrollIntoView({ block: 'center' }); };
+      const sized = new ResizeObserver(centre);
+      sized.observe(line.closest('#results') || document.body);
+      const halt = () => { stop = true; };
+      evs.forEach(ev => window.addEventListener(ev, halt, { capture: true, passive: true }));
+      const settle = now => {
+        if (stop || !line.isConnected || now > until) {
+          sized.disconnect();
+          evs.forEach(ev => window.removeEventListener(ev, halt, true));
+          return;
+        }
+        centre();
+        requestAnimationFrame(settle);
+      };
+      requestAnimationFrame(settle);
     }
     async function openMediaTarget(at) {
       const results = document.getElementById('results');
@@ -743,10 +864,24 @@
     function takeReadingJump(media, folder) {
       try {
         const j = JSON.parse(sessionStorage.getItem('aobana_rm_jump') || 'null');
-        if (!j || j.folder !== folder || (media !== 'all' && j.media !== media)) return null;
-        sessionStorage.removeItem('aobana_rm_jump');
-        return j;
-      } catch (e) { return null; }
+        if (j && j.folder === folder && (media === 'all' || j.media === media)) {
+          sessionStorage.removeItem('aobana_rm_jump');
+          return j;
+        }
+      } catch (e) {}
+      return takeReadParam(media, folder);
+    }
+    // read=1 (app.js readerPlace, the next start's page after Reading mode): Reading mode opens
+    // where the work was left, once; the address loses read=1, so a reload or Back opens the page.
+    function takeReadParam(media, folder) {
+      if (PARAMS.get('read') !== '1') return null;
+      const m = PARAMS.get('media');
+      const url = new URL(window.location);
+      url.searchParams.delete('read');
+      try { history.replaceState(history.state, '', url); } catch (e) {}
+      PARAMS.delete('read');
+      if (!m || !MEDIAS_ALL.includes(m) || (media !== 'all' && m !== media) || !rmSupportsMedia(m)) return null;
+      return { media: m, folder };
     }
 
     async function initMediaDetail(folder, clean) {
@@ -826,14 +961,25 @@
       };
       try {
         const [ep, lib] = await Promise.all([
-          fetch(`/api/episodes?folder=${encodeURIComponent(folder)}&media=${encodeURIComponent(media)}`).then(r => r.json()),
+          fetch(`/api/episodes?folder=${encodeURIComponent(folder)}&media=${encodeURIComponent(media)}`)
+            .then(async r => (await busyAnswer(r)) ? { busy: true } : r.json()),
           media === 'all' ? libReq : null,
         ]);
         if (media === 'all') showLib(lib);
         else libReq.then(showLib);
+        // An index run holding the database: the busy line, never an empty list
+        if (ep.busy) { document.getElementById('results').innerHTML = busyLine('2em'); return; }
         mediaDetailFiles = ep.files || [];
+        // A title not in the library (an old address, a title removed since): said, with nothing to filter
+        if (!mediaDetailFiles.length) {
+          head.querySelector('.media-detail-search').hidden = true;
+          document.getElementById('main-loading').style.display = 'none';
+          document.getElementById('results').innerHTML = `<div class="status-line" style="padding:2em;">${esc(t('media_title_missing'))}</div>`;
+          return;
+        }
         renderEpisodesList(mediaDetailFiles);
-        const state = readMediaState();
+        const entry = readMediaEntry();
+        const state = entry ? { ...entry, url: mediaUrl() } : readMediaState();
         if (rmJump) {
           document.getElementById('main-loading').style.display = 'none';
           await openReadingMode(rmJump);
@@ -846,7 +992,7 @@
         }
         saveMediaState();
       } catch (e) {
-        document.getElementById('results').innerHTML = `<div class="error-text">${esc(t('load_failed'))}</div>`;
+        if (!isCancel(e)) document.getElementById('results').innerHTML = `<div class="error-text">${esc(t('load_failed'))}</div>`;
       } finally {
         document.documentElement.classList.remove('rm-booting');
         document.getElementById('main-loading').style.display = 'none';
@@ -990,9 +1136,34 @@
           });
           container.insertBefore(card, next || container.querySelector('.md-tail, .md-sentinel'));
         }
-        card.querySelector('.episode-content').insertAdjacentHTML('beforeend', renderBrowseLinesHTML(rows, q));
+        card.querySelector('.episode-content').insertAdjacentHTML('beforeend', renderBrowseLinesHTML(rows, true));
       }
     }
+
+    const mediaDetailHitRows = new Map();
+    const ICON_GOTO = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 10l5 5-5 5"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/></svg>';
+    function mediaGotoButtonHTML(r) {
+      if (!r.file || !r.rowid) return '';
+      mediaDetailHitRows.set(String(r.rowid), r);
+      const label = esc(t('media_goto_line'));
+      return `<button type="button" class="icon-btn media-goto" data-goto-row="${esc(String(r.rowid))}" aria-label="${label}" title="${label}">${ICON_GOTO}</button>`;
+    }
+    document.addEventListener('click', async e => {
+      const btn = e.target.closest?.('.media-goto[data-goto-row]');
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const row = mediaDetailHitRows.get(btn.dataset.gotoRow);
+      if (!row || btn.disabled) return;
+      btn.disabled = true;
+      let got = {};
+      try { got = await readerAtUrl(row); } catch (err) {}
+      btn.disabled = false;
+      if (got.busy) { btn.closest('.episode-line')?.insertAdjacentHTML('afterend', busyLine('0.4em 0')); return; }
+      if (!got.url) return;
+      saveMediaState();
+      window.location.href = got.url;
+    });
 
     function addMediaDetailSentinel(qs, offset, gen) {
       const container = document.getElementById('results');
@@ -1032,6 +1203,7 @@
       mediaDetailCtrl = new AbortController();
       store.del('aobana_last_search');
       const gen = ++mediaDetailGen;
+      mediaDetailHitRows.clear();
       const resultsContainer = document.getElementById('results');
       resultsContainer.innerHTML = '';
       document.getElementById('main-loading').style.display = 'flex';
@@ -1181,7 +1353,7 @@
                        if (sentinel) epSentinelObserver.observe(sentinel);
                    }
                } catch(e) {
-                   content.innerHTML = `<div class="error-text" style="padding:1em;">${esc(t('error'))}</div>`;
+                   if (!isCancel(e)) content.innerHTML = `<div class="error-text" style="padding:1em;">${esc(t('error'))}</div>`;
                }
            }
            saveMediaState();
@@ -1247,25 +1419,34 @@
        } catch (e) { delete sentinel.dataset.loading; }
     }
 
-    function renderBrowseLinesHTML(results, origQ = '') {
+    // hits: a 本文 search's lines, each with Go to this sentence (left of copy audio where it has one)
+    function renderBrowseLinesHTML(results, hits = false) {
         let linesHtml = '';
         let page = null;
+        let chapter = null;
         results.forEach(r => {
+            // An audiobook's line: its chapter's name where the chapter begins, ▶, which plays on to the chapter's end, and copy audio at its end as a voiced Custom line has
+            if (r.media_type === 'audio') {
+                if (r.chapter_no !== chapter) {
+                    chapter = r.chapter_no;
+                    if (r.chapter) linesHtml += `<div class="page-mark">${esc(r.chapter)} · ${esc(r.time || '')}</div>`;
+                }
+                const copy = audioCopyButton(r, 'icon-btn');
+                const go = hits ? mediaGotoButtonHTML(r) : '';
+                linesHtml += `
+              <div class="episode-line audiobook-line" data-rowid="${r.rowid}">
+                  ${audioButton(r, false, null, {chapter: r.chapter_no})}<span class="main-sentence">${ownMarkHTML(r)}${r.display_line}</span>${copy || go ? `<div class="actions-box">${go}${copy}</div>` : ''}
+              </div>`;
+                return;
+            }
             if (r.page && r.page !== page) {
                 page = r.page;
                 linesHtml += `<div class="page-mark">${pageLabel({...r, media_type: 'manga'})}</div>`;
             }
-            const rId = lineId(r.line);
-            const isSaved = savedSentences.some(s => s.id === rId);
-            const savedItemData = {...r, id: rId, original_q: origQ};
+            const go = hits ? mediaGotoButtonHTML(r) : '';
             linesHtml += `
               <div class="episode-line" data-rowid="${r.rowid}">
-                  <span class="main-sentence">${r.display_line}</span>
-                  <div class="actions-box">
-                    <button class="icon-btn ${isSaved ? 'star-active' : ''}" onclick="toggleSave('${rId}', this)" data-star="${starKey(savedItemData)}" aria-label="${esc(t('sc_save'))}">
-                      <span>★</span>
-                    </button>
-                  </div>
+                  <span class="main-sentence">${r.display_line}</span>${go ? `<div class="actions-box">${go}</div>` : ''}
               </div>`;
         });
         return linesHtml;

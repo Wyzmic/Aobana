@@ -39,10 +39,13 @@
         for (const [which, disk, indexed, path] of [['subs', f.subs_disk, libLast.subs_indexed, libLast.subs_dir],
                                                     ['books', f.books_disk, libLast.books_indexed, libLast.books_dir],
                                                     ['manga', f.manga_disk, libLast.manga_indexed, libLast.manga_dir],
-                                                    ['custom', f.custom_disk, libLast.custom_indexed, libLast.custom_dir]]) {
+                                                    ['custom', f.custom_disk, libLast.custom_indexed, libLast.custom_dir],
+                                                    ['audio', f.audio_disk, libLast.audio_indexed, libLast.audio_dir]]) {
           const box = document.querySelector(`#lib-card-${which} .lib-facts`);
           if (box) box.innerHTML = folderFacts(which, path, disk, indexed, f.counting);
         }
+        const audioBox = document.querySelector('#lib-card-audio .lib-facts-audio-media');
+        if (audioBox) audioBox.innerHTML = audioMediaFacts(mediaDirs(libLast, 'audio_media'), f.audio_media_disk, f.counting);
         if (!f.counting) { figPoll = null; pollActivity(); }
         else figPoll = setTimeout(poll, 1000);
       };
@@ -60,7 +63,9 @@
       setTitle(t('tab_library'));
       anLoading('lib_updating');
       await refreshLibrary();
-      if (location.hash === '#lib-workers') document.getElementById('lib-workers').scrollIntoView({ block: 'start' });
+      // A link to a part of this page (#lib-workers, #lib-silence-scan from 指定's why) lands on it
+      const target = location.hash && document.getElementById(decodeURIComponent(location.hash.slice(1)));
+      if (target) target.scrollIntoView({ block: 'start' });
       loadAnalysis();
     }
 
@@ -72,7 +77,7 @@
         document.getElementById('lib-estimate').innerHTML = '';
         return startIndex(only);
       }
-      if (!MEDIA_BOOT.check_asked && only !== 'custom') {
+      if (!MEDIA_BOOT.check_asked && only !== 'custom' && !nothingToCheck()) {
         MEDIA_BOOT.check_asked = true;
         let d = null;
         try { d = await fetch('/api/library/analysis?status=1').then(r => r.json()); } catch (e) {}
@@ -91,7 +96,9 @@
       const est = await fetch('/api/library/estimate' + (only ? `?only=${only}` : '')).then(r => r.json()).catch(() => null);
       const media = (est && est.media) || {};
       const newFiles = Object.entries(media).reduce((a, [k, m]) => a + (MEDIA_ON[k] ? m.new_files || 0 : 0), 0);
-      if (!est || est.error || !newFiles) { box.innerHTML = ''; return startIndex(only); }
+      // Finding the audiobooks' silence alone can take long too: its time is shown before it starts
+      const scanning = MEDIA_ON.audio && (!only || only === 'audio') && (media.audio?.scan_seconds || 0) >= 60;
+      if (!est || est.error || !(newFiles || scanning)) { box.innerHTML = ''; return startIndex(only); }
       box.innerHTML = renderEstimate(est, only);
     }
 
@@ -168,10 +175,11 @@
 
     function syncMediaOn(state) {
       if (!state) return;
-      MEDIA_ON.subs = !!state.subs; MEDIA_ON.epub = !!state.books; MEDIA_ON.manga = !!state.manga; MEDIA_ON.custom = !!state.custom;
+      MEDIA_ON.subs = !!state.subs; MEDIA_ON.epub = !!state.books; MEDIA_ON.manga = !!state.manga; MEDIA_ON.custom = !!state.custom; MEDIA_ON.audio = !!state.audio;
       MEDIAS_ON.splice(0, MEDIAS_ON.length, ...MEDIAS_ALL.slice(1).filter(m => MEDIA_ON[m]));
+      document.documentElement.classList.toggle('no-heard', !MEDIA_ON.audio);
       const off = list => list.filter(m => !MEDIA_ON[m]).map(m => t('lib_stage_' + m)).join(LANG === 'ja' ? '・' : ', ');
-      const list = off(['subs', 'epub', 'manga', 'custom']);
+      const list = off(['subs', 'epub', 'manga', 'audio', 'custom']);
       for (const id of ['lib-media-off', 'an-media-off']) {
         const el = document.getElementById(id);
         if (!el) continue;
@@ -183,16 +191,17 @@
     function renderEstimate(est, only) {
       let rows = '';
       let short = null;
-      const EST_MEDIA = { subs: ['subs.db', 'subs_outdated'], epub: ['epub.db', 'books_outdated'], manga: ['manga.db', 'manga_outdated'], custom: ['custom.db', 'custom_outdated'] };
+      const EST_MEDIA = { subs: ['subs.db', 'subs_outdated'], epub: ['epub.db', 'books_outdated'], manga: ['manga.db', 'manga_outdated'], audio: ['audio.db', 'audio_outdated'], custom: ['custom.db', 'custom_outdated'] };
       for (const [k, [name, outdatedKey]] of Object.entries(EST_MEDIA)) {
         const m = est.media[k];
         if (!m || !MEDIA_ON[k] || (only && k !== only)) continue;
         const reread = libLast ? libLast[outdatedKey] : 0;
-        if (!m.new_files && !m.pending_removals && !reread && !m.tables?.length) continue;
+        if (!m.new_files && !m.pending_removals && !reread && !m.tables?.length && !m.scan_seconds) continue;
         rows += `<div>${esc(t('lib_stage_' + k))}</div><div class="num">${esc(t('est_new', { n: fmt(m.new_files) }))}</div>`;
         if (m.pending_removals) rows += `<div></div><div>${esc(t('est_removals', { n: fmt(m.pending_removals) }))}</div>`;
         if (reread) rows += `<div></div><div>${esc(t('est_reread', { n: fmt(reread) }))}</div>`;
         if (m.tables?.length) rows += `<div></div><div>${esc(t('est_tables'))}</div>`;
+        if (m.scan_seconds) rows += `<div></div><div>${esc(t('est_scan', { t: fmtDuration(Math.max(60, m.scan_seconds)) }))}</div>`;
         rows += `<div></div><div class="num">${esc(t('est_db', { name, now: fmtBytes(m.db_now), after: fmtBytes(m.db_now + m.db_add) }))}</div>`;
         if (m.disk_free != null && m.db_add > m.disk_free) short = m.disk_free;
       }
@@ -244,7 +253,7 @@
     }
 
     let anPoll = null;
-    const AN_ORDER = ['encoding', 'duplicate','garbled', 'language_review', 'bilingual', 'other_language', 'no_japanese', 'empty_or_wall', 'image_only', 'drm', 'unreadable', 'unsupported', 'html_error', 'duplicate_path'];
+    const AN_ORDER = ['encoding', 'audiobook', 'duplicate','garbled', 'language_review', 'bilingual', 'other_language', 'no_japanese', 'empty_or_wall', 'image_only', 'drm', 'unreadable', 'unsupported', 'html_error', 'duplicate_path'];
 
     function nothingToCheck() {
       return !MEDIA_ON.subs && !MEDIA_ON.epub && !MEDIA_ON.custom && !(MEDIA_ON.manga && mediaDirs(libLast || {}, 'manga').length > 1);
@@ -255,8 +264,10 @@
       if (btn) btn.disabled = nothingToCheck() || libBusy();
     }
 
-    async function runAnalysis() {
+    // `keepAnswer`: the check a move starts itself keeps the move's answer; one started by hand clears it
+    async function runAnalysis(keepAnswer = false) {
       if (nothingToCheck()) return;
+      if (!keepAnswer) anAudiobookDone = null;
       const only = libScope() === 'manga' ? '' : libScope();
       await anAct(async () => {
         const res = await apiPost('/api/library/analyse', only ? { only } : {}).catch(() => null);
@@ -303,7 +314,7 @@
           : phase === 'reading' && s.total === 0 ? t('an_cached', { n: fmt(s.cached || 0) }) : '';
         updateIndexBody(box, `<div class="progress${numeric ? '' : ' indeterminate'}"><div style="width:${numeric ? pct : 35}%"></div></div>
           <div class="progress-text">${esc(t('an_stage_' + s.stage))} · ${esc(t('an_phase_' + phase))}${count ? ' — ' + esc(count) : ''} ${s.current ? '· ' + esc(s.current) : ''}</div>
-          <div class="progress-text">${esc(t('an_elapsed', { e: fmtDuration(s.phase_elapsed ?? Math.max(0, Date.now() / 1000 - (s.started_at || Date.now() / 1000))) }))}${s.remaining == null ? '' : ' · ' + esc(fmtEta(s.remaining))}${s.workers ? ' · ' + esc(t('an_workers', { n: fmt(s.workers) })) : ''}</div>
+          <div class="progress-text">${esc(t('an_elapsed', { e: fmtDuration(s.phase_elapsed ?? Math.max(0, Date.now() / 1000 - (s.started_at || Date.now() / 1000))) }))}${s.remaining == null ? '' : ' · ' + esc(fmtEta(s.remaining, 'index'))}${s.workers ? ' · ' + esc(t('an_workers', { n: fmt(s.workers) })) : ''}</div>
           <div class="btns"><button class="btn" onclick="askStop('check')" ${s.stopping ? 'disabled' : ''}>${esc(t(s.stopping ? 'stopping' : 'stop_btn'))}</button></div>`);
       } else {
         box.innerHTML = s.error ? `<div class="notice err">${esc(t('lib_error', { e: s.error }))}</div>`
@@ -337,6 +348,7 @@
         return it.how === 'same_bytes' ? t('an_why_bytes', { keep }) : t('an_why_dup', { keep, pct: Math.round(100 * it.share) });
       }
       if (it.reason === 'html_error' || it.reason === 'unsupported') return '';
+      if (it.reason === 'audiobook') return '';
       if (it.reason === 'unreadable') return anUnreadableWhy(it);
       if (AN_REASON_KEYS[it.reason]) return t(AN_REASON_KEYS[it.reason]);
       if (it.reason === 'garbled' && it.media === 'epub') return t('an_why_garbled', { lines: fmt(it.lines), n: fmt(it.details?.replacement_lines || 0) });
@@ -571,7 +583,7 @@
       }
       anPicked = new Set([...anPicked].filter(id => anIdMedia.has(id)));
       for (const [id, c] of anChoice) if (!anGroupMedia.has(id)) anChoice.delete(id);
-      let html = `<section class="an-part" id="an-completed"><h3>${esc(t('an_completed_title'))}</h3>`;
+      let html = `<section class="an-part" id="an-completed"><h3>${esc(t('an_completed_title'))}</h3>` + anAudiobookBlock(d);
       if (!r) html += `<div class="facts">${esc(t('an_no_completed'))}</div>`;
       else {
         const files = Object.entries(r.summary || {}).reduce((n, [m, s]) => n + (MEDIA_ON[m] ? s.files || 0 : 0), 0);
@@ -616,7 +628,8 @@
                 anNote('duplicate', media) + `<div class="btns"><button type="button" class="btn" data-an-apply-all="${media}" ${anCanSelect ? '' : 'disabled'}>${esc(t(anAppliedAll(media) ? 'an_unapply_all' : 'an_apply_all'))}</button></div>`, '', 'find:' + media + ':' + reason);
             } else if (list) {
               const bar = AN_FILTERABLE.includes(reason) ? `<div class="btns"><button type="button" class="btn an-all" onclick="selectAllSection(this)" ${anCanSelect ? '' : 'disabled'}>${esc(t('an_select_all'))}</button></div>` : '';
-              const action = reason === 'encoding' && media === 'subs' ? `<div class="btns an-after"><button class="btn primary" data-run-lock onclick="repairEncoding()" ${libBusy() ? 'disabled' : ''}>${esc(t('an_encoding_repair'))}</button></div><div class="an-note">${esc(t('an_encoding_notice', { dir: d.backups_dir || '' }))}</div>` : '';
+              const action = reason === 'encoding' && media === 'subs' ? `<div class="btns an-after"><button class="btn primary" data-run-lock onclick="repairEncoding()" ${libBusy() ? 'disabled' : ''}>${esc(t('an_encoding_repair'))}</button></div><div class="an-note">${esc(t('an_encoding_notice', { dir: d.backups_dir || '' }))}</div>`
+                : reason === 'audiobook' && media === 'subs' ? anAudiobookAction(d) : '';
               findings += anSection({ name: `find:${media}:${reason}`, count: list.count, ids: list.ids || [] }, anRow, () => 1, `${esc(t('an_stage_' + media))} · ${esc(anReason(reason, media))} (${fmt(list.count)})`, anNote(reason, media) + bar, action, 'find:' + media + ':' + reason);
               if (reason === 'duplicate') findings += `<div class="notice warn">${esc(t('an_apply_failed'))}</div>`;
             }
@@ -735,6 +748,61 @@
         renderAnalysisStatus(res.status); if (res.started) pollAnalysis();
       });
     }
+    let anAudiobookDone = null;
+    function anAudiobookAction(d) {
+      const ab = d?.audiobooks || {}, lock = `data-run-lock ${libBusy() ? 'disabled' : ''}`;
+      const move = ab.folder ? `<button class="btn primary" ${lock} onclick="moveAudiobooks()">${esc(t('an_audiobook_move'))}</button>` : '';
+      const note = !ab.folder ? t(ab.why === 'off' ? 'an_audiobook_off' : 'an_audiobook_no_folder')
+        : ab.audio_folder ? t('an_audiobook_move_note_audio', { dir: ab.folder, audio: ab.audio_folder }) : t('an_audiobook_move_note', { dir: ab.folder });
+      // Said before the press, in the note's place: on another disk nothing moves, the press lists what to move by hand
+      const disk = ab.folder && ab.other_disk ? `<div class="notice warn">${esc(t('an_audiobook_other_disk'))}</div>` : '';
+      return `<div class="btns an-after">${move}<button class="btn primary" ${lock} onclick="keepAudiobooks()">${esc(t('an_audiobook_keep'))}</button></div>${disk || `<div class="an-note">${esc(note)}</div>`}<div id="an-audiobook-msg"></div>`;
+    }
+    function anAudiobookWhy(back, reason) {
+      const key = (back ? 'an_audiobook_back_why_' : 'an_audiobook_why_') + reason;
+      return I18N.ja[key] ? ' — ' + t(key) : '';
+    }
+    function anAudiobookBlock(d) {
+      return `<div id="an-audiobook-top">${anAudiobookTop(d?.audiobooks)}</div>`;
+    }
+    function anAudiobookTop(state) {
+      const pending = state?.pending, done = anAudiobookDone;
+      let html = pending ? `<div class="facts">${esc(t('an_audiobook_moved_line', { n: fmt(pending.count), when: pending.at }))}</div>`
+        + `<div class="btns"><button class="btn primary" data-run-lock onclick="moveAudiobooksBack()" ${libBusy() ? 'disabled' : ''}>${esc(t('an_audiobook_back'))}</button></div><div id="an-audiobook-back-msg"></div>` : '';
+      if (!done) return html;
+      const back = done.op === 'back';
+      if (done.op === 'keep') return html + `<div class="notice ok">${esc(t('an_audiobook_kept_done', { n: fmt(done.kept) }))}</div>`;
+      if (done.moved || done.audio) {
+        const said = [t(back ? 'an_audiobook_back_done' : 'an_audiobook_moved_done', { n: fmt(done.moved), dir: done.dir || '' })];
+        if (done.audio) said.push(t(back ? 'an_audiobook_back_audio' : 'an_audiobook_moved_audio', { audio: fmt(done.audio) }));
+        said.push(t('an_audiobook_index'));
+        html += `<div class="notice ok">${esc(said.join(LANG === 'ja' ? '' : ' '))}</div>`;
+      }
+      if (done.skipped?.length) html += `<div class="notice warn">${esc(t(back ? 'an_audiobook_back_skipped' : 'an_audiobook_skipped', { n: fmt(done.skipped.length) }))}<ul>`
+        + capList(done.skipped.map(s => s.path + anAudiobookWhy(back, s.reason))) + '</ul></div>';
+      if (done.by_hand?.length) html += `<div class="notice warn">${esc(t('an_audiobook_by_hand'))}<ul>` + capList(done.by_hand.map(m => `${m.from} → ${m.to}`)) + '</ul></div>';
+      return html;
+    }
+    function anAudiobookFailed(res) {
+      const key = res.error === 'off' ? 'an_audiobook_off' : res.error === 'no_folder' ? 'an_audiobook_no_folder' : '';
+      return key ? `<div class="notice warn">${esc(t(key))}</div>` : anFailed(res);
+    }
+    async function audiobookAct(url, op, slot, body = {}) {
+      let done = false;
+      await anAct(async () => {
+        const res = await apiPost(url, body).catch(() => ({ error: 'network' }));
+        if (res.error) { anMessage(anAudiobookFailed(res), slot); return; }
+        anAudiobookDone = { ...res, op, dir: res.state?.folder || '' };
+        done = true;
+      });
+      if (!done) return;
+      const top = document.getElementById('an-audiobook-top');
+      if (top && anAudiobookDone.state) top.innerHTML = anAudiobookTop(anAudiobookDone.state);
+      if (op === 'keep') await loadAnalysis(); else { await refreshLibrary(); await runAnalysis(true); }
+    }
+    function moveAudiobooks() { return audiobookAct('/api/library/audiobooks/move', 'move', 'an-audiobook-msg', { generation: anReport.generation }); }
+    function keepAudiobooks() { return audiobookAct('/api/library/audiobooks/keep', 'keep', 'an-audiobook-msg', { generation: anReport.generation }); }
+    function moveAudiobooksBack() { return audiobookAct('/api/library/audiobooks/move-back', 'back', 'an-audiobook-back-msg'); }
     function anMessage(html, id = 'an-move-msg') {
       for (const slot of html ? [id] : ['an-move-msg', 'an-restore-msg']) { const el = document.getElementById(slot); if (el) el.innerHTML = html; }
     }
@@ -748,7 +816,7 @@
         if (done) return;
         if (p?.running && p.total) {
           const left = p.done ? p.elapsed / p.done * (p.total - p.done) : null;
-          note.textContent = [`${fmt(p.done)} / ${fmt(p.total)}`, fmtEta(left)].filter(Boolean).join(' · ');
+          note.textContent = [`${fmt(p.done)} / ${fmt(p.total)}`, fmtEta(left, 'filter')].filter(Boolean).join(' · ');
           if (spin?.isConnected && !note.isConnected) spin.after(note);
         }
         timer = setTimeout(poll, 1000);
@@ -889,7 +957,7 @@
     }
 
     const LINE_COUNTED_PHASES = ['preparation', 'writing'];
-    const phaseCount = s => t(s.phase === 'removals' ? 'lib_phase_files' : 'lib_phase_lines',
+    const phaseCount = s => t(['removals', 'levels', 'silences'].includes(s.phase) ? 'lib_phase_files' : 'lib_phase_lines',
                               { d: fmt(s.phase_done), n: fmt(s.phase_total) });
     function libErrorText(s) {
       if (s.error === 'companion_conflict') {
@@ -933,7 +1001,7 @@
           <div class="progress-text">${esc(t('lib_stage_' + s.stage))} — ${s.phase
             ? esc(t('lib_phase_' + s.phase)) + (s.phase_total && !LINE_COUNTED_PHASES.includes(s.phase) ? ' ' + esc(phaseCount(s)) : '')
             : (s.current ? esc(s.current) : '')}</div>
-          <div class="progress-text">${esc(t(s.total ? 'lib_phase_counts_of' : 'lib_phase_counts', { p: fmt(s.prepared_done || 0), n: fmt(s.total || 0), c: fmt(s.committed_done || 0) }))}${s.remaining == null ? '' : ' · ' + esc(fmtEta(s.remaining))}</div>
+          <div class="progress-text">${esc(t(s.total ? 'lib_phase_counts_of' : 'lib_phase_counts', { p: fmt(s.prepared_done || 0), n: fmt(s.total || 0), c: fmt(s.committed_done || 0) }))}${s.remaining == null ? '' : ' · ' + esc(fmtEta(s.remaining, 'index-phase'))}</div>
           <div class="btns"><button class="btn" onclick="askStop('index', ${s.outdated ? 'true' : 'false'})" ${s.stopping ? 'disabled' : ''}>${esc(t(s.stopping ? 'stopping' : 'stop_btn'))}</button></div>`;
       } else {
         const results = s.results || {};
@@ -941,7 +1009,7 @@
         else if (s.stopped) html += `<div class="notice warn">${esc(t('lib_stopped'))}</div>`;
         else if (s.tables) html += `<div class="notice ok">${esc(t('lib_tables_ready'))}</div>`;
         else html += `<div class="notice ok">${esc(t('lib_done'))} <a href="/">${esc(t('lib_done_search'))} →</a></div>`;
-        const stages = ['subs', 'epub', 'manga', 'custom'].filter(k => results[k]);
+        const stages = ['subs', 'epub', 'manga', 'audio', 'custom'].filter(k => results[k]);
         if (stages.length) {
           html += `<table class="summary-table"><tr><th></th><th>${esc(t('lib_col_new'))}</th><th>${esc(t('lib_col_same'))}</th><th>${esc(t('lib_col_removed'))}</th></tr>`;
           stages.forEach(k => {
@@ -958,7 +1026,7 @@
       (s.root_missing || []).forEach(st => {
         html += `<div class="notice warn">${esc(t('lib_root_missing', { s: t('lib_stage_' + st) }))}</div>`;
       });
-      const held = Object.keys(s.removal_held || {}).filter(st => ['subs', 'epub', 'manga', 'custom'].includes(st));
+      const held = Object.keys(s.removal_held || {}).filter(st => ['subs', 'epub', 'manga', 'custom', 'audio'].includes(st));
       if (!s.running && held.length) {
         held.forEach(st => {
           const h = s.removal_held[st];

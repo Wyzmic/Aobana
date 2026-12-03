@@ -4,7 +4,7 @@ import sqlite3
 import collections
 import time
 import unicodedata
-from sudachipy import tokenizer, dictionary
+from sudachipy import tokenizer
 from datetime import datetime
 
 from aobana import paths
@@ -14,18 +14,18 @@ DB_PATH = paths.subs_db()
 
 _TOKENIZER = None
 mode = tokenizer.Tokenizer.SplitMode.A
-from aobana.utils import SUDACHI_MAX_BYTES, sudachi_dictionary
+from aobana.utils import SUDACHI_MAX_BYTES, sudachi_tokenizer
 
 
 def get_tokenizer():
     global _TOKENIZER
     if _TOKENIZER is None:
-        _TOKENIZER = sudachi_dictionary().create()
+        _TOKENIZER = sudachi_tokenizer()
     return _TOKENIZER
 
 from aobana.utils import (
     RUBY_RE,
-    INDEX_FORMAT, is_outdated, ensure_format_column, compact_if_worth, stop_requested, sub_relpath, write_tokenizer_meta, ruby_index_extras, fold_compat, parallel_map,
+    INDEX_FORMAT, is_outdated, ensure_format_column, compact_if_worth, stop_requested, sub_relpath, write_tokenizer_meta, ruby_index_extras, fold_compat,
     strip_chinese_chunks, is_chinese_text, filtered_names, held_removals, ALLOW_REMOVAL_FLAG, name_key,
     MEDIA_EXTS, file_sha256, ensure_stat_columns,
     start_output, emit, say,

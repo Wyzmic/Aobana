@@ -15,7 +15,8 @@ if [ -t 1 ] || [ -n "$AOBANA_NO_TERMINAL" ]; then
 fi
 
 export AOBANA_NO_TERMINAL=1
-for t in x-terminal-emulator ptyxis gnome-terminal konsole xfce4-terminal mate-terminal kitty alacritty wezterm foot xterm; do
+# A terminal needs a display to open in; without one, exec would fail and Aobana would never start.
+[ -n "$DISPLAY$WAYLAND_DISPLAY" ] && for t in x-terminal-emulator ptyxis gnome-terminal konsole xfce4-terminal mate-terminal kitty alacritty wezterm foot xterm; do
     command -v "$t" >/dev/null 2>&1 || continue
     case "$t" in
         ptyxis)          exec "$t" --new-window -- "$SELF" ;;

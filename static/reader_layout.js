@@ -112,7 +112,7 @@
     function rmIsFirstMeaningfulChild(node) {
       for (let p = node.previousSibling; p; p = p.previousSibling) {
         if (p.nodeType === 3 && !p.nodeValue.replace(/[\s\u3000\u200b]+/g, '')) continue;
-        if (p.nodeType === 1 && p.classList && p.classList.contains('rm-sent-break')) continue;
+        if (p.nodeType === 1 && p.classList && (p.classList.contains('rm-sent-break') || p.classList.contains('rm-indent'))) continue;
         return false;
       }
       return true;
@@ -392,8 +392,8 @@
       if (!stage || !root) return;
       const p = rmGetPrefs();
       const pct = Math.max(25, Math.min(100, Number(p.image_scale) || 80)) / 100;
-      const boxW = Math.max(120, Math.round((stage.clientWidth - 24) * pct));
-      const boxH = Math.max(120, Math.round((stage.clientHeight - 24) * pct));
+      const boxW = Math.max(120, Math.round((stage.clientWidth - 2 * rmPadPx(p, 'x')) * pct));
+      const boxH = Math.max(120, Math.round((stage.clientHeight - 2 * rmPadPx(p, 'y')) * pct));
 
       const vert = rmState.dir === 'vertical';
       const stRect = stage.getBoundingClientRect();
@@ -452,33 +452,39 @@
 
     // Resolve width_pct / height_pct against the display's maximized reading area, clamped to the
     // current window so shrinking a desktop window keeps box size steady until it meets the text.
-    const RM_MIN_EDGE_ZONE = 30;
+    // The side and top/bottom margins (左右の余白, 上下の余白) are the least room kept between the
+    // text and the screen's edge, 0 to 72 px each side, 12 by default; 0 is a valid choice.
+    function rmPadPx(p, axis) {
+      const v = Number(axis === 'x' ? p.pad_x_px : p.pad_y_px);
+      return Number.isFinite(v) ? Math.max(0, Math.min(72, Math.round(v))) : (axis === 'x' ? 32 : 12);
+    }
+
     function rmBoxTargets(stage, p) {
-      const isPhone = window.innerWidth <= 720;
-      const padX = isPhone ? 18 : 36;
-      const padY = isPhone ? 18 : 36;
+      const isPhone = rmPhoneLayout();
+      const padX = 2 * rmPadPx(p, 'x');
+      const padY = 2 * rmPadPx(p, 'y');
       const stageW = (stage && stage.clientWidth > 0) ? stage.clientWidth : window.innerWidth;
       const stageH = (stage && stage.clientHeight > 0) ? stage.clientHeight : window.innerHeight;
-      const availW = Math.max(120, stageW - padX);
-      const availH = Math.max(120, stageH - padY);
+      const availW = Math.max(1, stageW - padX);
+      const availH = Math.max(1, stageH - padY);
       const scrW = (window.screen && window.screen.availWidth) || stageW;
       const scrH = (window.screen && window.screen.availHeight) || stageH;
       const winChromeH = (!isPhone && window.outerHeight > window.innerHeight && Math.abs(window.outerWidth - window.innerWidth) <= 24)
         ? Math.min(160, window.outerHeight - window.innerHeight) : 0;
       const uiW = Math.max(0, window.innerWidth - stageW);
       const uiH = Math.max(0, window.innerHeight - stageH);
-      const refW = isPhone ? availW : Math.max(availW, Math.max(120, scrW - uiW - padX));
-      const refH = isPhone ? availH : Math.max(availH, Math.max(120, scrH - winChromeH - uiH - padY));
+      // The width and height % are of the whole reading area; the margins only stop a box that would
+      // come closer to the edge than they allow, so a margin change moves nothing else
+      const refW = isPhone ? Math.max(1, stageW) : Math.max(stageW, Math.max(1, scrW - uiW));
+      const refH = isPhone ? Math.max(1, stageH) : Math.max(stageH, Math.max(1, scrH - winChromeH - uiH));
       const wPct = Math.max(10, Math.min(100, Number(p.width_pct) || 75)) / 100;
       const hPct = Math.max(10, Math.min(100, Number(p.height_pct) || 85)) / 100;
-      const sPct = Math.max(10, Math.min(100, Number(p.scroll_size_pct) || 75)) / 100;
-      const targetW = Math.floor(Math.max(120, refW * wPct));
-      const targetH = Math.floor(Math.max(120, refH * hPct));
-      const scrollW = Math.floor(Math.max(120, refW * sPct));
-      const scrollH = Math.floor(Math.max(120, refH * sPct));
-      // In page view a strip of RM_MIN_EDGE_ZONE px stays free on each side, so a page edge can be
-      // clicked or tapped without touching the text; a wide page gets narrower, the text is never covered
-      const edgeFreeW = stageW - 2 * RM_MIN_EDGE_ZONE;
+      const swPct = Math.max(10, Math.min(100, Number(p.scroll_width_pct) || 75)) / 100;
+      const shPct = Math.max(10, Math.min(100, Number(p.scroll_height_pct) || 85)) / 100;
+      const targetW = Math.floor(Math.max(1, refW * wPct));
+      const targetH = Math.floor(Math.max(1, refH * hPct));
+      const scrollW = Math.floor(Math.max(1, refW * swPct));
+      const scrollH = Math.floor(Math.max(1, refH * shPct));
       return {
         availW,
         availH,
@@ -486,17 +492,189 @@
         targetH,
         scrollW,
         scrollH,
-        pageW: Math.floor(Math.max(120, Math.min(availW, targetW, edgeFreeW))),
-        pageH: Math.floor(Math.max(120, Math.min(availH, targetH))),
+        pageW: Math.floor(Math.max(1, Math.min(availW, targetW))),
+        pageH: Math.floor(Math.max(1, Math.min(availH, targetH))),
       };
     }
 
     function rmSyncBoxVars(stage, p) {
       if (!stage) return null;
-      const box = rmBoxTargets(stage, p || rmGetPrefs());
+      const pp = p || rmGetPrefs();
+      const box = rmBoxTargets(stage, pp);
       stage.style.setProperty('--rm-max-w', box.scrollW + 'px');
       stage.style.setProperty('--rm-max-h', box.scrollH + 'px');
+      stage.style.setProperty('--rm-pad-x', rmPadPx(pp, 'x') + 'px');
+      stage.style.setProperty('--rm-pad-y', rmPadPx(pp, 'y') + 'px');
       return box;
+    }
+
+    // A code box in vertical text (a pre, or a paragraph of code) is drawn across, and the browser
+    // cannot carry one on to the next page or column, so a box taller than the page is cut before
+    // a line into boxes that each fit. The pieces carry data-rm-code-split; every layout joins
+    // them back and cuts again. The text and its order never change, so places, notes and
+    // searches land where they did.
+    const RM_CODE_SPLIT = 'data-rm-code-split';
+    const RM_CODE_BOX = 'pre, p.rm-code-block';
+    function rmJoinCodeInto(target, src) {
+      const first = src.firstChild;
+      const last = target.lastChild;
+      if (first && first.nodeType === 1 && first.getAttribute(RM_CODE_SPLIT) === 'half'
+        && last && last.nodeType === 1 && last.tagName === first.tagName) {
+        rmJoinCodeInto(last, first);
+        first.remove();
+      }
+      while (src.firstChild) target.appendChild(src.firstChild);
+    }
+    function rmJoinCodeBoxes(root) {
+      if (!root) return;
+      const conts = [...root.querySelectorAll(`[${RM_CODE_SPLIT}="cont"]`)];
+      const heads = new Set();
+      for (let i = conts.length - 1; i >= 0; i--) {
+        const prev = conts[i].previousElementSibling;
+        if (!prev || prev.tagName !== conts[i].tagName) {
+          conts[i].removeAttribute(RM_CODE_SPLIT);
+          continue;
+        }
+        rmJoinCodeInto(prev, conts[i]);
+        conts[i].remove();
+        heads.add(prev);
+      }
+      for (const pre of heads) if (pre.isConnected) pre.normalize();
+    }
+    function rmCutCodeAt(pre, text, offset) {
+      let first = text.splitText(offset);
+      for (let cur = first.parentNode; cur; cur = cur.parentNode) {
+        const piece = cur.cloneNode(false);
+        piece.removeAttribute('id');
+        piece.setAttribute(RM_CODE_SPLIT, cur === pre ? 'cont' : 'half');
+        for (let n = first; n;) {
+          const next = n.nextSibling;
+          piece.appendChild(n);
+          n = next;
+        }
+        cur.after(piece);
+        if (cur === pre) return piece;
+        first = piece;
+      }
+      return null;
+    }
+    // Which lines start a new piece: each piece holds as many lines as fit in room, the last one
+    // up to the box's end too; a line taller than the room gets a piece of its own. ys are the
+    // line tops from the box's top, in order. Returns their indexes.
+    function rmChooseCodeCuts(ys, end, room) {
+      const chosen = [];
+      let start = 0;
+      let fit = -1;
+      for (let i = 0; i <= ys.length; i++) {
+        const last = i === ys.length;
+        const y = last ? end : ys[i];
+        if (y - start <= room) {
+          if (!last) fit = i;
+          continue;
+        }
+        if (fit >= 0) {
+          chosen.push(fit);
+          start = ys[fit];
+          fit = -1;
+          if (y - start <= room) {
+            if (!last) fit = i;
+            continue;
+          }
+        }
+        if (last) break;
+        chosen.push(i);
+        start = y;
+      }
+      return chosen;
+    }
+    function rmSplitCodeBoxes(root, availH, stride) {
+      const pres = root ? [...root.querySelectorAll(RM_CODE_BOX)].filter(pre => !pre.parentElement.closest(RM_CODE_BOX)) : [];
+      if (!pres.length || !(availH > 80)) return 0;
+      const rootCs = getComputedStyle(root);
+      const rootTop = root.getBoundingClientRect().top + (parseFloat(rootCs.borderTopWidth) || 0) + (parseFloat(rootCs.paddingTop) || 0);
+      const range = document.createRange();
+      const inkRect = (node, i) => {
+        range.setStart(node, i);
+        range.setEnd(node, i + 1);
+        return range.getClientRects()[0] || null;
+      };
+      const plans = [];
+      for (const pre of pres) {
+        const r = pre.getBoundingClientRect();
+        if (r.height < 1) continue;
+        let top = r.top - rootTop;
+        if (stride) top = ((top % stride) + stride) % stride;
+        const cs = getComputedStyle(pre);
+        const px = k => parseFloat(cs[k]) || 0;
+        const contentTop = r.top + px('borderTopWidth') + px('paddingTop');
+        const room = availH - top - px('borderTopWidth') - px('paddingTop') - px('paddingBottom') - px('borderBottomWidth') - px('marginBottom');
+        if (r.height <= availH - top + 0.5 || room < 40) continue;
+        const lineH = parseFloat(cs.lineHeight) || 0;
+        // A cut goes after the last line break before a line with text, so blank lines stay at the
+        // end of a piece and every piece starts with its first line of code. A line is measured at
+        // its first character, space or not: an indented line can wrap before its first letter.
+        const cuts = [];
+        let pending = null;
+        let lineAt = null;
+        let firstLead = null;
+        let broken = false;
+        const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+        for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+          if (n.nodeType === 1) {
+            if (n.tagName === 'BR') {
+              pending = { br: n };
+              lineAt = null;
+              broken = true;
+            }
+            continue;
+          }
+          const s = n.nodeValue;
+          for (let i = 0; i < s.length; i++) {
+            if (s[i] === '\n') {
+              pending = { node: n, offset: i + 1 };
+              lineAt = null;
+              broken = true;
+              continue;
+            }
+            if (!broken && firstLead === null) {
+              const g = inkRect(n, i);
+              if (g) firstLead = g.top - contentTop;
+            }
+            if (!pending) continue;
+            if (!lineAt) {
+              const g = inkRect(n, i);
+              if (g) lineAt = { y: g.top - contentTop, lead: (lineH - g.height) / 2 };
+            }
+            if (lineAt && !/\s/.test(s[i])) {
+              cuts.push({ at: pending, y: lineAt.y, lead: lineAt.lead });
+              pending = null;
+              lineAt = null;
+            }
+          }
+        }
+        // A y is a glyph's top, below its line's top by half the leading (measured on the first line
+        // when it has a character); the end of the box is a line's bottom, so the last piece is
+        // measured from its first line's top.
+        const lead = Math.max(0, firstLead !== null ? firstLead : cuts.length ? cuts[0].lead : 0);
+        const end = r.height - px('borderTopWidth') - px('paddingTop') - px('paddingBottom') - px('borderBottomWidth') + lead;
+        const chosen = rmChooseCodeCuts(cuts.map(c => c.y), end, room).map(i => cuts[i]);
+        if (chosen.length) plans.push({ pre, chosen });
+      }
+      let made = 0;
+      for (const { pre, chosen } of plans) {
+        for (let k = chosen.length - 1; k >= 0; k--) {
+          const at = chosen[k].at;
+          if (at.br) {
+            const t = document.createTextNode('');
+            at.br.after(t);
+            rmCutCodeAt(pre, t, 0);
+          } else {
+            rmCutCodeAt(pre, at.node, at.offset);
+          }
+          made++;
+        }
+      }
+      return made;
     }
 
     function rmMeasurePagination(anchor = null) {
@@ -508,11 +686,10 @@
       const box = rmSyncBoxVars(stage, p);
 
       if (rmState.layout === 'paginated') {
-        const isPhone = window.innerWidth <= 720;
         const pageW = box.pageW;
         const pageH = box.pageH;
-        const imgW = Math.max(220, stage.clientWidth - (isPhone ? 12 : 32));
-        const imgH = Math.max(200, stage.clientHeight - (isPhone ? 12 : 24));
+        const imgW = Math.max(220, stage.clientWidth - 2 * rmPadPx(p, 'x'));
+        const imgH = Math.max(200, stage.clientHeight - 2 * rmPadPx(p, 'y'));
         stage.style.setProperty('--rm-page-w', pageW + 'px');
         stage.style.setProperty('--rm-page-h', pageH + 'px');
         stage.style.setProperty('--rm-img-page-w', imgW + 'px');
@@ -530,9 +707,12 @@
         root.style.transform = '';
         if (rmHtmlPart(rmState.part)) {
           // Clear prior breaks before locating stopNode so p.normalize() never detaches it.
-          // During a slider drag, place sentence breaks through the page holding the anchor so
-          // incomplete next-sentence text never flashes in; letting go finishes the remaining pages.
+          // During a slider drag, place sentence breaks through the page holding the anchor
+          // so incomplete next-sentence text never flashes in; letting go finishes the remaining pages.
           rmClearSentenceBreaks(root);
+          rmJoinCodeBoxes(root);
+          stage.style.setProperty('--rm-code-w', Math.min(actW, pageW || actW) + 'px');
+          if (rmState.dir === 'vertical') rmSplitCodeBoxes(root, Math.min(actH, pageH || actH), actH + RM_PAGE_GAP);
           let stopNode = null;
           if (rmDragActive && anchor && anchor.anchor_v) {
             const baseOff = rmState.secCharStarts[rmState.secIndex] || 0;
@@ -556,6 +736,15 @@
       } else {
         rmState.pageCount = 1;
         rmResizeEpubImages();
+        if (rmHtmlPart(rmState.part)) {
+          rmJoinCodeBoxes(root);
+          if (rmState.dir === 'vertical') {
+            const cs = getComputedStyle(root);
+            const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+            stage.style.setProperty('--rm-code-w', Math.max(160, scroller.clientWidth - padX) + 'px');
+            rmSplitCodeBoxes(root, root.clientHeight - (parseFloat(cs.paddingTop) || 0) - (parseFloat(cs.paddingBottom) || 0), 0);
+          }
+        }
       }
       if (typeof rmSyncEdgeZones === 'function') rmSyncEdgeZones();
     }
@@ -845,6 +1034,8 @@
           if (Math.abs(raw) < 4) return;
           e.preventDefault();
           if (rmGetPrefs().scroll_turn_page === false) return;
+          // With text selected only the keys and the edge taps turn the page: a wheel would carry the selection away
+          if (rmTextSelected()) return;
           const now = Date.now();
           if (now - rmWheelLock < 120) return;
           rmWheelLock = now;
@@ -922,15 +1113,18 @@
 
       stage.ontouchstart = e => {
         if (e.touches.length !== 1) return;
-        rmState.touchStart = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now() };
+        rmState.touchStart = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now(), sel: rmTextSelected() };
       };
       stage.ontouchend = e => {
         if (!rmState.touchStart || rmState.layout !== 'paginated' || !e.changedTouches.length) return;
         const dx = e.changedTouches[0].clientX - rmState.touchStart.x;
         const dy = e.changedTouches[0].clientY - rmState.touchStart.y;
         const dt = Date.now() - rmState.touchStart.t;
+        const hadSel = rmState.touchStart.sel;
         rmState.touchStart = null;
         if (rmGetPrefs().scroll_turn_page === false) return;
+        // With text selected, before the swipe or after it, a swipe turns nothing: only the keys and the edge taps do
+        if (hadSel || rmTextSelected()) return;
         if (dt < 500 && Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.5) {
           const forward = rmState.dir === 'vertical' ? dx > 0 : dx < 0;
           rmTurnPage(forward ? 1 : -1);
@@ -962,11 +1156,13 @@
       const root = document.getElementById('rm-epub-root');
       if (!sc || !root) return null;
       const { nodes } = rmCollectAnchorNodes(root);
-      if (!nodes.length) return null;
-      const vr = sc.getBoundingClientRect();
-      const vertical = rmState.dir === 'vertical';
       const paginated = rmState.layout === 'paginated';
       const baseOff = (paginated && rmState.secCharStarts[rmState.secIndex]) || 0;
+      // A page view's section with no text (a picture) has read what comes before it: the share of
+      // sections it would give instead goes back, 100% on a section and 50% on the picture after it
+      if (!nodes.length) return paginated && rmState.sections.length > 1 ? baseOff : null;
+      const vr = sc.getBoundingClientRect();
+      const vertical = rmState.dir === 'vertical';
       const range = document.createRange();
       const after = (entry, i) => {
         const at = i > 0 && rmIsLowSurrogate(entry.text.charCodeAt(i)) ? i - 1 : i;
@@ -999,6 +1195,7 @@
       const rightEl = document.getElementById('rm-foot-right');
       const fillEl = document.getElementById('rm-progress-fill');
       if (!leftEl || !rightEl || !fillEl || !rmState.part) return;
+      if (typeof rmNotesFollowPlace === 'function') rmNotesFollowPlace();
       if (rmState.media === 'manga') {
         const total = Math.max(1, (rmState.part.pages || []).length);
         const cur = Math.max(1, Math.min(total, rmState.mangaPage));
@@ -1043,6 +1240,7 @@
     }
 
     function rmScheduleSaveProgress() {
+      rmScheduleRestSnap();
       clearTimeout(rmState.saveTimer);
       rmState.saveTimer = setTimeout(() => rmSaveProgressNow(false), 700);
     }

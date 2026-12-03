@@ -60,7 +60,7 @@ for f in $PHONE_FILES; do
     cp -r "$SRC/$f" "$AOBANA_DIR/$f"
 done
 for f in $OLD_ROOT_FILES; do rm -rf "${AOBANA_DIR:?}/$f"; done
-for name in Subtitles Books Manga Custom; do
+for name in Subtitles Books Manga Audiobooks Custom; do
     if [ ! -e "$AOBANA_DIR/content/$name" ]; then
         mkdir -p "$AOBANA_DIR/content/$name" && echo "made content/$name"
     fi
@@ -83,11 +83,11 @@ cat <<EOF
 
 Aobana is installed.
 
-  1. Put the index in $AOBANA_DIR/data/db: copy subs.db, epub.db, manga.db and custom.db from
-     a PC (fastest), or put subtitles in content/Subtitles, books in content/Books, manga in
-     content/Manga and your own .txt and .md files in content/Custom there and press
-     "Index library" in the Library tab (slow on a phone). Custom is off until you turn it on
-     in Settings, under Media.
+  1. Put the index in $AOBANA_DIR/data/db: copy subs.db, epub.db, manga.db, audio.db and
+     custom.db from a PC (fastest), or put subtitles in content/Subtitles, books in content/Books,
+     manga in content/Manga, audiobooks with their audio in content/Audiobooks and your own .txt
+     and .md files in content/Custom there and press "Index library" in the Library tab (slow
+     on a phone). Audiobooks and Custom are off until you turn them on in Settings, under Media.
   2. Add the Termux:Widget widget to your home screen and tap "Aobana".
      It opens in Firefox if it is installed (Yomitan works there), else your default browser.
   3. To quit, press the ✕ at the right of Aobana's top bar and "Quit Aobana": the server stops

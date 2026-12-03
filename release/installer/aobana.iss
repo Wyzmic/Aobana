@@ -84,8 +84,8 @@ en.DbCaption=Databases
 ja.DbCaption=データベースの保存先
 en.DbDescription=Where should Aobana keep its databases?
 ja.DbDescription=データベースをどこに保存しますか？
-en.DbText=Aobana keeps its databases (subs.db, epub.db, manga.db and custom.db), which hold the index, in this folder. Keep the suggestion, or choose a folder that already holds Aobana databases to use them as they are. Indexing writes here, so the folder must be writable.
-ja.DbText=Aobana はインデックスを入れたデータベース（subs.db・epub.db・manga.db・custom.db）をこのフォルダに保存します。このままでもかまいません。すでに Aobana のデータベースがあるフォルダを選ぶと、それをそのまま使います。インデックス作成はここに書き込むため、書き込めるフォルダを選んでください。
+en.DbText=Aobana keeps its databases (subs.db, epub.db, manga.db, custom.db and audio.db), which hold the index, in this folder. Keep the suggestion, or choose a folder that already holds Aobana databases to use them as they are. Indexing writes here, so the folder must be writable.
+ja.DbText=Aobana はインデックスを入れたデータベース（subs.db・epub.db・manga.db・custom.db・audio.db）をこのフォルダに保存します。このままでもかまいません。すでに Aobana のデータベースがあるフォルダを選ぶと、それをそのまま使います。インデックス作成はここに書き込むため、書き込めるフォルダを選んでください。
 en.DbFound=Found in this folder: %1. Aobana will use these databases.
 ja.DbFound=このフォルダにあります: %1。このデータベースを使います。
 en.DbNone=No databases in this folder yet: indexing creates them.
@@ -112,7 +112,7 @@ en.ReadyMedia=Media folders:
 en.ReadyDb=Databases:
 en.ReadyAddress=Aobana opens at:
 en.UninstCaption=Uninstall Aobana
-ja.ReadyMedia=字幕と書籍のフォルダ:
+ja.ReadyMedia=メディアフォルダ:
 ja.ReadyDb=データベースの保存先:
 ja.ReadyAddress=Aobana のアドレス:
 ja.UninstCaption=Aobana のアンインストール
@@ -126,10 +126,10 @@ en.UninstSettingsNote=%1%nSettings (config.json), logs, and the files kept for u
 ja.UninstSettingsNote=%1%n設定（config.json）、ログ、アップデートの一時ファイルです。
 en.UninstIndex=Databases and caches
 ja.UninstIndex=データベースとキャッシュ
-en.UninstIndexNote=%1 (%2)%nThe databases (subs.db, epub.db, manga.db, custom.db), the library check's results, the files left out of the index, and the search cache. Without them, the library has to be indexed again.
-ja.UninstIndexNote=%1（%2）%nデータベース（subs.db・epub.db・manga.db・custom.db）、ライブラリの点検の結果、インデックスしないファイルの一覧、検索キャッシュです。削除すると、インデックス作成をやり直す必要があります。
-en.UninstIndexNoteNoDb=%1 (%2)%nThe library check's results, the files left out of the index, and the search cache. There are no databases (subs.db, epub.db, manga.db, custom.db) here.
-ja.UninstIndexNoteNoDb=%1（%2）%nライブラリの点検の結果、インデックスしないファイルの一覧、検索キャッシュです。データベース（subs.db・epub.db・manga.db・custom.db）はありません。
+en.UninstIndexNote=%1 (%2)%nThe databases (subs.db, epub.db, manga.db, custom.db, audio.db), the library check's results, the files left out of the index, and the search cache. Without them, the library has to be indexed again.
+ja.UninstIndexNote=%1（%2）%nデータベース（subs.db・epub.db・manga.db・custom.db・audio.db）、ライブラリの点検の結果、インデックスしないファイルの一覧、検索キャッシュです。削除すると、インデックス作成をやり直す必要があります。
+en.UninstIndexNoteNoDb=%1 (%2)%nThe library check's results, the files left out of the index, and the search cache. There are no databases (subs.db, epub.db, manga.db, custom.db, audio.db) here.
+ja.UninstIndexNoteNoDb=%1（%2）%nライブラリの点検の結果、インデックスしないファイルの一覧、検索キャッシュです。データベース（subs.db・epub.db・manga.db・custom.db・audio.db）はありません。
 en.UninstKnown=Known words
 ja.UninstKnown=既知語
 en.UninstKnownNote=The known-word lists i+1 uses. Without them, the lists have to be loaded again.
@@ -144,6 +144,8 @@ en.UninstManga=Manga folder
 ja.UninstManga=漫画フォルダ
 en.UninstCustom=Custom folder
 ja.UninstCustom=カスタムフォルダ
+en.UninstAudio=Audiobooks folder
+ja.UninstAudio=オーディオブックフォルダ
 en.UninstFolderNote=%1 (%2 files, %3)
 ja.UninstFolderNote=%1（%2 ファイル、%3）
 en.UninstKept=Always kept, because these are folders you chose, not Aobana's own:
@@ -156,6 +158,8 @@ en.UninstKeptManga=Manga: %1
 ja.UninstKeptManga=漫画: %1
 en.UninstKeptCustom=Custom: %1
 ja.UninstKeptCustom=カスタム: %1
+en.UninstKeptAudio=Audiobooks: %1
+ja.UninstKeptAudio=オーディオブック: %1
 en.UninstKeptIndex=Databases: %1
 ja.UninstKeptIndex=データベース: %1
 en.UninstBackups=Also kept: the original subtitles saved before "Convert to UTF-8" (%1). Delete that folder yourself when you no longer need them.
@@ -356,6 +360,12 @@ begin
     if Found <> '' then
       Found := Found + ', ';
     Found := Found + 'custom.db';
+  end;
+  if FileExists(Dir + 'audio.db') then
+  begin
+    if Found <> '' then
+      Found := Found + ', ';
+    Found := Found + 'audio.db';
   end;
   if Found <> '' then
     DbNote.Caption := FmtMessage(CustomMessage('DbFound'), [Found])
@@ -949,12 +959,12 @@ begin
   if not WritesFolders() and not ConfigSetUp then
     Tail := #13#10#13#10 + CustomMessage('FinishedSetup')
   else if not FileExists(Data + '\subs.db') and not FileExists(Data + '\epub.db') and not FileExists(Data + '\manga.db')
-          and not FileExists(Data + '\custom.db') then
+          and not FileExists(Data + '\custom.db') and not FileExists(Data + '\audio.db') then
     Tail := #13#10#13#10 + CustomMessage('FinishedEmpty')
   else if FromExisting and FoldersChanged() then
     Tail := #13#10#13#10 + CustomMessage('FinishedReindex');
   Delta := WizardForm.FinishedLabel.Height;
-  WizardForm.FinishedLabel.Caption := FmtMessage(CustomMessage('FinishedText'), [Media, Data, Tail, DefaultDb()]);
+  WizardForm.FinishedLabel.Caption := FmtMessage(CustomMessage('FinishedText'), [Media, Data, Tail, ExpandConstant('{localappdata}\Aobana')]);
   WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
   Delta := WizardForm.FinishedLabel.Height - Delta;
   WizardForm.RunList.Top := WizardForm.RunList.Top + Delta;
@@ -967,11 +977,11 @@ const
 
 var
   UStore, UDb, UKnown: String;
-  UMedia: array[0..3] of String;
-  URoots: array[0..3] of TArrayOfString;
-  UOffer: array[0..6] of Boolean;
-  UChosen: array[0..6] of Boolean;
-  UBoxes: array[0..6] of TNewCheckBox;
+  UMedia: array[0..4] of String;
+  URoots: array[0..4] of TArrayOfString;
+  UOffer: array[0..7] of Boolean;
+  UChosen: array[0..7] of Boolean;
+  UBoxes: array[0..7] of TNewCheckBox;
   UMediaBox: TNewCheckBox;
   USyncing: Boolean;
 
@@ -981,8 +991,9 @@ begin
     0: Result := 'subs';
     1: Result := 'books';
     2: Result := 'manga';
+    3: Result := 'custom';
   else
-    Result := 'custom';
+    Result := 'audio';
   end;
 end;
 
@@ -992,8 +1003,9 @@ begin
     0: Result := 'Subtitles';
     1: Result := 'Books';
     2: Result := 'Manga';
+    3: Result := 'Custom';
   else
-    Result := 'Custom';
+    Result := 'Audiobooks';
   end;
 end;
 
@@ -1050,7 +1062,8 @@ end;
 function HasIndex(Dir: String): Boolean;
 begin
   Result := (Dir <> '') and (FileExists(AddBackslash(Dir) + 'subs.db') or FileExists(AddBackslash(Dir) + 'epub.db')
-             or FileExists(AddBackslash(Dir) + 'manga.db') or FileExists(AddBackslash(Dir) + 'custom.db'));
+             or FileExists(AddBackslash(Dir) + 'manga.db') or FileExists(AddBackslash(Dir) + 'custom.db')
+             or FileExists(AddBackslash(Dir) + 'audio.db'));
 end;
 
 function OwnDb(): Boolean;
@@ -1112,7 +1125,7 @@ var
   Roots: TArrayOfString;
 begin
   Result := DirExists(UMedia[K]) and not Overlaps(UMedia[K], UStore) and not Overlaps(UMedia[K], UDb);
-  for J := 0 to 3 do
+  for J := 0 to 4 do
   begin
     Roots := URoots[J];
     for I := 0 to GetArrayLength(Roots) - 1 do
@@ -1126,7 +1139,7 @@ var
   Cfg, Marker, Line: String;
   IsStr: Boolean;
   K, I: Integer;
-  Roots: TArrayOfString;
+  Roots, Extra: TArrayOfString;
 begin
   UStore := ExpandConstant('{localappdata}\Aobana');
   UKnown := UStore + '\known-words';
@@ -1136,12 +1149,18 @@ begin
     if not (JsonField(Marker, 'db_dir', UDb, IsStr) and IsStr and (UDb <> '')) then
       UDb := UStore + '\db';
   Line := '';
-  for K := 0 to 3 do
+  for K := 0 to 4 do
   begin
     UMedia[K] := DefaultMedia(MediaFolderName(K));
     if not JsonFolders(Cfg, MediaKind(K), Roots) then
       if not JsonFolders(Marker, MediaKind(K), Roots) then
         SetArrayLength(Roots, 0);
+    if (K = 4) and JsonFolders(Cfg, 'audio_media', Extra) then
+      for I := 0 to GetArrayLength(Extra) - 1 do
+      begin
+        SetArrayLength(Roots, GetArrayLength(Roots) + 1);
+        Roots[GetArrayLength(Roots) - 1] := Extra[I];
+      end;
     URoots[K] := Roots;
     Line := Line + ' ' + MediaKind(K) + '=';
     for I := 0 to GetArrayLength(Roots) - 1 do
@@ -1150,7 +1169,7 @@ begin
   UOffer[2] := DirExists(UKnown) and not IsEmptyDir(UKnown);
   UOffer[0] := StoreHasSettings();
   UOffer[1] := OwnDb() and not IsEmptyDir(UDb);
-  for K := 0 to 3 do
+  for K := 0 to 4 do
     UOffer[3 + K] := MediaOffered(K);
   Log('Uninstall data: store=' + UStore + ' db=' + UDb + Line);
 end;
@@ -1160,7 +1179,7 @@ var
   I: Integer;
 begin
   USyncing := True;
-  for I := 0 to 6 do
+  for I := 0 to 7 do
     if UOffer[I] then
       UBoxes[I].Checked := True;
   if UMediaBox <> nil then
@@ -1175,7 +1194,7 @@ begin
   if USyncing then
     Exit;
   USyncing := True;
-  for K := 3 to 6 do
+  for K := 3 to 7 do
     if UOffer[K] then
       UBoxes[K].Checked := UMediaBox.Checked;
   USyncing := False;
@@ -1189,7 +1208,7 @@ begin
   if USyncing or (UMediaBox = nil) then
     Exit;
   All := True;
-  for K := 3 to 6 do
+  for K := 3 to 7 do
     if UOffer[K] and not UBoxes[K].Checked then
       All := False;
   USyncing := True;
@@ -1252,8 +1271,9 @@ begin
     0: Result := CustomMessage('UninstSubs');
     1: Result := CustomMessage('UninstBooks');
     2: Result := CustomMessage('UninstManga');
+    3: Result := CustomMessage('UninstCustom');
   else
-    Result := CustomMessage('UninstCustom');
+    Result := CustomMessage('UninstAudio');
   end;
 end;
 
@@ -1263,8 +1283,9 @@ begin
     0: Result := FmtMessage(CustomMessage('UninstKeptSubs'), [Folder]);
     1: Result := FmtMessage(CustomMessage('UninstKeptBooks'), [Folder]);
     2: Result := FmtMessage(CustomMessage('UninstKeptManga'), [Folder]);
+    3: Result := FmtMessage(CustomMessage('UninstKeptCustom'), [Folder]);
   else
-    Result := FmtMessage(CustomMessage('UninstKeptCustom'), [Folder]);
+    Result := FmtMessage(CustomMessage('UninstKeptAudio'), [Folder]);
   end;
 end;
 
@@ -1297,7 +1318,7 @@ begin
       Top := AddChoice(Form, 2, Top, ScaleX(24), CustomMessage('UninstKnown'),
         FolderNote(UKnown) + #13#10 + CustomMessage('UninstKnownNote'));
     Media := 0;
-    for K := 0 to 3 do
+    for K := 0 to 4 do
       if UOffer[3 + K] then
         Media := Media + 1;
     UMediaBox := nil;
@@ -1309,7 +1330,7 @@ begin
       Top := Top + ScaleY(26);
       Left := ScaleX(44);
     end;
-    for K := 0 to 3 do
+    for K := 0 to 4 do
       if UOffer[3 + K] then
       begin
         Top := AddChoice(Form, 3 + K, Top, Left, MediaRowCaption(K), FolderNote(UMedia[K]));
@@ -1317,7 +1338,7 @@ begin
           UBoxes[3 + K].OnClick := @MediaRowClick;
       end;
     Kept := '';
-    for K := 0 to 3 do
+    for K := 0 to 4 do
     begin
       Roots := URoots[K];
       for I := 0 to GetArrayLength(Roots) - 1 do
@@ -1360,7 +1381,7 @@ begin
     Form.ClientHeight := Top + ScaleY(23 + 12);
     AllButton.SetBounds(ScaleX(24), Top, W, ScaleY(23));
     AllButton.Visible := False;
-    for I := 0 to 6 do
+    for I := 0 to 7 do
       if UOffer[I] then
         AllButton.Visible := True;
     CancelButton.SetBounds(Form.ClientWidth - ScaleX(24) - W, Top, W, ScaleY(23));
@@ -1369,7 +1390,7 @@ begin
     Form.Position := poScreenCenter;
     Result := Form.ShowModal() = mrOk;
     if Result then
-      for I := 0 to 6 do
+      for I := 0 to 7 do
         UChosen[I] := UOffer[I] and UBoxes[I].Checked;
   finally
     UMediaBox := nil;
@@ -1386,9 +1407,9 @@ begin
   UChosen[0] := Pos(',settings,', P) > 0;
   UChosen[1] := Pos(',index,', P) > 0;
   UChosen[2] := Pos(',known,', P) > 0;
-  for I := 0 to 3 do
+  for I := 0 to 4 do
     UChosen[3 + I] := Pos(',' + MediaKind(I) + ',', P) > 0;
-  for I := 0 to 6 do
+  for I := 0 to 7 do
     UChosen[I] := (UChosen[I] or (Pos(',all,', P) > 0)) and UOffer[I];
 end;
 
@@ -1535,7 +1556,7 @@ begin
     RemoveDir(UStore);
   end;
   Media := False;
-  for K := 0 to 3 do
+  for K := 0 to 4 do
     if UChosen[3 + K] then
     begin
       DeleteFolder(UMedia[K]);
@@ -1546,7 +1567,7 @@ begin
     RemoveEmptyFolder(ExpandConstant('{userdocs}\Aobana'));
   Line := 'Uninstall removed: settings=' + IntToStr(Ord(UChosen[0])) + ' index=' + IntToStr(Ord(UChosen[1])) +
           ' known=' + IntToStr(Ord(UChosen[2]));
-  for K := 0 to 3 do
+  for K := 0 to 4 do
     Line := Line + ' ' + MediaKind(K) + '=' + IntToStr(Ord(UChosen[3 + K]));
   Log(Line);
   if (Left <> '') and not UninstallSilent() then

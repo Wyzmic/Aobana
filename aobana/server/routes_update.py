@@ -44,7 +44,8 @@ def api_update_apply():
 
 
 HOLD_BEAT = 60
-_ALIVE = {"pages": set(), "holds": 0, "quitting": False, "at": "/", "written": None}
+_ALIVE = {"pages": set(), "holds": 0, "quitting": False, "at": "/", "written": None,
+          "start": None, "start_written": None}
 _ALIVE_LOCK = threading.Lock()
 
 
@@ -78,8 +79,25 @@ def _write_note():
     tmp = paths.KEPT_TAB_PATH + ".new"
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
-    os.replace(tmp, paths.KEPT_TAB_PATH)
+    paths.replace_file(tmp, paths.KEPT_TAB_PATH)
     _ALIVE["written"] = text
+
+
+def _sync_start_place():
+    start = _ALIVE["start"]
+    try:
+        if start:
+            if _ALIVE["start_written"] != start or not os.path.exists(paths.START_PLACE_PATH):
+                tmp = paths.START_PLACE_PATH + ".new"
+                with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(start + "\n")
+                paths.replace_file(tmp, paths.START_PLACE_PATH)
+                _ALIVE["start_written"] = start
+        elif os.path.exists(paths.START_PLACE_PATH):
+            os.remove(paths.START_PLACE_PATH)
+            _ALIVE["start_written"] = None
+    except OSError:
+        pass
 
 
 def _sync_kept_tab():
@@ -95,11 +113,14 @@ def _sync_kept_tab():
         pass
 
 
-def _note_place(value):
+def _note_place(value, reading=None):
     at = _page_address(value)
     if at:
         with _ALIVE_LOCK:
             _ALIVE["at"] = at
+            if not _ALIVE["quitting"]:
+                _ALIVE["start"] = _page_address(reading)
+                _sync_start_place()
             _sync_kept_tab()
 
 
@@ -115,14 +136,14 @@ def _add_pages(value):
 def api_alive():
     if request.method == "POST":
         if request.values.get("hidden"):
-            _note_place(request.values.get("at"))
+            _note_place(request.values.get("at"), request.values.get("reading"))
             return ("", 204)
         with _ALIVE_LOCK:
             _ALIVE["pages"].discard(str(request.values.get("page") or "")[:40])
             _sync_kept_tab()
         return ("", 204)
     if request.values.get("shown"):
-        _note_place(request.values.get("at"))
+        _note_place(request.values.get("at"), request.values.get("reading"))
     _add_pages(request.values.get("page"))
     if request.values.get("shown"):
         server.update_info["page_shown"] = time.time()
@@ -160,10 +181,16 @@ def api_quit():
     from aobana.server import library
     if library._STATE.get("moving"):
         return jsonify({"error": "moving"}), 409
-    keep = (request.get_json(silent=True) or {}).get("keep") is True
+    body = request.get_json(silent=True) or {}
+    keep = body.get("keep") is True
+    reading = _page_address(body.get("reading")) if isinstance(body.get("reading"), str) else None
+    if reading:
+        keep = True
     with _ALIVE_LOCK:
         if not keep:
             _ALIVE["at"] = "/"
+        _ALIVE["start"] = reading
+        _sync_start_place()
         if keep or server.ON_PHONE:
             _ALIVE["quitting"] = True
             try:

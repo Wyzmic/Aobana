@@ -24,6 +24,7 @@ up() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
 target() {
     local at=""
     [ -f "$AOBANA_DIR/data/kept-tab" ] && at="$(head -n 1 "$AOBANA_DIR/data/kept-tab" 2>/dev/null)"
+    [ -z "$at" ] && [ -f "$AOBANA_DIR/data/start-place" ] && at="$(head -n 1 "$AOBANA_DIR/data/start-place" 2>/dev/null)"
     case "$at" in
         //*|*[[:space:]\'\"\\]*) at="/" ;;
         /*) ;;

@@ -4,7 +4,7 @@
 #   ./install.sh
 #
 # The app goes to ~/.local/share/aobana-app, with a menu entry and the command `aobana`.
-# Your library, databases and settings are elsewhere (~/.local/share/aobana) and stay.
+# Your library folders (~/Documents/Aobana) and databases and settings (~/.local/share/aobana) stay.
 set -e
 SRC="$(cd "$(dirname "$0")" && pwd)"
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
