@@ -1,9 +1,12 @@
+import bisect
 import functools
 import json
 import math
 import os
+import re
 import sqlite3
 import time
+import unicodedata
 
 from aobana import paths
 
@@ -266,6 +269,57 @@ def source_of(conn, file):
     return dict(found) if found else None
 
 
+def voice_books(rows, conn, db_epub):
+    from aobana.search import pairing
+    from aobana.utils import BOOK_RUBY_RE, index_busy
+    paired, spans, heard_ids = {}, {}, {}
+    for row in rows:
+        if row.get('media_type') != 'epub' or not isinstance(row.get('rowid'), int):
+            continue
+        work = row.get('folder') or row.get('title') or ''
+        try:
+            if work not in paired:
+                paired[work] = pairing.book_audiobooks(conn, db_epub, work)
+            if not paired[work]:
+                continue
+            file = row.get('file')
+            if file not in spans:
+                spans[file] = _book_span(db_epub, file)
+        except sqlite3.OperationalError as error:
+            # The audio is an extra on lines that come all the same: a held database never answers busy for them
+            if index_busy(error):
+                return
+            raise
+        first, last = spans[file]
+        share = min(1.0, max(0.0, (row['rowid'] - first) / (last - first))) if first is not None and last > first else None
+        text = BOOK_RUBY_RE.sub(lambda m: m.group(1) or m.group(2) or '', row.get('line') or '').strip()
+        try:
+            found = same_sentence(conn, text, work, 'epub', '', share, paired[work])
+            if found is None:
+                continue
+            source_id, a, b = found
+            if source_id not in heard_ids:
+                heard_ids[source_id] = bool(heard(conn, [source_id]))
+            said = row_source(conn, a) if heard_ids[source_id] else None
+        except sqlite3.OperationalError as error:
+            # Held: one wait in all, never one for each row left
+            if index_busy(error):
+                return
+            continue
+        except (ValueError, OSError, IndexError, TypeError, KeyError, sqlite3.Error):
+            continue
+        if said is not None:
+            row['voice'] = {'file': said[1], 'rows': list(range(a, b + 1))}
+
+
+def _book_span(db_epub, file):
+    source = db_epub.execute("SELECT source_id FROM chapters WHERE file = ?", (file,)).fetchone()
+    if source is None:
+        return None, None
+    return tuple(db_epub.execute("SELECT MIN(first_rowid), MAX(last_rowid) FROM chapters WHERE source_id = ?",
+                                 (source[0],)).fetchone())
+
+
 def row_source(conn, rowid):
     row = conn.execute("SELECT source_id, file, line, clean_text FROM audio WHERE rowid = ?", (rowid,)).fetchone()
     return None if row is None else (int(row[0]), row[1], row[2], row[3])
@@ -343,3 +397,255 @@ def player_file(conn, file, rowids=None, chapter=None, html=None):
     from aobana.search.titles import format_audiobook_title
     return {'file': file, 'title': format_audiobook_title(file), 'media': MEDIA, 'lines': lines, 'graph': None,
             'gain_db': gain_db(source.get('loudness')), 'seconds': source['seconds'], 'pause_lock': lock}
+
+
+# The fewest letters a sentence is looked for with: はい, うん and そうか are said in every book
+SAME_MIN_KEY = 4
+# The fewest letters a title is compared with, as the work's or as the audiobook's
+SAME_MIN_TITLE = 2
+# The most consecutive sentences one sentence or quote is found over, as a reading note's audio
+SAME_MAX_ROWS = 12
+# The most rows read for one sentence: a sentence more rows may say is too common to place
+SAME_MAX_CANDIDATES = 50000
+# Where a text is cut into the parts its candidates are found by: a sentence's end, a clause's, or a
+# space, where a subtitle line parts its clauses that an audiobook may say in two sentences
+_SAME_PARTS_RE = re.compile(r'[\s。．.！？!?、，,;；:：]+')
+# Whether a work with no audiobook of its own takes the audio of another book that alone says the
+# whole line, in that story's voice. Off: only the work's own audiobook gives audio
+SAME_OTHER_BOOKS = False
+# The fewest letters a line is found with over the end of one of the audiobook's sentences and the
+# start of the next: a shorter one found there is chance (なんだ…これ？ as …なんだ。 and これも…)
+SAME_HOLD_KEY = 8
+# The fewest letters a quote is found with by itself where the audiobook does not say the line it is
+# on: a shorter one is found in another sentence
+SAME_ALONE_KEY = 8
+# How far outside a paired volume's stretch of its book (0 to 1) a line is still found in that volume,
+# where two volumes or more read the book: farther, the same words are another passage (the cover's
+# title in the last volume's colophon, a contents line as a later volume's heading)
+SAME_FAR = 0.1
+# The most audiobooks whose sentences are kept as one text at once (own_text)
+OWN_TEXT_BOOKS = 8
+_OWN_TEXT = {}
+
+
+def _same_plain(text, media=''):
+    from aobana import utils
+    text = text if isinstance(text, str) else ''
+    if media == 'custom':
+        text = utils.custom_ruby(text)[0]
+    elif media in ('subs', 'epub', 'manga'):
+        text = utils.ruby_re_for(media).sub(lambda m: m.group(1) or m.group(2) or '', text)
+    return unicodedata.normalize('NFKC', text)
+
+
+def same_key(text, media=''):
+    return ''.join(ch for ch in _same_plain(text, media) if unicodedata.category(ch)[0] in 'LNM')
+
+
+def _same_anchor(plain):
+    from aobana.search.reading import _KANJI_RE
+    parts = [part for part in _SAME_PARTS_RE.split(plain) if same_key(part)]
+    if not parts:
+        return ''
+    return max(parts, key=lambda part: (len(set(_KANJI_RE.findall(part))), len(same_key(part))))
+
+
+def _same_words(part):
+    from aobana.search.furigana import tagger
+    from aobana.utils import fold_compat, sudachi_pieces
+    words = set()
+    with tagger() as (tokenizer, mode):
+        for piece in sudachi_pieces(fold_compat(part)):
+            for word in tokenizer.tokenize(piece, mode):
+                words.update(re.findall(r'[^\W_]+', word.normalized_form()))
+    return sorted(words)
+
+
+def _same_candidates(conn, anchor):
+    from aobana.indexing import kanji_table
+    from aobana.search.engine import _kanji_ready, fts_phrase
+    query = kanji_table.query(anchor) if _kanji_ready(conn, 'audio') else None
+    if query:
+        sql = (f"SELECT a.rowid, a.source_id, a.clean_text FROM audio a "
+               f"WHERE a.rowid IN (SELECT rowid FROM {kanji_table.name('audio')}(?) LIMIT ?)")
+    else:
+        words = _same_words(anchor)
+        if not words:
+            return []
+        query = 'base_forms : (' + ' AND '.join(fts_phrase(word) for word in words) + ')'
+        sql = "SELECT rowid, source_id, clean_text FROM audio WHERE audio MATCH ? LIMIT ?"
+    rows = conn.execute(sql, (query, SAME_MAX_CANDIDATES + 1)).fetchall()
+    return None if len(rows) > SAME_MAX_CANDIDATES else rows
+
+
+def _same_near(conn, rowid, source_id):
+    return {row[0]: same_key(row[2]) for row in conn.execute(
+        "SELECT rowid, source_id, clean_text FROM audio WHERE rowid BETWEEN ? AND ?",
+        (rowid - SAME_MAX_ROWS + 1, rowid + SAME_MAX_ROWS - 1)) if row[1] == source_id}
+
+
+def _same_extend(near, rowid, at, size, key):
+    first = last = rowid
+    start, end = at, at + size
+    while start > 0 or end < len(key):
+        if last - first + 1 >= SAME_MAX_ROWS:
+            return None
+        if start > 0:
+            first -= 1
+            part = near.get(first)
+            if part is None or len(part) > start or key[start - len(part):start] != part:
+                return None
+            start -= len(part)
+        else:
+            last += 1
+            part = near.get(last)
+            if part is None or key[end:end + len(part)] != part:
+                return None
+            end += len(part)
+    return first, last
+
+
+def same_runs(conn, text, media=''):
+    key = same_key(text, media)
+    if len(key) < SAME_MIN_KEY:
+        return []
+    candidates = _same_candidates(conn, _same_anchor(_same_plain(text, media)))
+    if not candidates:
+        return []
+    heard_ids = set(heard_now(conn)[0])
+    runs = set()
+    for rowid, source_id, line in candidates:
+        if source_id not in heard_ids:
+            continue
+        own = same_key(line)
+        if not own or own not in key:
+            continue
+        if own == key:
+            runs.add((source_id, rowid, rowid))
+            continue
+        near = None
+        at = key.find(own)
+        while at >= 0:
+            near = near if near is not None else _same_near(conn, rowid, source_id)
+            run = _same_extend(near, rowid, at, len(own), key)
+            if run:
+                runs.add((source_id, *run))
+            at = key.find(own, at + 1)
+    return sorted(runs, key=lambda run: run[1])
+
+
+def own_books(conn, work):
+    wanted = same_key(work)
+    if len(wanted) < SAME_MIN_TITLE:
+        return []
+    heard_ids = set(heard_now(conn)[0])
+    out = []
+    for source_id, title in conn.execute("SELECT id, title FROM sources ORDER BY id"):
+        key = same_key(title)
+        if source_id in heard_ids and len(key) >= SAME_MIN_TITLE and (wanted in key or key in wanted):
+            out.append(source_id)
+    return out
+
+
+def own_text(conn, source_id):
+    where = conn.execute("PRAGMA database_list").fetchall()[0][2]
+    stamp = conn.execute("SELECT file_hash, indexed_at FROM sources WHERE id = ?", (source_id,)).fetchone()
+    kept = _OWN_TEXT.get((where, source_id))
+    if kept is not None and kept[0] == stamp:
+        return kept[1]
+    keys, starts, rowids, size = [], [], [], 0
+    first, last = book_span(conn, source_id)
+    if first is not None:
+        for rowid, owner, line in conn.execute(
+                "SELECT rowid, source_id, clean_text FROM audio WHERE rowid BETWEEN ? AND ? ORDER BY rowid",
+                (first, last)):
+            key = same_key(line) if owner == source_id else ''
+            if key:
+                keys.append(key)
+                starts.append(size)
+                rowids.append(rowid)
+                size += len(key)
+    text = (''.join(keys), starts, rowids)
+    try:
+        while len(_OWN_TEXT) >= OWN_TEXT_BOOKS:
+            _OWN_TEXT.pop(next(iter(_OWN_TEXT)), None)
+    except (StopIteration, RuntimeError):
+        pass
+    _OWN_TEXT[(where, source_id)] = (stamp, text)
+    return text
+
+
+def _places(text, key):
+    out, at = [], text.find(key)
+    while at >= 0:
+        out.append(at)
+        at = text.find(key, at + 1)
+    return out
+
+
+def _own_find(conn, books, key, share=None, stretches=None):
+    places = []
+    for source_id in books:
+        joined, starts, _ = own_text(conn, source_id)
+        for at in _places(joined, key):
+            row = bisect.bisect_right(starts, at)
+            if len(key) >= SAME_HOLD_KEY or row == len(starts) or starts[row] >= at + len(key):
+                places.append((source_id, at, len(joined)))
+    known = isinstance(share, (int, float)) and not isinstance(share, bool)
+    if known and stretches and len(stretches) > 1:
+        places = [place for place in places
+                  if stretches[place[0]][0] - SAME_FAR <= share <= stretches[place[0]][1] + SAME_FAR]
+    if len({place[0] for place in places}) > 1 and stretches:
+        inside = [place for place in places if known and stretches[place[0]][0] <= share <= stretches[place[0]][1]]
+        places = inside or places
+        best = min({place[0] for place in places}, key=lambda source_id: stretches[source_id][2])
+        places = [place for place in places if place[0] == best]
+    if len({place[0] for place in places}) != 1:
+        return None
+    if len(places) > 1:
+        if not isinstance(share, (int, float)) or isinstance(share, bool):
+            return None
+        places.sort(key=lambda place: abs(place[1] / place[2] - share))
+    return places[0][:2]
+
+
+def own_place(conn, books, text, media='', around='', share=None, stretches=None):
+    key = same_key(text, media)
+    if not key:
+        return None
+    hold = same_key(around, media) if isinstance(around, str) else ''
+    if key not in hold:
+        hold = key
+    place = _own_find(conn, books, hold, share, stretches) if len(hold) >= SAME_MIN_KEY else None
+    if place is not None:
+        source_id, at = place[0], place[1] + hold.find(key)
+    elif hold != key and len(key) >= SAME_ALONE_KEY:
+        place = _own_find(conn, books, key, share, stretches)
+        if place is None:
+            return None
+        source_id, at = place
+    else:
+        return None
+    _, starts, rowids = own_text(conn, source_id)
+    first = bisect.bisect_right(starts, at) - 1
+    last = bisect.bisect_right(starts, at + len(key) - 1) - 1
+    if last - first + 1 > SAME_MAX_ROWS:
+        return None
+    return source_id, rowids[first], rowids[last]
+
+
+def same_sentence(conn, text, work='', media='', around='', share=None, paired=None):
+    if media == 'epub' and paired is not None:
+        if not paired:
+            return None
+        return own_place(conn, [p[0] for p in paired], text, media, around, share,
+                         {p[0]: (p[1], p[2], p[3]) for p in paired})
+    own = own_books(conn, work)
+    if own and media == 'epub':
+        return own_place(conn, own, text, media, around, share)
+    if not own and not SAME_OTHER_BOOKS:
+        return None
+    runs = same_runs(conn, text, media)
+    if own:
+        runs = [run for run in runs if run[0] in own]
+    return runs[0] if runs and len({run[0] for run in runs}) == 1 else None

@@ -294,7 +294,8 @@ def run_custom_indexer(force=False, outdated=False, allow_removal=False):
         filtered = utils.filtered_names(paths.filtered_list(), 'custom')
         jobs, current, other_count, n_filtered = [], set(), 0, 0
         trim, ruby = paths.custom_trim(), paths.custom_ruby()
-        for source_root, folder, kept, other in utils.media_walk_roots(roots, 'custom'):
+        unnamed = []
+        for source_root, folder, kept, other in utils.media_walk_roots(roots, 'custom', unnamed=unnamed):
             control.check_stop()
             other_count += other
             for name in kept:
@@ -318,6 +319,7 @@ def run_custom_indexer(force=False, outdated=False, allow_removal=False):
                 if old:
                     known = known_hash(known, (old['file_size'], old['file_mtime_ns']), path, current=stat_of[relpath])
                 jobs.append((path, relpath, known, trim))
+        utils.report_unnamed(unnamed, roots)
         jobs.sort(key=lambda job: order_key(job[1]))
         md_jobs = [job for job in jobs if job[1].lower().endswith('.md')]
         # An indexed file not on disk keeps its place until its removal: a held removal (most of the

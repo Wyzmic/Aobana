@@ -12,6 +12,8 @@ function audioIcon(name) {
   return svgIcon(AUDIO_ICONS[name]);
 }
 function audioButton(row, continuous = false, sections = null, book = null) {
+  // A book's line its own audiobook says plays that audiobook's lines (row.voice)
+  if (row.media_type === 'epub' && row.voice?.file && row.voice.rows?.length) return `<button type="button" class="icon-btn audio-play" data-audio-media="audio" data-audio-file="${esc(encodeURIComponent(row.voice.file))}" data-audio-row="${row.voice.rows[0]}" data-audio-rows="${row.voice.rows.join(',')}" data-audio-book="" data-continuous="0" aria-label="${esc(t('player_play'))}">${audioIcon('play')}</button>`;
   if (!row.audio || row.media_type !== 'audio') return '';
   let clips;
   try { clips = typeof row.audio === 'string' ? JSON.parse(row.audio) : row.audio; } catch (_) { return ''; }
@@ -20,7 +22,7 @@ function audioButton(row, continuous = false, sections = null, book = null) {
   return `<button type="button" class="icon-btn audio-play" data-audio-media="audio" data-audio-file="${esc(encodeURIComponent(row.file))}" data-audio-row="${row.rowid}" data-audio-book="${book ? esc(Array.isArray(book) ? book.join(',') : JSON.stringify(book)) : ''}" data-continuous="0" aria-label="${esc(t('player_play'))}">${audioIcon('play')}</button>`;
 }
 function audioCopyButton(row, look = 'reveal-btn') {
-  if (!audioButton(row)) return '';
+  if (row.media_type === 'epub' || !audioButton(row)) return '';
   const label = esc(t('player_copy_audio'));
   return `<button type="button" class="${look} audio-copy" data-copy-row="${row.rowid}" data-copy-media="${row.media_type === 'audio' ? 'audio' : ''}" onclick="copyLineAudio(this, event)" aria-label="${label}" title="${label}">${copyIcon('audio')}</button>`;
 }
@@ -136,7 +138,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (player.row !== shown) player.emit(); else paintProgress(player);
     requestAnimationFrame(tick);
   }
-  const player = pagePlayer = new AobanaAudio.Player({store, change: render, notice: key => { notice = t('player_' + key); },
+  const player = pagePlayer = new AobanaAudio.Player({store, change: render, notice: (key, vars) => { notice = key === 'broken' && vars && vars.code >= 1 && vars.code <= 4 ? t('player_broken_why', { why: t('player_err_' + vars.code), code: vars.code }) : t('player_' + key); },
     audio: () => { const audio = document.createElement('audio'); audio.hidden = true; audio.className = 'audio-engine'; bar.append(audio); return audio; }});
   const phone = matchMedia('(max-width: 720px)');
   const resizeMenu = () => { bar.querySelector('details').open = !phone.matches; };
@@ -182,7 +184,7 @@ document.addEventListener('DOMContentLoaded', () => {
     overlay.hidden = !p.fullscreen;
     document.documentElement.classList.toggle('audio-fullscreen', p.fullscreen);
     dockBar();
-    if (!open) { document.querySelectorAll('.audio-playing, .audio-card-playing').forEach(el => el.classList.remove('audio-playing', 'audio-card-playing')); return; }
+    if (!open) { document.querySelectorAll('.audio-playing, .audio-card-playing').forEach(el => el.classList.remove('audio-playing', 'audio-card-playing')); globalThis.rmVoiceUnmark?.(); return; }
     const playing = p.state === 'playing';
     const play = bar.querySelector('[data-player="play"]');
     const glyph = playing || p.state === 'loading' ? 'pause' : 'play';
@@ -265,6 +267,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     document.documentElement.style.setProperty('--audio-bar-height', bar.getBoundingClientRect().height + 'px');
   }
+  const VOICED = '#results .episode-line .audio-play[data-audio-rows]';
   const RESULTS = '.card .src .audio-play[data-audio-row]', HITS = '#custom-list .custom-hit .audio-play[data-audio-row], #media-list .custom-hit .audio-play[data-audio-row]';
   function resultList(button, selector) {
     const step = d => { const list = [...document.querySelectorAll(selector)], i = list.indexOf(button); return i < 0 ? null : list[i + d] || null; };
@@ -293,9 +296,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const book = action.dataset.audioMedia === 'audio';
     rowKey = undefined; scope = action.closest('.card');
     hit = action.closest('.custom-hit');
-    const selector = scope && action.closest('.src') ? RESULTS : hit && action.matches(HITS) ? HITS : null;
-    const own = !!selector;
-    if (own) query.set('row', action.dataset.audioRow);
+    voiced = !!action.dataset.audioRows;
+    voicedLine = voiced && !action.closest('.src') ? action.closest('.episode-line, .audio-context-line, [data-voice-key]') : null;
+    const selector = scope && action.closest('.src') ? RESULTS : hit && action.matches(HITS) ? HITS
+      : voicedLine?.matches('.episode-line') ? VOICED : null;
+    const own = !!selector || voiced;
+    // A quote or a line its audiobook says in several sentences plays them through, whole, then stops
+    const several = voiced && action.dataset.audioRows.includes(',');
+    if (own) query.set(action.dataset.audioRows ? 'rows' : 'row', action.dataset.audioRows || action.dataset.audioRow);
     // An audiobook plays on through what its button names: those rows, that chapter, or the book
     const span = book && !own ? action.dataset.audioBook : '';
     if (span) { if (span.startsWith('{')) query.set('chapter', JSON.parse(span).chapter); else query.set('rows', span); }
@@ -316,15 +324,16 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!response.ok) throw new Error('Player data unavailable');
       return response.json();
     }, action.dataset.audioRow, action.dataset.continuous === '1', action.dataset.audioSections ? JSON.parse(action.dataset.audioSections) : null,
-    action.dataset.audioPage === '1', book ? null : only, own ? resultList(action, selector) : null, keepFollow, action.dataset.audioMovie === '1' || (book && !own),
+    action.dataset.audioPage === '1', book ? null : only, selector ? resultList(action, selector) : null, keepFollow, action.dataset.audioMovie === '1' || (book && (!own || several)),
     'context_end', place);
   }
   const opening = new WeakMap();
+  let voiced = false, voicedLine = null;
   async function markLine(p) {
     const key = p.row.key;
     document.querySelectorAll('.audio-playing, .audio-card-playing').forEach(el => el.classList.remove('audio-playing', 'audio-card-playing'));
     const rowid = CSS.escape(String(p.row.rowid));
-    const card = scope?.isConnected ? scope : null;
+    const card = scope?.isConnected && !voicedLine ? scope : null;
     // The search card playing is marked as a whole, its text left as it is
     if (card?.classList.contains('card')) card.classList.add('audio-card-playing');
     let line;
@@ -342,11 +351,12 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     // An audiobook's line in Media is found by itself: its volume's card is no search card
     const bookLine = p.file?.media === 'audio' ? document.querySelector(`.audiobook-line[data-rowid="${rowid}"]`) : null;
-    if (bookLine) line = bookLine;
+    if (voicedLine?.isConnected) line = voicedLine;
+    else if (bookLine) line = bookLine;
     else if (card) {
       const ctx = card.querySelector('.context'), toggle = card.querySelector('[onclick^="toggleContext"]');
       const shut = !ctx?.dataset.loaded || getComputedStyle(ctx).display === 'none';
-      if (shut && toggle?.dataset.rowid === String(p.row.rowid)) line = card.querySelector('.file-title');
+      if (shut && (voiced || toggle?.dataset.rowid === String(p.row.rowid))) line = card.querySelector('.file-title');
       else {
         if (shut && toggle && typeof toggleContext === 'function') {
           if (!opening.has(card)) opening.set(card, toggleContext(toggle).finally(() => opening.delete(card)));

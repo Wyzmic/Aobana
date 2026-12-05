@@ -1,5 +1,97 @@
 # Changelog
 
+## 3.3: Audio for books, exports with their context, and the Library tab in three parts
+
+### Enhancements
+
+- **Audio for books.** **Match**, on the **Library** tab, finds which audiobook reads which book from their sentences. A book paired with its audiobook then plays that audio: **▶** on its lines in **Media**, **▶** in Reading mode's top bar, which plays the chapter from the sentence on screen, and **▶** on its favorites and reading notes in **Saved**.
+- **Exports with their context.** **Include the context** adds the lines around each favorite and reading note, each with its own **▶** in the page with audio, a book's from its audiobook. What an export wrote shows **Exported** and the day, and **Tick not exported** ticks the rest.
+- **The Library tab in three parts:** **Overview** (**Index library**, the index by media, the library check at a glance and the workers), **Folders** and **Library Check**.
+- **Easier title searches.** In the title filters, spaces and the name dot ・ no longer count, and each word you type can be in the title or the author, in any order: 夏目漱石 finds 夏目 漱石. This works in the **Media** list, Search's title list, a work's page, Custom's title search and Reading mode's **Contents**.
+
+**Audio for books**
+
+- **Match** reads up to 30 sentences of each audiobook, one from each stretch of it, and looks for them in the books. A second edition is paired as well, and a book written with other kanji is found by the sentences' readings. The card lists the pairs, and says when the index has changed since they were found.
+- In **Media**, a paired book's chapter plays on through the chapter, past the lines its audiobook does not say. A line it says in several sentences plays them all.
+- A paired book's lines in **Content** results in **Media** have **▶** too.
+- In Reading mode, the sentence playing is lit and kept on screen; in paged view the page turns with it. Notes, the saved place and a selection stay as they are.
+- On a reading note, **▶** plays the sentences its quote stands on, whole.
+- Where two editions of a book's audiobook read the same part, a clip an export takes from the second one names that edition under its player.
+
+**Saved and exports**
+
+- **Select**, in **Favorites** and now **Reading notes**, gives each item a checkbox, and a bar at the bottom counts the ticks, with **Tick all**, **Untick all**, **Tick not exported**, **Export** and **Done**. Another pane, or leaving **Saved**, ends it.
+- **Include the context**, on by default: a favorite gets the three lines before and after it that Search's context shows, a reading note the sentences around its quote. In `.txt` the saved line is marked with `▶`, and in `.md` it is bold. **Include the context's audio** is on by default too.
+- The export window says how many items take their audio from an audiobook.
+- The **Exported** day is kept after a restart: a favorite's in the browser with the favorites, a note's in the notes file.
+
+**Search and Media**
+
+- After the update, the names inside the works are prepared once more for the title filters, in the background: under a second on most libraries. Until then, a filter in **Media** shows the works, then the names below them once ready.
+- An audiobook shows its author under its title in the **Media** list, and the title filters find it by author.
+- Names now show furigana too, not only sentences. Where an episode, chapter, folder or file name writes a word's reading in brackets after it, such as 星空（ほしぞら）, the reading shows over the word instead of in brackets: in the **Media** list and on a work's page, in Search's title list, in the title line of a search result and in Reading mode's **Contents**. The title filters find the name by the word or by its reading. A bracket that is not the word's reading, such as a translation, stays as written.
+- **Chronological** order with search workers takes about 6% less time: 13 s instead of 14 s for て in every media on a library of 2.6 million rows.
+
+**Library**
+
+- **Overview** lists the index by media, largest first, with each one's share and database size. Selecting one opens it on **Folders**, and **Back** returns to the same place.
+- The **Library Check** sub-tab shows a dot when its results may be out of date, and the check's duplicates step shows the time left.
+- With every media turned off, **Folders** and **Library Check** say so, with a link to **Settings**.
+
+**Tabs and pages**
+
+- Selecting the tab you are already on slides its page to the top, on the same sub-tab, without loading it again. **Saved** and **Library** bring their lists and counts up to date in place.
+- **Library**, **Settings** and **Saved** open on the sub-tab last open.
+- A search page comes back at the same result after a reload, as it does after **Back**.
+
+**Reading mode**
+
+- Subtitles are spaced like an audiobook's sentences: two subtitles are one line of **Line height** apart, with **Subtitle line spacing** added, so at 0 they sit like the lines of a wrapped subtitle.
+- **Image size** works in page view too, for books. **Default** draws each picture at its own size, shrunk only to fit the page, as before. **Custom** fits each picture to a share of the page, from 25% to 100%, starting at 80% as in scroll view. In **Settings**, books have **Image size (paginated)** and **Image size (scroll)**.
+
+### Bug Fixes
+
+- Pages came back after **Back**, **Forward** or a reload showing their top, with the top bar floating, then jumped to where they were left. **Library**, **Settings**, **Saved**, the **Media** list, a work's page and a search now open where they were left, with the bar in place from the first frame.
+- A work's page reloaded could come back a few episodes further down. It now comes back at the same line.
+- While a page opened, other tabs could show the Search page and a top bar with every label for a moment. A page now shows only its own tab.
+- **Saved**, **Library** and **Settings** drew their parts one after another, moving the text each time. They now appear in one go.
+- In Chrome, the top bar could show different labels on different tabs, drop a label while a page loaded, and widen under a dialog. The page now uses the browser's own scrollbar, so the bar is the same on every tab.
+- Picking a title in Search's title list emptied the results and showed **Searching...** for a moment, and could count every other title again. The results now stay until the new ones are ready.
+- A search loaded with a title chosen showed that title alone, then the whole list, then scrolled down to it. The list is now drawn once, at the chosen title.
+- A cut-off title in Search's title list no longer showed its full name on hover. It shows it again.
+- A result picked with **D**, **A**, **↓** or **↑** could stop under the top bar or the search row, and the first one stayed half hidden. Each result now shows whole.
+- A work's page pushed its search box down when its counts arrived. The box now stays put.
+- The **Media** list and a work's page left at the top could open slightly scrolled down in a narrower window. They now open at the top.
+- Resizing the window or turning a phone moved a **Media** page away from the line on screen. The line now stays.
+- In **Media**, the titles of books, audiobooks and Custom sat lower against their tag than those of subtitles and manga. Every title now sits the same against its tag.
+- In **Content** results in **Media**, and a Custom folder's search, **▶** was a round button and the tag sat beside the title alone. **▶** is now plain, as on a work's page, and the tag is centred on the title and its line.
+- When the server returned an error, Aobana could show an empty library, every media as not set, a loading line that never ended, or an empty pane. It now says the data could not be loaded, or that the index is busy and asks again.
+- Settings that could not load said so only in the **Advanced** pane. They now say so in whichever pane is open.
+- **Delete database** for a database already deleted from another window said the data could not be loaded. It now says it is already deleted.
+- **Settings → Media**: **Delete database** for a media turned off sat right against its switch. It now has the same space as a folder row.
+- On a slow computer, the **General** settings pane grew a row about half a second after it appeared. It now appears whole.
+- During **Index library**, **Library** and **Settings** could wait 5 s and then show **Custom** pauses as unavailable. They now answer at once.
+- The file counts on **Folders** were only updated after a restart, a settings change or an index run. They are now counted again each time the **Library** tab opens, for every media but Custom.
+- Several pages loading at once held each other up for seconds while checking whether files needed reading again. They no longer wait for each other.
+- **Index library**'s time left for subtitles was about 20% too low throughout. It now follows the files' size.
+- Audio that cannot be played only said it was skipped. The notice now gives the browser's reason.
+- A link to the **Library** tab's workers could land behind the top bar. It now lands below it.
+- Reading mode: a subtitle's time sat too high, or too far to the side in vertical text, when its first line had furigana. It now stays on the middle of that line.
+- Reading mode: in Chrome, a drag starting on a paragraph's indent selected nothing. It now selects from the paragraph's first character.
+- Reading mode: on a slow computer, the progress bar at the bottom first stretched across the whole width, then shrank to its place. It now appears once, at its own width.
+- Reading mode: the power button at the top of **Display** quit Aobana at the first tap. It now opens the same menu as the top bar's **✕**: **Quit Aobana**, after which the next start opens Reading mode where it was, and **Quit and keep tabs**, which leaves the book on screen.
+- Reading mode: **Search this work** could show the whole library's count instead of the work's, after the same words had been searched in that media in **Chronological** order or in **Media**'s **Content** results. It now shows the work's count.
+- On macOS and Linux, a search made while **Index library** was running could now and then fail and say the data could not be loaded. It no longer fails.
+- A damaged index file that still looked like a database made Search find nothing in its media, and **Index library** stopped there every time. **Index library** now keeps the damaged file aside, named `.damaged-` with the time, and builds a new index.
+- **Settings → Media**: turning on a media whose default folder overlaps another media's folder was refused, but still made that empty folder. It now makes none.
+- One Markdown note in **Custom** that Aobana was not allowed to read stopped **Index library** for all of Custom, and for the audiobooks after it. That note is now listed as failed and the rest is indexed.
+- With the databases in a folder whose path has `#` or `?`, every search found nothing, and some paths with `%` made every search fail. Such folders now work.
+- On Linux and Windows, a file copied from a Mac whose name has kana such as ブ opened from the index in Reading mode, and its book pictures or manga pages did not load. It now opens from the file.
+- On Linux, one file whose name is not UTF-8, such as a file from a Japanese zip made on Windows, stopped **Index library** for its whole media and the media after it. That file is now listed as failed, with a note to rename it, and the rest is indexed.
+- On Linux in another language, a new library was made in an English `~/Documents/Aobana`, beside the desktop's own Documents folder such as `~/ドキュメント`. A new library now goes in the desktop's Documents folder; one made before stays where it is.
+- On Android, the server wrote times in UTC, so an export's file name could be hours off. It now uses the phone's time zone from the next time Aobana is started after this update.
+- On Android, after a few quick tab switches the next tab could take up to a minute to open. It now opens in about a second.
+
 ## 3.2: Audiobooks, notes on favorites and exports, and Reading mode from a result
 
 ### Enhancements

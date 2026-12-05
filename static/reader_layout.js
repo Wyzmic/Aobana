@@ -385,26 +385,49 @@
         rmUpdateProgressUI();
       }, 60);
     }
-    function rmResizeEpubImages() {
-      if (rmState.media !== 'epub' || rmState.layout !== 'continuous') return;
+    // Page view (page: the page's and an image page's room, from rmMeasurePagination) sizes them
+    // only with its own 画像の大きさ on 指定: a share of the page, never past it, or of an image
+    // page's room (the screen less its margins, as scroll view's). With 既定 the book's own sizes
+    // stand, under the page's caps (app.css .rm-paginated img), and any size set before is cleared.
+    function rmClearImageBox(el) {
+      el.classList.remove('rm-scaled-img');
+      el.style.removeProperty('width');
+      el.style.removeProperty('height');
+      el.style.removeProperty('max-width');
+      el.style.removeProperty('max-height');
+      el.style.removeProperty('transform');
+    }
+    function rmResizeEpubImages(page = null) {
+      if (rmState.media !== 'epub') return;
+      const paged = rmState.layout === 'paginated';
+      if (paged ? !page : rmState.layout !== 'continuous') return;
       const stage = document.getElementById('rm-stage');
       const root = document.getElementById('rm-epub-root');
       if (!stage || !root) return;
       const p = rmGetPrefs();
-      const pct = Math.max(25, Math.min(100, Number(p.image_scale) || 80)) / 100;
-      const boxW = Math.max(120, Math.round((stage.clientWidth - 2 * rmPadPx(p, 'x')) * pct));
-      const boxH = Math.max(120, Math.round((stage.clientHeight - 2 * rmPadPx(p, 'y')) * pct));
+      if (paged && p.page_image !== 'custom') {
+        root.querySelectorAll('.rm-scaled-img').forEach(rmClearImageBox);
+        return;
+      }
+      let boxW, boxH, roomW = 0, roomH = 0;
+      const imagePage = paged && root.classList.contains('rm-image-page');
+      if (paged) {
+        const pct = rmPageImageScale(p) / 100;
+        roomW = Math.max(1, imagePage ? page.imgW : page.pageW - 4);
+        roomH = Math.max(1, imagePage ? page.imgH : page.pageH - 4);
+        boxW = Math.min(roomW, Math.max(Math.min(120, roomW), Math.round(roomW * pct)));
+        boxH = Math.min(roomH, Math.max(Math.min(120, roomH), Math.round(roomH * pct)));
+      } else {
+        const pct = Math.max(25, Math.min(100, Number(p.image_scale) || 80)) / 100;
+        boxW = Math.max(120, Math.round((stage.clientWidth - 2 * rmPadPx(p, 'x')) * pct));
+        boxH = Math.max(120, Math.round((stage.clientHeight - 2 * rmPadPx(p, 'y')) * pct));
+      }
 
       const vert = rmState.dir === 'vertical';
       const stRect = stage.getBoundingClientRect();
       const applyBox = (el, natW, natH) => {
         if (!(natW > 0 && natH > 0) || Math.max(natW, natH) < 120) {
-          el.classList.remove('rm-scaled-img');
-          el.style.removeProperty('width');
-          el.style.removeProperty('height');
-          el.style.removeProperty('max-width');
-          el.style.removeProperty('max-height');
-          el.style.removeProperty('transform');
+          rmClearImageBox(el);
           return;
         }
         const s = Math.min(boxW / natW, boxH / natH, 3);
@@ -413,6 +436,19 @@
         el.classList.add('rm-scaled-img');
         el.style.setProperty('width', w + 'px', 'important');
         el.style.setProperty('height', h + 'px', 'important');
+        // Page view keeps a cap, so a size worked out wrong still never leaves the page: the page's
+        // own (app.css), or an image page's room, which the page's would cut short
+        if (paged) {
+          if (imagePage) {
+            el.style.setProperty('max-width', roomW + 'px', 'important');
+            el.style.setProperty('max-height', roomH + 'px', 'important');
+          } else {
+            el.style.removeProperty('max-width');
+            el.style.removeProperty('max-height');
+          }
+          el.style.removeProperty('transform');
+          return;
+        }
         el.style.setProperty('max-width', 'none', 'important');
         el.style.setProperty('max-height', 'none', 'important');
         if (vert) {
@@ -429,6 +465,9 @@
         if (img.closest('svg, td, th')) return;
         if (img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
           applyBox(img, img.naturalWidth, img.naturalHeight);
+        } else if (paged) {
+          // Page view lays the section out again when it loads (reader_core.js rmWatchPaginatedAssets)
+          rmClearImageBox(img);
         } else if (!img.dataset.rmScaleBound) {
           img.dataset.rmScaleBound = '1';
           img.addEventListener('load', rmEpubImageLoaded, { once: true });
@@ -694,6 +733,7 @@
         stage.style.setProperty('--rm-page-h', pageH + 'px');
         stage.style.setProperty('--rm-img-page-w', imgW + 'px');
         stage.style.setProperty('--rm-img-page-h', imgH + 'px');
+        rmResizeEpubImages({ pageW, pageH, imgW, imgH });
         const actW = scroller.clientWidth || pageW;
         const actH = scroller.clientHeight || pageH;
         rmState.pageW = actW;
@@ -1195,6 +1235,7 @@
       const rightEl = document.getElementById('rm-foot-right');
       const fillEl = document.getElementById('rm-progress-fill');
       if (!leftEl || !rightEl || !fillEl || !rmState.part) return;
+      document.getElementById('rm-footer')?.classList.add('rm-footer-ready');
       if (typeof rmNotesFollowPlace === 'function') rmNotesFollowPlace();
       if (rmState.media === 'manga') {
         const total = Math.max(1, (rmState.part.pages || []).length);

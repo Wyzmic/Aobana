@@ -8,12 +8,16 @@
       renderPortCard(lib);
       renderSearchWorkersCard(lib.search_workers);
       syncConsoleSetting(lib);
+      document.getElementById('set-load-failed')?.remove();
       settingsShown = true;
     }
 
     async function initSettingsTab() {
       setTitle(t('tab_settings'));
       renderLookCard();
+      const kept = store.get('aobana_settings_tab');
+      const keptPane = kept && document.querySelector(`[data-set-pane="${CSS.escape(kept)}"]`);
+      openKeptSubTab('set', kept, 'general', !!keptPane && settingsPaneShown(keptPane));
       renderSettingsTabs();
       try {
         const cached = await fetch('/api/library/settings-snapshot').then(r => r.json());
@@ -39,9 +43,16 @@
 
     async function refreshSettings() {
       let lib;
-      try { lib = await fetch('/api/library/settings').then(r => r.json()); }
+      try { lib = await fetch('/api/library/settings').then(okJson); }
       catch (e) {
-        if (!settingsShown && !isCancel(e)) document.getElementById('lib-data').innerHTML = `<div class="error-text">${esc(t('load_failed'))}</div>`;
+        if (isCancel(e)) return;
+        // An index run holding a database: asked again in a second; what the snapshot drew stays
+        if (e.busy) { setTimeout(refreshSettings, 1000); return; }
+        // Under the sub-tab bar, seen in any pane: in Advanced alone, the General pane showed only
+        // the theme card and said nothing
+        const bar = document.getElementById('set-tabs');
+        if (!settingsShown && bar && !document.getElementById('set-load-failed'))
+          bar.insertAdjacentHTML('afterend', `<div class="error-text" id="set-load-failed" style="margin:0.8em 0;">${esc(t('load_failed'))}</div>`);
         return;
       }
       renderSettings(lib);
@@ -124,6 +135,7 @@
       }
       const shown = panes.filter(settingsPaneShown);
       if (!shown.some(p => p.dataset.setPane === setPaneOpen)) setPaneOpen = 'general';
+      else store.set('aobana_settings_tab', setPaneOpen);
       const prevScroll = bar.scrollLeft;
       const hadFocus = keepFocus || bar.contains(document.activeElement);
       bar.innerHTML = shown.map(p => {
@@ -383,10 +395,12 @@
       document.querySelectorAll('#set-media button').forEach(b => b.disabled = true);
       const res = await apiPost('/api/library/drop', { which }).catch(() => ({ error: 'network' }));
       let msg = esc(t('set_dropped'));
-      if (res.error) msg = `<span class="warn">${esc(res.error === 'busy' ? t('set_drop_busy') : t('load_failed'))}</span>`;
+      // "none": another page deleted it first, so this page's button was left over
+      if (res.error === 'none') msg = esc(t('set_drop_none'));
+      else if (res.error) msg = `<span class="warn">${esc(res.error === 'busy' ? t('set_drop_busy') : t('load_failed'))}</span>`;
       else if ((res.kept || []).length) msg = `<span class="warn">${esc(t('set_drop_kept'))}</span>`;
       let lib;
-      try { lib = await fetch('/api/library').then(r => r.json()); } catch (e) {
+      try { lib = await fetch('/api/library').then(okJson); } catch (e) {
         document.querySelectorAll('#set-media button').forEach(b => b.disabled = false);
         const box = document.querySelector('#set-media .set-media-msg');
         if (box) box.innerHTML = msg;
@@ -408,23 +422,38 @@
       libRefreshFlight = fetchLibrary(generation).finally(() => { libRefreshFlight = null; });
       return libRefreshFlight;
     }
+    // The page's first ask counts the folders again, but Custom's (library.ensure_figures)
+    let libVisit = true;
+    // The tab tapped while open (app.js): the folders counted again, as a visit does, and the counts
+    // drawn where they stand; the check's results and their ticks stay as they are
+    function refreshLibraryTapped() {
+      libVisit = true;
+      return refreshLibrary();
+    }
     async function fetchLibrary(generation) {
       let lib;
-      try { lib = await fetch('/api/library').then(r => r.json()); }
+      try { lib = await fetch(libVisit ? '/api/library?visit=1' : '/api/library').then(okJson); libVisit = false; }
       catch (e) {
-        if (generation === libPageGeneration && TAB === 'library' && !isCancel(e)) document.getElementById('lib-folders').innerHTML = `<div class="error-text">${esc(t('load_failed'))}</div>`;
+        if (generation !== libPageGeneration || TAB !== 'library' || isCancel(e)) return;
+        // An index run holding a database: asked again in a second, the wait line kept
+        if (e.busy) { libRefreshTimer = setTimeout(() => { libRefreshTimer = null; refreshLibrary(); }, 1000); return; }
+        document.getElementById('lib-folders').innerHTML = `<div class="error-text">${esc(t('load_failed'))}</div>`;
+        renderLibState(null, 0, 0, true);
         return;
       }
       if (generation !== libPageGeneration || TAB !== 'library') return;
       syncMediaOn(lib.media);
+      // Behind the saved figures, a folder with none saved is still missing: it says so, not 「数えています」
+      const counting = lib.counting && !lib.behind;
       updateIndexBody(document.getElementById('lib-folders'),
-        (MEDIA_ON.subs ? folderCard('subs', t('lib_subs'), mediaDirs(lib, 'subs'), lib.subs_disk, lib.subs_indexed, lib.counting) : '') +
-        (MEDIA_ON.epub ? folderCard('books', t('lib_books'), mediaDirs(lib, 'books'), lib.books_disk, lib.books_indexed, lib.counting) : '') +
-        (MEDIA_ON.manga ? folderCard('manga', t('lib_manga'), mediaDirs(lib, 'manga'), lib.manga_disk, lib.manga_indexed, lib.counting) : '') +
-        (MEDIA_ON.audio ? folderCard('audio', t('lib_audio'), mediaDirs(lib, 'audio'), lib.audio_disk, lib.audio_indexed, lib.counting,
+        (MEDIA_ON.subs ? folderCard('subs', t('lib_subs'), mediaDirs(lib, 'subs'), lib.subs_disk, lib.subs_indexed, counting) : '') +
+        (MEDIA_ON.epub ? folderCard('books', t('lib_books'), mediaDirs(lib, 'books'), lib.books_disk, lib.books_indexed, counting) : '') +
+        (MEDIA_ON.manga ? folderCard('manga', t('lib_manga'), mediaDirs(lib, 'manga'), lib.manga_disk, lib.manga_indexed, counting) : '') +
+        (MEDIA_ON.audio ? folderCard('audio', t('lib_audio'), mediaDirs(lib, 'audio'), lib.audio_disk, lib.audio_indexed, counting,
                                      { dirs: mediaDirs(lib, 'audio_media'), disk: lib.audio_media_disk, scan: lib.silence_scan }) : '') +
-        (MEDIA_ON.custom ? folderCard('custom', t('lib_custom'), mediaDirs(lib, 'custom'), lib.custom_disk, lib.custom_indexed, lib.counting) : ''));
+        (MEDIA_ON.custom ? folderCard('custom', t('lib_custom'), mediaDirs(lib, 'custom'), lib.custom_disk, lib.custom_indexed, counting) : ''));
       libLast = lib;
+      renderLibraryOverview(lib);
       syncCheckScope();
       renderWorkersCard(lib.workers);
       document.getElementById('lib-refresh').hidden = !lib.updating;
@@ -504,17 +533,24 @@
 
     const libFolderEdit = {};
     const libFolderMsg = {};
+    // One framed row per media on the Folders sub-tab, as Settings → Media frames them, with where its
+    // files go beside its name; one folder's path shares a line with its buttons.
     // Several folders: each path listed; Change and Open folder are per folder in Settings only
     // `audio`: the audiobooks' audio folders, {dirs, disk}, shown as their own group under the subtitles'
     function folderCard(which, title, dirs, disk, indexed, counting, audio) {
       const editing = !!libFolderEdit[which];
       const path = dirs[0] ?? null;
-      return `<div class="lib-card" id="lib-card-${which}">
-        <h3>${esc(title)}</h3>
-        ${which === 'custom' || which === 'audio' ? `<div class="facts">${esc(t('lib_' + which + '_note'))}</div>` : ''}
-        ${audio ? `<h4 class="lib-group-name">${esc(t('set_audio_subs_group'))}</h4>` : ''}
-        ${dirs.map(d => `<span class="path">${esc(d)}</span>`).join('')}
-        <div class="facts lib-facts">${folderFacts(which, path, disk, indexed, counting)}</div>
+      return `<section class="lib-folder" id="lib-card-${which}" aria-label="${esc(title)}">
+        <div class="lib-folder-head"><strong>${esc(t('set_media_' + which))}</strong><span class="lib-folder-where">${esc(t('lib_where_' + which))}</span></div>
+        ${audio ? `<div class="facts lib-folder-note">${esc(t('lib_audio_note'))}</div>
+          <h4 class="lib-group-name">${esc(t('set_audio_subs_group'))}</h4>` : ''}
+        <div class="lib-path-row">
+          <div class="lib-paths">${dirs.map(d => `<span class="path">${esc(d)}</span>`).join('')}</div>
+          <div class="btns lib-view-btns" ${editing || dirs.length > 1 ? 'hidden' : ''}>
+            ${ON_PHONE ? '' : `<button class="btn" onclick="openFolder('${which}', this, 0)" ${disk ? '' : 'disabled'}>${esc(t('lib_open'))}</button>`}
+            <button class="btn" onclick="changeFolder('${which}', 'lib', 0)">${esc(t('lib_change'))}</button>
+          </div>
+        </div>
         <div class="lib-edit" ${editing ? '' : 'hidden'}>
           <input type="text" value="${esc(path ?? '')}" placeholder="${esc(t('lib_change_hint'))}" spellcheck="false">
           <div class="btns">
@@ -522,17 +558,14 @@
             <button class="btn" onclick="toggleFolderEdit('${which}', false, 'lib')">${esc(t('lib_cancel'))}</button>
           </div>
         </div>
-        <div class="btns lib-view-btns" ${editing || dirs.length > 1 ? 'hidden' : ''}>
-          ${ON_PHONE ? '' : `<button class="btn" onclick="openFolder('${which}', this, 0)" ${disk ? '' : 'disabled'}>${esc(t('lib_open'))}</button>`}
-          <button class="btn" onclick="changeFolder('${which}', 'lib', 0)">${esc(t('lib_change'))}</button>
-        </div>
+        <div class="facts lib-facts">${folderFacts(which, path, disk, indexed, counting)}</div>
         ${audio ? `<h4 class="lib-group-name">${esc(t('set_audio_media_group'))}</h4>
-          ${audio.dirs.map(d => `<span class="path">${esc(d)}</span>`).join('')}
-          <div class="facts lib-facts-audio-media">${audioMediaFacts(audio.dirs, audio.disk, counting)}</div>` : ''}
-        ${audio && audio.scan ? silenceScanHtml(audio.scan) : ''}
-        <div class="lib-msg facts" style="margin:0.5em 0 0;">${libFolderMsg[which] || ''}</div>
+          <div class="lib-paths">${audio.dirs.map(d => `<span class="path">${esc(d)}</span>`).join('')}</div>
+          <div class="facts lib-facts lib-facts-audio-media">${audioMediaFacts(audio.dirs, audio.disk, counting)}</div>` : ''}
+        ${audio && audio.scan ? `<div class="lib-folder-extras">${silenceScanHtml(audio.scan)}</div>` : ''}
+        <div class="lib-msg facts">${libFolderMsg[which] || ''}</div>
         <div class="lib-open-msg facts" role="status"></div>
-      </div>`;
+      </section>`;
     }
 
     function outdatedMedia(lib) {
@@ -1305,7 +1338,7 @@
     }
 
     async function openFolder(which, button, index = 0) {
-      const card = button.closest('.set-media-row, .lib-card');
+      const card = button.closest('.set-media-row, .lib-folder, .lib-card');
       const msg = card.querySelector('.lib-open-msg');
       msg.textContent = '';
       const res = await apiPost('/api/library/open', { which, index }).catch(() => ({ error: 'network' }));
@@ -1377,7 +1410,11 @@
         if (!fixed.writing_mode) rows.push(row(t('rm_dir'), seg('writing_mode', [['auto', t('rm_dir_auto')], ['vertical', t('rm_dir_vertical')], ['horizontal', t('rm_dir_horizontal')]])));
         if (!fixed.layout) rows.push(row(t('rm_layout'), seg('layout', [['paginated', t('rm_layout_paginated')], ['continuous', t('rm_layout_continuous')]])));
         rows.push(textRows);
-        if (media === 'epub') rows.push(row(t('rm_image_scale'), range('image_scale', 25, 100, 5, p.image_scale || 80, "this.value+'%'", `${p.image_scale || 80}%`)));
+        if (media === 'epub') {
+          rows.push(rmPageImageHtml(p, v => `${setter}('${media}', 'page_image', '${v}')`,
+            `oninput="this.nextElementSibling.textContent=this.value+'%'" onchange="${setter}('${media}', 'page_image_scale', Number(this.value))"`, 'rm_page_image_scale'));
+          rows.push(row(t('rm_scroll_image_scale'), range('image_scale', 25, 100, 5, p.image_scale || 80, "this.value+'%'", `${p.image_scale || 80}%`)));
+        }
       }
       if (media === 'subs') rows.push(row(t('rm_sub_timestamps'), seg('sub_timestamps', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));
       if (media === 'audio') rows.push(row(t('rm_audio_times'), seg('audio_times', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));

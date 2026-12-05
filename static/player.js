@@ -375,10 +375,17 @@
       audio.preservesPitch = true;
       const valid = () => token === this.intent && this.audio === audio;
       let finished = false;
-      const finish = async failed => {
+      // Why a clip failed: the browser's own code and words in the console with the clip's address, and
+      // the code on screen, so a broken file is easy to find
+      const why = error => {
+        const code = audio.error ? audio.error.code : 0;
+        if (typeof console !== 'undefined') console.warn('Aobana: audio could not be played', { url: audio.currentSrc || audio.src, code, message: (audio.error && audio.error.message) || (error && error.message) || '' });
+        return code;
+      };
+      const finish = async (failed, error) => {
         if (!valid() || finished) return;
         finished = true; clearTimeout(this.endTimer); audio.pause();
-        if (failed) this.notice('broken');
+        if (failed) this.notice('broken', { code: why(error) });
         // With no pause set the line ends at once, in the same turn, as before
         const seconds = !failed && !this.repeat && this.lineGap ? this.lineGap() : null;
         if (typeof seconds === 'number' && seconds >= 0 && await this.wait(row, seconds)) return;
@@ -421,7 +428,7 @@
         if (!valid()) { release(audio); return; }
         if (error.name === 'NotAllowedError') {
           this.state = 'paused'; this.notice('tap'); this.emit();
-        } else await finish(true);
+        } else await finish(true, error);
       }
     }
     ready(audio, valid) {

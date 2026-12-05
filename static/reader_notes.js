@@ -777,7 +777,8 @@ async function rmCopyTextToClipboard(text) {
 }
 
 // Notes as plain text by default: the quote in 「」 or "…"; as Markdown with # headings and > quotes.
-// ctx: { work, place } when the notes are copied outside Reading mode (the 保存 tab)
+// ctx: { work, place } when the notes are copied outside Reading mode (the 保存 tab); an export adds
+// around(note, quote, markdown), the lines that take the quote line's place, or null for none
 function rmFormatNotes(notes, includeFurigana, multiPart, withQuotes = true, ctx = null, markdown = rmNotesState.copyMarkdown) {
   if (!notes || !notes.length) return '';
   const work = ctx ? ctx.work : (rmState.folder || '');
@@ -796,7 +797,10 @@ function rmFormatNotes(notes, includeFurigana, multiPart, withQuotes = true, ctx
     if (i) lines.push('');
     lines.push(markdown ? `## ${label}` : label);
     const q = withQuotes ? rmNoteShownQuote(n, includeFurigana) : '';
-    if (q) lines.push(markdown ? `> ${q}` : (LANG === 'ja' ? `「${q}」` : `"${q}"`));
+    // An export's context (exports.js): the lines around the note in place of its quote line
+    const around = ctx && ctx.around ? ctx.around(n, q, markdown) : null;
+    if (around) lines.push(...around);
+    else if (q) lines.push(markdown ? `> ${q}` : (LANG === 'ja' ? `「${q}」` : `"${q}"`));
     if (n.text) lines.push(n.text);
   });
   return lines.join('\n').trim();

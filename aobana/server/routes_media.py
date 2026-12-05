@@ -104,6 +104,13 @@ def api_media():
     return jsonify(page)
 
 
+@app.route("/api/name-readings", methods=["GET"])
+def api_name_readings():
+    from aobana.search.media_tab import name_reading_pieces
+    db_subs, db_epub = server.get_db()
+    return jsonify({"pieces": name_reading_pieces(server._media_connections(db_subs, db_epub))})
+
+
 @app.route("/api/folder-authors", methods=["GET"])
 def api_folder_authors():
     from aobana.search.media_tab import get_media_library, media_library_status
@@ -111,8 +118,10 @@ def api_folder_authors():
     dbs = server._media_connections(db_subs, db_epub)
     if not media_library_status(dbs)["ready"]:
         return jsonify({"ready": False, "authors": {}})
+    # An audiobook's too; a name two media share is listed as media::name as well, as the list keys it
     authors = {}
     for it in get_media_library(dbs):
-        if it["media"] == "epub" and it["author"]:
-            authors[it["folder"]] = it["author"]
+        if it["media"] in ("epub", "audio") and it["author"]:
+            authors.setdefault(it["folder"], it["author"])
+            authors[f'{it["media"]}::{it["folder"]}'] = it["author"]
     return jsonify({"ready": True, "authors": authors})

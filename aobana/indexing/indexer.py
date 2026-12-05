@@ -890,12 +890,14 @@ def run_indexer(force=False, outdated=False, allow_removal=False, rebuild=False)
         srt_paths, ignored = [], 0
         control.phase('traversal')
         roots_by_path = {}
-        from aobana.utils import media_walk_roots
-        for source_root, dirpath, kept, other in media_walk_roots(roots, "subs"):
+        from aobana.utils import media_walk_roots, report_unnamed
+        unnamed = []
+        for source_root, dirpath, kept, other in media_walk_roots(roots, "subs", unnamed=unnamed):
             control.check_stop()
             ignored += other
             srt_paths.extend((dirpath, fname) for fname in kept)
             roots_by_path.update({os.path.join(dirpath, fname): source_root for fname in kept})
+        report_unnamed(unnamed, roots)
         if ignored:
             emit("ignored_other", f"IGNORED_OTHER {ignored}", count=ignored)
         emit("total", f"TOTAL {len(srt_paths)}", quiet=True, total=len(srt_paths))
@@ -927,12 +929,18 @@ def run_indexer(force=False, outdated=False, allow_removal=False, rebuild=False)
         pending, last_commit = 0, time.monotonic()
         stopped = False
         control.phase('preparation', total=len(jobs))
+        # The time left goes by the files' bytes read (library._index_remaining): a show's files differ
+        # in size, and a library in name order read faster at first than later
+        weight_total = sum(stat_of[relpath][0] or 0 for _, relpath, _ in jobs)
+        weight_done = 0
         for n, (kind, relpath, file_hash, payload) in enumerate(
                 prepare_changed(_prepare, jobs, workers, compute_file_hash, stop=stop_requested), 1):
             if stop_requested():
                 stopped = True
                 break
-            emit("progress", f"PROGRESS {n}/{len(jobs)} {relpath}", quiet=True, done=n, total=len(jobs), file=relpath)
+            weight_done += stat_of[relpath][0] or 0
+            emit("progress", f"PROGRESS {n}/{len(jobs)} {relpath}", quiet=True, done=n, total=len(jobs), file=relpath,
+                 **({"weight_done": weight_done, "weight_total": weight_total} if weight_total else {}))
             old = existing_files.get(name_key(relpath))
             if kind == 'same':
                 skipped += 1

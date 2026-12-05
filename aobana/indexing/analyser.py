@@ -16,7 +16,7 @@ from contextlib import closing
 
 from aobana import paths
 from aobana.utils import norm_relpath, sub_relpath, parallel_map, line_kind, filtered_rows, stop_requested
-from aobana.utils import start_output, emit, name_key, MEDIA_EXTS, fold_compat
+from aobana.utils import start_output, emit, name_key, MEDIA_EXTS, fold_compat, read_only_uri
 
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -1179,7 +1179,7 @@ def estimate(only=None):
         excluded = {name_key(r['name']) for r in filtered_rows(paths.filtered_list()) if r['media'] == media}
         if os.path.isfile(db):
             try:
-                with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as c:
+                with closing(sqlite3.connect(read_only_uri(db), uri=True)) as c:
                     cols = {r[1] for r in c.execute("PRAGMA table_info(sources)")}
                     fmt_col = "index_format" if "index_format" in cols else "NULL"
                     kind_col = "kind" if "kind" in cols else "NULL"

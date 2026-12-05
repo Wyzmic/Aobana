@@ -6,10 +6,12 @@
           currentSearchController.abort();
       }
       currentSearchController = new AbortController();
+      const knownCounts = inPage && q && countsGen === searchGen && sidebarData && sidebarData.global_total != null ? sidebarData : null;
       searchGen++;
       hasMoreResults = false;
       stopSearchEta();
-      updateCountNote(null);
+      const holding = !!(inPage && q && allResults.length);
+      if (!holding) updateCountNote(null);
 
       if (!q) {
         document.getElementById('main-loading').style.display = 'none';
@@ -23,7 +25,6 @@
       store.set('aobana_last_search', window.location.pathname + window.location.search);
 
       document.getElementById('history-state').style.display = 'none';
-      document.getElementById('main-loading').style.display = 'flex';
       const resultsBox = document.getElementById('results');
       if (inPage) {
         resultsBox.style.minHeight = resultsBox.offsetHeight + 'px';
@@ -34,10 +35,19 @@
           if (window.scrollY > stuckAt) window.scrollTo({ top: stuckAt, behavior: 'instant' });
         }
       }
-      resultsBox.innerHTML = '';
-      document.getElementById('empty-state').style.display = 'none';
-
       const gen = searchGen;
+      const clearResults = () => {
+        if (gen !== searchGen) return;
+        updateCountNote(null);
+        resultsBox.innerHTML = '';
+        document.getElementById('empty-state').style.display = 'none';
+      };
+      const holdTimer = setTimeout(() => {
+        if (gen !== searchGen) return;
+        clearResults();
+        document.getElementById('main-loading').style.display = 'flex';
+      }, 400);
+      if (!holding) clearResults();
       startSearchEta(searchParams().toString(), gen);
       serverSearchInFlight++;
       try {
@@ -46,10 +56,12 @@
             signal: currentSearchController.signal
         });
         const data = await response.json();
+        await NAME_READY;
 
         if (data.aborted) return;
         if (response.status === 409 && data.error === 'known_words_unavailable') { learnUnavailable(); return; }
         if (data.busy) {
+          clearResults();
           allResults = [];
           const empty = document.getElementById('empty-state');
           empty.dataset.i18n = 'search_busy';
@@ -69,14 +81,30 @@
           empty.textContent = t(data.learn.target_known ? 'learn_empty_known' : 'learn_empty', { word: PARAMS.get('q') || '' });
         }
 
+        clearTimeout(holdTimer);
         allResults = data.results;
         updateReadingNote();
         updateLearnNote(data);
         hasMoreResults = data.has_more;
         currentOffset = firstPage;
 
-        if (data.scoped) {
-          renderSidebar(scopedSidebar(data), inPage);
+        if (data.scoped && knownCounts) {
+          const folders = (knownCounts.all_folders || []).slice();
+          for (const f of [...(data.all_folders || []), ...currentFolders]) if (!folders.includes(f)) folders.push(f);
+          renderSidebar({ ...data, folder_counts: { ...data.folder_counts, ...knownCounts.folder_counts }, all_folders: folders,
+                          q, global_total: knownCounts.global_total }, inPage);
+          countsGen = gen;
+        } else if (data.scoped) {
+          // A list not drawn for this search waits for those counts, 0.4 s at the most, as the loading line does: a
+          // page loaded with a title chosen drew that title alone, then the whole list over it.
+          // This search's list already drawn stays, its highlight moved at once.
+          const sameList = sidebarShown && sidebarData && sidebarData.q === q;
+          if (sameList) renderSidebar(scopedSidebar(data), inPage);
+          else {
+            sidebarData = scopedSidebar(data);
+            updatePhoneTitles();
+            setTimeout(() => { if (gen === searchGen && countsGen !== gen) renderSidebar(sidebarData, inPage); }, 400);
+          }
           fillOtherCounts(data, gen);
         } else {
           renderSidebar(data, inPage);
@@ -91,6 +119,7 @@
         if (err.name !== 'AbortError') {
             console.error("Fetch error:", err);
             if (gen === searchGen) {
+              clearResults();
               document.documentElement.classList.remove('search-return');
               document.getElementById('results').innerHTML = `<div class="status-line error-text" style="padding:2em;">${esc(t('error'))}</div>`;
             }
@@ -99,6 +128,7 @@
         serverSearchInFlight = Math.max(0, serverSearchInFlight - 1);
         // The page being left keeps its spinner until the next page shows (core.js pageLeaving)
         if (gen === searchGen && !pageLeaving()) {
+          clearTimeout(holdTimer);
           stopSearchEta();
           document.getElementById('results').style.minHeight = '';
         }
@@ -169,8 +199,9 @@
     function knownEmpty(f) {
       return outsideMedia.has(f) || (countsGen === searchGen && !!sidebarData && !((sidebarData.folder_counts || {})[f] > 0));
     }
+    let countingShownGen = -1;
     function countingRow() {
-      return countingGen === searchGen
+      return countingGen === searchGen && countingShownGen === searchGen
         ? `<li class="sidebar-more" id="sidebar-counting">${esc(t('counting_others'))}</li>` : '';
     }
     async function fillOtherCounts(scoped, gen) {
@@ -178,7 +209,12 @@
       p.delete('folder');
       countingGen = gen;
       document.getElementById('sidebar-counting')?.remove();
-      document.getElementById('folder-list-dynamic')?.insertAdjacentHTML('beforeend', countingRow());
+      setTimeout(() => {
+        if (countingGen !== gen || gen !== searchGen) return;
+        countingShownGen = gen;
+        document.getElementById('sidebar-counting')?.remove();
+        document.getElementById('folder-list-dynamic')?.insertAdjacentHTML('beforeend', countingRow());
+      }, 400);
       serverSearchInFlight++;
       try {
         const opts = { signal: currentSearchController.signal };
@@ -364,7 +400,8 @@
       const historySignal = currentSearchController ? currentSearchController.signal : undefined;
       fetch(apiSearchUrl(`q=&media=${encodeURIComponent(MEDIA)}&limit=0`), historySignal ? { signal: historySignal } : {})
         .then(r => r.json())
-        .then(data => {
+        .then(async data => {
+          await NAME_READY;
           if (!data || data.aborted) return;
           const mediaFolders = new Set(data.all_folders || []);
           outsideMedia = new Set([...currentFolders, ...pinnedFolders].filter(f => !mediaFolders.has(f)));
@@ -446,7 +483,7 @@
           <li>
             <a role="button" tabindex="0" data-folder="${esc(f)}" class="folder-link ${isSelected}" draggable="false">
               <span class="folder-label">
-                <span class="folder-name">${markTitle(name, document.getElementById('folder-filter')?.value)}</span>
+                <span class="folder-name">${markName(name, document.getElementById('folder-filter')?.value)}</span>
                 ${folderTagHtml(media)}
               </span>
               ${PARAMS.get('q') && hasCount ? `<span class="count-badge">${fmt(count)}</span>` : ''}
@@ -457,17 +494,19 @@
     function renderSidebar(data, inPage) {
       sidebarData = data;
       if (inPage && sidebarShown) {
-        if (sidebarSignature(data) === sidebarDrawn) { markSelected(); setTimeout(revealChosen, 0); return; }
+        if (sidebarSignature(data) === sidebarDrawn) { markSelected(); requestAnimationFrame(revealChosen); return; }
         const sidebar = document.querySelector('.sidebar');
         const top = sidebar ? sidebar.scrollTop : 0;
         drawSidebar();
         if (sidebar) sidebar.scrollTop = top;
-        setTimeout(revealChosen, 0);
+        requestAnimationFrame(revealChosen);
         return;
       }
       sidebarShown = SIDEBAR_PAGE;
       drawSidebar();
-      setTimeout(revealChosen, 0);
+      // Before the list is first drawn, not after: on a timer, a frame showed the list's top, then jumped to the
+      // chosen title.
+      requestAnimationFrame(revealChosen);
     }
 
     function revealChosen() {
@@ -498,15 +537,24 @@
       });
     }
 
+    // Spaces and the name dot never count in a title filter: 夏目漱石 finds 夏目 漱石, マルコポーロ マルコ・ポーロ
     function foldTitleFilter(text) {
       return (text || '').normalize('NFKC').replace(/[ァ-ヶ]/g,
-        c => String.fromCharCode(c.charCodeAt(0) - 0x60)).toLowerCase();
+        c => String.fromCharCode(c.charCodeAt(0) - 0x60)).toLowerCase().replace(/[\s・]/g, '');
+    }
+    // A space typed separates words, each found in any of the texts, in any order (utils.title_filter_words)
+    function titleFilterWords(needle) {
+      return (needle || '').split(/\s+/).map(foldTitleFilter).filter(Boolean);
+    }
+    function titleFilterMatch(words, ...texts) {
+      const hay = texts.filter(Boolean).map(foldTitleFilter);
+      return words.every(w => hay.some(h => h.includes(w)));
     }
 
     function markTitle(text, needle) {
       text = text || '';
-      const want = foldTitleFilter((needle || '').trim());
-      if (!want) return esc(text);
+      const words = titleFilterWords(needle);
+      if (!words.length) return esc(text);
       const chars = text.match(/[\s\S][ﾞﾟ\p{M}]*/gu) || [];
       const from = [];
       let folded = '';
@@ -516,8 +564,11 @@
         for (let k = 0; k < f.length; k++) from.push(i);
       });
       const marked = new Array(chars.length).fill(false);
-      for (let at = folded.indexOf(want); at >= 0; at = folded.indexOf(want, at + want.length)) {
-        for (let k = at; k < at + want.length; k++) marked[from[k]] = true;
+      // Each word wherever it is found; a space or ・ inside a found word is marked with it
+      for (const want of words) {
+        for (let at = folded.indexOf(want); at >= 0; at = folded.indexOf(want, at + want.length)) {
+          for (let k = from[at]; k <= from[at + want.length - 1]; k++) marked[k] = true;
+        }
       }
       let html = '', open = false;
       chars.forEach((c, i) => {
@@ -527,24 +578,72 @@
       return open ? html + '</mark>' : html;
     }
 
+    // A name with its readings drawn (nameParts) and the filter's words marked as markTitle marks them.
+    // A word is found as shown or by its reading, as a search finds a word under its furigana; one found
+    // by its reading is marked whole, under the reading
+    function markName(text, needle) {
+      const parts = nameParts(text);
+      if (!parts.some(p => p.base)) return markTitle(text, needle);
+      const words = titleFilterWords(needle);
+      const chars = [];
+      parts.forEach((p, n) => (p.base || p.text).match(/[\s\S][ﾞﾟ\p{M}]*/gu).forEach(c => chars.push({ c, n })));
+      const marked = new Array(chars.length).fill(false);
+      // Shown: every letter as the page shows it. Read: a word's reading in its place, each kana standing for the whole word
+      let shown = '', read = '';
+      const shownFrom = [], readFrom = [];
+      chars.forEach((ch, i) => {
+        const f = foldTitleFilter(ch.c);
+        shown += f;
+        for (let k = 0; k < f.length; k++) shownFrom.push([i]);
+        if (!parts[ch.n].base) {
+          read += f;
+          for (let k = 0; k < f.length; k++) readFrom.push([i]);
+        } else if (i === 0 || chars[i - 1].n !== ch.n) {
+          const whole = chars.map((x, j) => x.n === ch.n ? j : -1).filter(j => j >= 0);
+          const r = foldTitleFilter(parts[ch.n].reading);
+          read += r;
+          for (let k = 0; k < r.length; k++) readFrom.push(whole);
+        }
+      });
+      for (const want of words) {
+        for (const [folded, from] of [[shown, shownFrom], [read, readFrom]]) {
+          // A space or ・ inside a found word is marked with it
+          for (let at = folded.indexOf(want); at >= 0; at = folded.indexOf(want, at + want.length)) {
+            for (let i = Math.min(...from[at]); i <= Math.max(...from[at + want.length - 1]); i++) marked[i] = true;
+          }
+        }
+      }
+      let html = '';
+      parts.forEach((p, n) => {
+        let inner = '', open = false;
+        chars.forEach((ch, i) => {
+          if (ch.n !== n) return;
+          if (marked[i] !== open) { inner += open ? '</mark>' : '<mark>'; open = marked[i]; }
+          inner += esc(ch.c);
+        });
+        if (open) inner += '</mark>';
+        html += p.base ? nameRubyHtml(inner, p.reading) : inner;
+      });
+      return html;
+    }
+
     function drawSidebar() {
       const list = document.getElementById('folder-list-dynamic');
       if (!list || !sidebarData) return;
       sidebarDrawn = sidebarSignature(sidebarData);
       const input = document.getElementById('folder-filter');
-      const needle = input ? foldTitleFilter(input.value.trim()) : '';
+      const words = titleFilterWords(input ? input.value : '');
       const listed = sidebarData.all_folders || [];
       const unlisted = currentFolders.filter(f => !listed.includes(f) && !pinnedFolders.includes(f));
       const top = [...listed.filter(f => pinnedFolders.includes(f)),
                    ...pinnedFolders.filter(f => !listed.includes(f)),
                    ...(multiPick ? unlisted : [])];
       const rest = [...listed.filter(f => !pinnedFolders.includes(f)), ...(multiPick ? [] : unlisted)];
+      // An audiobook too; a name two media share has each one's author under its own key
       const match = key => {
-        if (!needle) return true;
+        if (!words.length) return true;
         const { media, name: f } = splitFolderKey(key);
-        return foldTitleFilter(f).includes(needle)
-          || (media && foldTitleFilter(folderMediaLabel(media)).includes(needle))
-          || foldTitleFilter(folderAuthors[f]).includes(needle);
+        return titleFilterMatch(words, ...nameFilterTexts(f), media && folderMediaLabel(media), folderAuthors[key] ?? folderAuthors[f]);
       };
       sidebarPinned = top.filter(match).length;
       sidebarMatches = [...top.filter(match), ...rest.filter(match)];
@@ -830,7 +929,7 @@
         el.textContent = t('phone_titles_n', { n: fmt(n) });
       } else if (n) {
         const { media, name } = splitFolderKey(currentFolders[0]);
-        el.innerHTML = `<span class="phone-title-name">${esc(name)}</span>${folderTagHtml(media)}`;
+        el.innerHTML = `<span class="phone-title-name">${nameHtml(name)}</span>${folderTagHtml(media)}`;
       } else {
         el.textContent = t('all');
       }
@@ -1004,6 +1103,9 @@
       else return;
       dockLastY = y;
     }
+    // A scroll the page makes itself (media.js, the top line held through a width change) is not the
+    // reader's: on a phone the docked rows neither hide nor come back for it
+    function dockKeep() { dockLastY = window.scrollY; }
     window.addEventListener('scroll', dockAway, { passive: true });
     window.addEventListener('resize', () => { if (!updateTopbarH()) fitDockedRow(); });
     function checkDock() {

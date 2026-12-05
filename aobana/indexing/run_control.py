@@ -1,6 +1,7 @@
 import ctypes
 import errno
 import functools
+import gc
 import json
 import os
 import shutil
@@ -313,11 +314,11 @@ def connection(db):
             pass
     return conn
 
-def set_aside(db):
+def set_aside(db, damaged=False):
     from aobana import paths
     from aobana.utils import emit
     header = paths.database_header(db)
-    if not header or header == paths.SQLITE_HEADER:
+    if not damaged and (not header or header == paths.SQLITE_HEADER):
         return None
     sidecars = ('', '-wal', '-shm', '-journal')
     base = aside = f"{db}.damaged-{time.strftime('%Y%m%d-%H%M%S')}"
@@ -328,97 +329,133 @@ def set_aside(db):
     for s in sidecars:
         if os.path.lexists(db + s):
             os.rename(db + s, aside + s)
-    emit('note', f"{os.path.basename(db)} was not a database. It is kept as {os.path.basename(aside)}, "
+    what = 'was damaged' if damaged else 'was not a database'
+    emit('note', f"{os.path.basename(db)} {what}. It is kept as {os.path.basename(aside)}, "
                  "and a new index is built.")
     return aside
 
+# SQLite's codes for a damaged file: SQLITE_CORRUPT (FTS5's own included) and SQLITE_NOTADB
+DAMAGE_CODES = (11, 26)
+
+def is_damaged(db, error):
+    from aobana import paths
+    from aobana.utils import read_only_uri
+    code = getattr(error, 'sqlite_errorcode', None)
+    named = 'malformed' in str(error) or 'not a database' in str(error) or 'corrupt' in str(error)
+    if not (named if code is None else (code & 0xff) in DAMAGE_CODES) or \
+            paths.database_header(db) != paths.SQLITE_HEADER:
+        return False
+    try:
+        conn = sqlite3.connect(read_only_uri(db), uri=True, timeout=5)
+        try:
+            rows = conn.execute('PRAGMA quick_check(1)').fetchall()
+        finally:
+            conn.close()
+    except sqlite3.OperationalError:
+        return False
+    except sqlite3.DatabaseError:
+        return True
+    return rows != [('ok',)]
+
 def owned(db_getter):
     def decorate(fn):
-        @functools.wraps(fn)
-        def wrapper(*args, **kw):
+        def attempt(db, *args, **kw):
             global CURRENT
             from aobana.utils import emit, stop_requested
+            run = Run(db)
+            CURRENT = run
+            run.root.mkdir(parents=True, exist_ok=True)
+            mine = []
+            for old in run.root.parent.iterdir():
+                if old != run.root and old.is_dir() and not old.is_symlink() and (old/'owner.json').exists():
+                    try:
+                        owner = json.loads((old/'owner.json').read_text(encoding='utf-8'))
+                        if owner.get('database') != str(Path(db).resolve()):
+                            continue
+                        mine.append(old)
+                        for p in old.glob('*.spool'):
+                            p.unlink(missing_ok=True)
+                        for p in old.iterdir():
+                            if (p.is_dir() and not p.is_symlink() and
+                                    p.name.startswith(('.line_lengths-', '.ruby_lexicon-')) and
+                                    p.resolve().is_relative_to(old.resolve())):
+                                shutil.rmtree(p)
+                    except (OSError, ValueError):
+                        pass
+            excess = max(0, len(mine) - (KEEP_RUNS - 1))
+            for old in sorted(mine, key=lambda p: (p/'owner.json').stat().st_mtime)[:excess]:
+                try:
+                    if old.resolve().parent == run.root.parent.resolve():
+                        shutil.rmtree(old)
+                except OSError:
+                    pass
+            (run.root/'owner.json').write_text(json.dumps(dict(run_id=run.run_id, pid=os.getpid(),
+                identity=process_identity(os.getpid()), database=str(Path(db).resolve()))), encoding='utf-8')
+            prior = os.environ.get('AOBANA_SPOOL_DIR')
+            os.environ['AOBANA_SPOOL_DIR'] = str(run.root)
+            if os.environ.get('AOBANA_TRACE_PYTHON') == '1':
+                tracemalloc.start()
+            thread = run.thread = threading.Thread(target=run.heartbeat, daemon=True)
+            thread.start()
+            run.trace()
+            try:
+                check_stop()
+                result = fn(*args, **kw)
+                check_stop()
+                run.save_history()
+                return result
+            except (Stopped, sqlite3.OperationalError) as e:
+                if not isinstance(e, Stopped) and not stop_requested():
+                    raise
+                run.end.set()
+                thread.join(2)
+                run.publish(phase='rollback', phase_done=0, phase_total=0)
+                if run.conn:
+                    run.conn.set_progress_handler(None, 0)
+                    for attempt in range(3):
+                        try:
+                            run.conn.rollback()
+                            break
+                        except sqlite3.OperationalError as error:
+                            if 'interrupted' not in str(error):
+                                raise
+                emit('stopped', 'STOPPED')
+                emit('summary', 'Indexing stopped. Committed work is kept.', indexed=run.indexed,
+                     unchanged=run.unchanged, removed=run.removed, failed=0)
+            finally:
+                run.end.set()
+                thread.join(2)
+                run.trace()
+                for log in run.logs:
+                    log.close()
+                if run.conn:
+                    run.conn.close()
+                for p in run.root.glob('*.spool'):
+                    p.unlink(missing_ok=True)
+                for p in run.root.iterdir():
+                    if p.is_dir() and p.name.startswith(('.line_lengths-', '.ruby_lexicon-')):
+                        shutil.rmtree(p)
+                if prior is None:
+                    os.environ.pop('AOBANA_SPOOL_DIR', None)
+                else:
+                    os.environ['AOBANA_SPOOL_DIR'] = prior
+                CURRENT = None
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kw):
+            from aobana.utils import stop_requested
             db = db_getter()
             with WriterLease(db):
                 set_aside(db)
-                run = Run(db)
-                CURRENT = run
-                run.root.mkdir(parents=True, exist_ok=True)
-                mine = []
-                for old in run.root.parent.iterdir():
-                    if old != run.root and old.is_dir() and not old.is_symlink() and (old/'owner.json').exists():
-                        try:
-                            owner = json.loads((old/'owner.json').read_text(encoding='utf-8'))
-                            if owner.get('database') != str(Path(db).resolve()):
-                                continue
-                            mine.append(old)
-                            for p in old.glob('*.spool'):
-                                p.unlink(missing_ok=True)
-                            for p in old.iterdir():
-                                if (p.is_dir() and not p.is_symlink() and
-                                        p.name.startswith(('.line_lengths-', '.ruby_lexicon-')) and
-                                        p.resolve().is_relative_to(old.resolve())):
-                                    shutil.rmtree(p)
-                        except (OSError, ValueError):
-                            pass
-                excess = max(0, len(mine) - (KEEP_RUNS - 1))
-                for old in sorted(mine, key=lambda p: (p/'owner.json').stat().st_mtime)[:excess]:
-                    try:
-                        if old.resolve().parent == run.root.parent.resolve():
-                            shutil.rmtree(old)
-                    except OSError:
-                        pass
-                (run.root/'owner.json').write_text(json.dumps(dict(run_id=run.run_id, pid=os.getpid(),
-                    identity=process_identity(os.getpid()), database=str(Path(db).resolve()))), encoding='utf-8')
-                prior = os.environ.get('AOBANA_SPOOL_DIR')
-                os.environ['AOBANA_SPOOL_DIR'] = str(run.root)
-                if os.environ.get('AOBANA_TRACE_PYTHON') == '1':
-                    tracemalloc.start()
-                thread = run.thread = threading.Thread(target=run.heartbeat, daemon=True)
-                thread.start()
-                run.trace()
                 try:
-                    check_stop()
-                    result = fn(*args, **kw)
-                    check_stop()
-                    run.save_history()
-                    return result
-                except (Stopped, sqlite3.OperationalError) as e:
-                    if not isinstance(e, Stopped) and not stop_requested():
+                    return attempt(db, *args, **kw)
+                except sqlite3.DatabaseError as error:
+                    if stop_requested() or not is_damaged(db, error):
                         raise
-                    run.end.set()
-                    thread.join(2)
-                    run.publish(phase='rollback', phase_done=0, phase_total=0)
-                    if run.conn:
-                        run.conn.set_progress_handler(None, 0)
-                        for attempt in range(3):
-                            try:
-                                run.conn.rollback()
-                                break
-                            except sqlite3.OperationalError as error:
-                                if 'interrupted' not in str(error):
-                                    raise
-                    emit('stopped', 'STOPPED')
-                    emit('summary', 'Indexing stopped. Committed work is kept.', indexed=run.indexed,
-                         unchanged=run.unchanged, removed=run.removed, failed=0)
-                finally:
-                    run.end.set()
-                    thread.join(2)
-                    run.trace()
-                    for log in run.logs:
-                        log.close()
-                    if run.conn:
-                        run.conn.close()
-                    for p in run.root.glob('*.spool'):
-                        p.unlink(missing_ok=True)
-                    for p in run.root.iterdir():
-                        if p.is_dir() and p.name.startswith(('.line_lengths-', '.ruby_lexicon-')):
-                            shutil.rmtree(p)
-                    if prior is None:
-                        os.environ.pop('AOBANA_SPOOL_DIR', None)
-                    else:
-                        os.environ['AOBANA_SPOOL_DIR'] = prior
-                    CURRENT = None
+                # a connection the failed run left open closes, so Windows lets the file be renamed
+                gc.collect()
+                set_aside(db, damaged=True)
+                return attempt(db, *args, **kw)
         return wrapper
     return decorate
 

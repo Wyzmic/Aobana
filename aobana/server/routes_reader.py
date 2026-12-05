@@ -537,13 +537,36 @@ def api_relocate():
                     **({"cut": len(sent) - len(items)} if len(sent) > len(items) else {})})
 
 
+@app.route("/api/reading/voices", methods=["GET"])
+def api_reading_voices():
+    file = request.args.get("file", "")
+    db_audio, db_epub = server.get_audio_db(), server.get_db()[1]
+    if not file or db_audio is None or db_epub is None:
+        return jsonify({"lines": []})
+    from aobana.search import audiobook
+    from aobana.server.routes_export import _part_rows
+    try:
+        work = db_epub.execute("SELECT s.title FROM chapters c JOIN sources s ON s.id = c.source_id WHERE c.file = ?",
+                               (file,)).fetchone()
+        rows = _part_rows("epub", file) if work else None
+    except sqlite3.Error:
+        rows = None
+    if not rows:
+        return jsonify({"lines": []})
+    lines = [{"media_type": "epub", "rowid": rowid, "file": file, "line": text or "", "folder": work[0]} for rowid, text in rows]
+    audiobook.voice_books(lines, db_audio, db_epub)
+    return jsonify({"lines": [{"rowid": r["rowid"], "text": r["line"], "voice": r["voice"]} for r in lines if r.get("voice")]})
+
+
 def _saved_audio(items, moved):
-    rows = {"custom": {}, "audio": {}}
+    rows = {"custom": {}, "audio": {}, "epub": {}}
     for at, (it, to) in enumerate(zip(items, moved)):
         kind = it.get("media_type") if isinstance(it, dict) else None
         rowid = (to or it).get("rowid") if kind in rows and not (to or {}).get("gone") else None
         if isinstance(rowid, int) and not isinstance(rowid, bool):
             rows[kind][at] = {"rowid": rowid, "media_type": kind}
+            if kind == "epub":
+                rows[kind][at].update(file=(to or it).get("file"), line=it.get("line") if isinstance(it.get("line"), str) else "")
     found = [None] * len(items)
     db_audio, db_custom = server.get_audio_db(), server.get_custom_db()
     if rows["audio"] and db_audio is not None:
@@ -559,10 +582,21 @@ def _saved_audio(items, moved):
         for row in rows["custom"].values():
             line = lines.get(row["rowid"])
             row["audio"] = dict(line).get("audio") if line is not None else None
+    db_epub = server.get_db()[1] if rows["epub"] else None
+    if rows["epub"] and db_audio is not None and db_epub is not None:
+        from aobana.search import audiobook
+        book = list(rows["epub"].values())
+        for row in book:
+            got = db_epub.execute("SELECT s.title FROM epubs e JOIN sources s ON s.id = e.source_id WHERE e.rowid = ?",
+                                  (row["rowid"],)).fetchone()
+            row["folder"] = got[0] if got else ""
+        audiobook.voice_books(book, db_audio, db_epub)
     for kind in rows:
         for at, row in rows[kind].items():
             if row.get("audio"):
                 found[at] = {"audio": row["audio"], **({"time": row["time"]} if row.get("time") else {})}
+            elif row.get("voice"):
+                found[at] = {"voice": row["voice"]}
     return found
 
 
@@ -769,6 +803,8 @@ _READER_PREFS_DEFAULT = {
     "pad_x_px": 32,
     "pad_y_px": 12,
     "image_scale": 80,
+    "page_image": "default",
+    "page_image_scale": 80,
     "furigana": "on",
     "writing_mode": "auto",
     "layout": "paginated",
@@ -791,6 +827,9 @@ _READER_DIRS = ("vertical", "horizontal")
 _READER_PREF_DIRS = ("auto", "vertical", "horizontal")
 _READER_MANGA_BOXES = ("hover", "always", "off")
 _READER_MANGA_LAYOUTS = ("single", "strip")
+# A book's images in page view: "default" as the book sets them, never past the page; "custom"
+# fitted to page_image_scale % of the page, as image_scale does in scroll view
+_READER_PAGE_IMAGE = ("default", "custom")
 _READER_BOOKMARKS_MAX = 100
 _READER_BACKUPS_MAX = 5
 _READER_BOOKMARK_NAME_MAX = 80
@@ -908,6 +947,8 @@ def _clamp_prefs(raw, media=""):
         out["manga_boxes"] = raw["manga_boxes"]
     if raw.get("manga_layout") in _READER_MANGA_LAYOUTS:
         out["manga_layout"] = raw["manga_layout"]
+    if raw.get("page_image") in _READER_PAGE_IMAGE:
+        out["page_image"] = raw["page_image"]
     legacy_scroll = None
     if "scroll_size_pct" in raw:
         try:
@@ -931,6 +972,7 @@ def _clamp_prefs(raw, media=""):
         ("pad_x_px", 0, 72, int),
         ("pad_y_px", 0, 72, int),
         ("image_scale", 25, 100, int),
+        ("page_image_scale", 25, 100, int),
         ("edge_click_width", 5, 40, int),
     ):
         if key in raw and not isinstance(raw[key], bool):
@@ -3732,6 +3774,10 @@ def _clean_import_note(raw):
             cleaned[ts_key] = max(0, int(raw.get(ts_key) or 0))
         except (TypeError, ValueError):
             cleaned[ts_key] = 0
+    # When the note was last exported (routes_export's 「書き出し済み」), kept through a backup
+    exported = raw.get("exported_at")
+    if isinstance(exported, int) and not isinstance(exported, bool) and exported > 0:
+        cleaned["exported_at"] = exported
     return cleaned
 
 

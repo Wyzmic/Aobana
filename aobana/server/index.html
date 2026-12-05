@@ -88,7 +88,7 @@
         var back = JSON.parse(sessionStorage.getItem('aobana_search_return') || 'null');
         var how = (performance.getEntriesByType('navigation')[0] || {}).type;
         if (back && back.index >= 0 && back.url === location.pathname + location.search
-            && (!back.auto || how === 'back_forward')) {
+            && (!back.auto || how === 'back_forward' || how === 'reload')) {
           document.documentElement.classList.add('search-return');
           setTimeout(function () { document.documentElement.classList.remove('search-return'); }, 4000);
         }
@@ -187,6 +187,7 @@
     <div class="topbar-menu" id="topbar-menu"><nav class="menu-tabs"></nav><div class="topbar-right menu-right"></div></div>
     <div class="topbar-path" id="topbar-path"></div>
   </header>
+  <script>try { bootFirstFrame(); } catch (e) {}</script>
 
   <div class="flex-row" data-tab-panel="search">
     <div class="sidebar">
@@ -331,30 +332,36 @@
   <div class="page doc" data-tab-panel="library" hidden>
     <div class="panel">
       <h1 data-i18n="lib_title">ライブラリ</h1>
-      <p class="lead" data-i18n="lib_lead"></p>
-      <div class="steps">
-        <div class="step"><div class="step-n">1</div><div class="step-t" data-i18n="lib_step1_t"></div><div class="step-d" data-i18n="lib_step1_d"></div></div>
-        <div class="step"><div class="step-n">2</div><div class="step-t" data-i18n="lib_step2_t"></div><div class="step-d" data-i18n="lib_step2_d"></div></div>
-        <div class="step"><div class="step-n">3</div><div class="step-t" data-i18n="lib_step3_t"></div><div class="step-d" data-i18n="lib_step3_d"></div></div>
+      <div class="set-tabs" id="lib-tabs" role="tablist"></div>
+      <div class="lib-pane" data-lib-pane="overview" data-lib-label="lib_tab_overview">
+      <div class="lib-card lib-run-card">
+        <div class="lib-run-row">
+          <div class="lib-run-text">
+            <div class="lib-state" id="lib-state"></div>
+            <div class="facts" data-i18n="lib_run_lead"></div>
+          </div>
+          <div class="btns lib-run-btns">
+            <button class="btn primary" id="lib-run" onclick="runIndex()">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+              <span data-i18n="lib_run">インデックス作成</span>
+            </button>
+            <button class="btn primary" id="lib-optimize" onclick="startIndex('', false, true)" hidden>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10M15 10v10"/></svg>
+              <span data-i18n="lib_tables_run">最適化する</span>
+            </button>
+          </div>
+        </div>
+        <div class="an-note" id="lib-media-off" hidden></div>
+        <div class="notice" id="lib-note" hidden></div>
+        <div id="lib-refresh" class="lib-refresh" role="status" hidden></div>
+        <div class="notice" id="lib-outdated" hidden></div>
+        <div id="lib-estimate"></div>
+        <div id="lib-status"></div>
       </div>
-      <div class="lib-grid" id="lib-folders"></div>
-      <div class="notice" id="lib-note" hidden></div>
-      <div id="lib-refresh" class="lib-refresh" role="status" hidden></div>
-      <div class="lib-run-row">
-        <button class="btn primary" id="lib-run" onclick="runIndex()" style="height:42px; padding:0 22px; font-size:1em;">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
-          <span data-i18n="lib_run">インデックス作成</span>
-        </button>
-        <button class="btn primary" id="lib-optimize" onclick="startIndex('', false, true)" hidden style="height:42px; padding:0 22px; font-size:1em;">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10M15 10v10"/></svg>
-          <span data-i18n="lib_tables_run">最適化する</span>
-        </button>
-      </div>
-      <div class="an-note" id="lib-media-off" hidden></div>
-      <div class="notice" id="lib-outdated" hidden style="margin-top:0.8em;"></div>
-      <div id="lib-estimate"></div>
-      <div id="lib-status"></div>
-      <div class="lib-card" id="lib-workers" style="margin-top:1em;">
+      <div class="lib-card" id="lib-overview" hidden></div>
+      <div class="lib-card" id="lib-pairs"></div>
+      <div class="lib-card" id="lib-check-glance" hidden></div>
+      <div class="lib-card" id="lib-workers">
         <h3 data-i18n="workers_title">並列処理</h3>
         <p class="muted" id="workers-lead" style="margin:0 0 0.8em; font-size:0.9em;"></p>
         <details class="workers-compare" id="workers-table-box" hidden>
@@ -370,16 +377,28 @@
         </div>
         <div class="notice" id="workers-note" hidden style="margin:0.8em 0 0;"></div>
       </div>
+      </div>
+      <div class="lib-pane" data-lib-pane="folders" data-lib-label="lib_tab_folders" hidden>
+      <div class="lib-card">
+        <h3 data-i18n="lib_folders_title">フォルダ</h3>
+        <div class="facts lib-folders-lead" data-i18n="lib_folders_lead"></div>
+        <div class="an-note" id="lib-folders-off" hidden></div>
+        <div id="lib-folders"></div>
+      </div>
+      </div>
+      <div class="lib-pane" data-lib-pane="check" data-lib-label="lib_tab_check" hidden>
       <div id="an-loading" class="lib-refresh" role="status" hidden></div>
-      <div class="lib-card" id="lib-analyse" style="margin-top:1.5em;">
+      <div class="lib-card" id="lib-analyse">
         <h3 data-i18n="an_title">ライブラリの点検</h3>
         <div class="facts" data-i18n="an_lead"></div>
         <div class="btns">
           <button class="btn primary" id="an-run" onclick="runAnalysis()"><span data-i18n="an_run">点検する</span></button>
         </div>
         <div class="an-note" id="an-media-off" hidden></div>
+        <div class="an-note" id="an-nothing" data-i18n="an_nothing" hidden></div>
         <div id="an-status"></div>
         <div id="an-report"></div>
+      </div>
       </div>
     </div>
   </div>

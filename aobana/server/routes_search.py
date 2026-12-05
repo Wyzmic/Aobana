@@ -85,6 +85,14 @@ def api_search():
                 server.active_queries[client_key] = left
             else:
                 server.active_queries.pop(client_key, None)
+    # A book's chapter in Media, and Media's 本文 list: each line its own audiobook says, with that
+    # audio. Search and Aobana Reibun never ask for it
+    if request.args.get("voice") == "1" and (file_param and media == "epub" or request.args.get("origin") == "media"):
+        db_audio, db_epub = server.get_audio_db(), server.get_db()[1]
+        if db_audio is not None and db_epub is not None:
+            from aobana.search import audiobook
+            results = [dict(r) for r in results]
+            audiobook.voice_books(results, db_audio, db_epub)
     for r in results:
         r.pop("readings", None)
         r.pop("base_forms", None)

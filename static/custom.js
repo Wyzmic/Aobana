@@ -1,5 +1,6 @@
     async function initCustomBrowser(category) {
       const at = takeOpenTarget();
+      await NAME_READY;
       const path = PARAMS.get('custom_path') ?? category;
       const file = PARAMS.get('custom_file');
       const head = document.getElementById('media-detail');
@@ -25,7 +26,7 @@
         ...parts.map((part, i) => ({ label: part, href: customUrl(category, parts.slice(0, i + 1).join('/')) })),
         ...(file ? [{ label: fileName }] : [])];
       const check = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7"/></svg>';
-      const heading = `<h1>${esc(fileName || parts.at(-1) || category)}</h1>`;
+      const heading = `<h1>${nameHtml(fileName || parts.at(-1) || category)}</h1>`;
       head.innerHTML = `${mediaPathBar(crumbs, up, revealIconHTML('custom', file, file ? '' : path))}
         <div class="media-detail-search custom-toolbar">
           <input id="custom-q" class="folder-filter" type="text" placeholder="${esc(t(file ? 'custom_filter_file' : 'custom_filter'))}" value="${esc(saved.q || '')}" autocomplete="off" spellcheck="false">
@@ -136,7 +137,7 @@
         const allOne = whole ? data.all_one : units.every(u => !u.heading || u.count <= 1);
         let shown = units;
         if (found) shown = units.map(u => ({ ...u, parts: u.parts.filter(p => p.rows.length) })).filter(u => u.parts.length);
-        if (titled) shown = units.filter(u => u.heading && foldTitleFilter(u.heading).includes(titled));
+        if (titled) shown = units.filter(u => u.heading && titleFilterMatch(titleFilterWords(titled), u.heading));
         if (!shown.length) return '';
         const sort = file ? fileSort : 'default', partial = data.total !== undefined && (data.start > 0 || data.end < data.total);
         if (sort !== 'default' && !partial && !found) {
@@ -192,7 +193,7 @@
                 + `<span class="stat-pill">${esc(t('stat_lines', { n: fmt(item.lines || 0) }))}</span>`;
             const lead = (data.unread_from != null && offset + i === data.unread_from ? unreadHead : '')
               + (data.folders && offset + i === data.folders ? filesHead : '');
-            return `${lead}<a class="media-row${item.type === 'hit' ? ' custom-hit' : ''}" href="${esc(href)}" draggable="false"><span class="media-kind custom">${esc(t(item.type === 'folder' ? 'custom_folder' : 'custom_file'))}</span><span class="media-names"><div class="media-name">${mode === 'title' ? markTitle(title, p.get('q')) : esc(title)}</div>${item.type === 'hit' ? `<div class="main-sentence">${item.display_line}</div>` : ''}</span><span class="media-stats">${pills}</span></a>`;
+            return `${lead}<a class="media-row${item.type === 'hit' ? ' custom-hit' : ''}" href="${esc(href)}" draggable="false"><span class="media-kind custom">${esc(t(item.type === 'folder' ? 'custom_folder' : 'custom_file'))}</span><span class="media-names"><div class="media-name">${mode === 'title' ? markName(title, p.get('q')) : nameHtml(title)}</div>${item.type === 'hit' ? `<div class="main-sentence">${item.display_line}</div>` : ''}</span><span class="media-stats">${pills}</span></a>`;
           }).join('');
           results.querySelector('#custom-more')?.remove();
           let intro = '';
@@ -223,7 +224,7 @@
         controller = new AbortController();
         pages = null;
         const q = input.value.trim();
-        const found = !!q && mode === 'content', titled = q && mode === 'title' ? foldTitleFilter(q) : '';
+        const found = !!q && mode === 'content', titled = q && mode === 'title' && titleFilterWords(q).length ? q : '';
         const p = new URLSearchParams({ file, client: clientToken });
         if (found) {
           p.set('q', q);

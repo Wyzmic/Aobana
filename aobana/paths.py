@@ -5,6 +5,7 @@ import re
 import sys
 import threading
 import time
+import unicodedata
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MARKER_PATH = os.path.join(BASE_DIR, "aobana.installed")
@@ -443,7 +444,34 @@ def _documents_dir():
                 return buf.value
         except Exception:
             pass
-    return os.path.join(os.path.expanduser("~"), "Documents")
+    home = os.path.expanduser("~")
+    documents = os.path.join(home, "Documents")
+    if sys.platform.startswith("linux") and not os.path.isdir(os.path.join(documents, "Aobana")):
+        return _desktop_documents(home) or documents
+    return documents
+
+
+def _desktop_documents(home):
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    try:
+        with open(os.path.join(config, "user-dirs.dirs"), encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    for line in lines:
+        key, sep, value = line.strip().partition("=")
+        if key != "XDG_DOCUMENTS_DIR" or not sep:
+            continue
+        value = value.strip().strip('"')
+        if value.startswith("$HOME"):
+            value = home + value[len("$HOME"):]
+        elif not value.startswith("/"):
+            return None
+        folder = os.path.normpath(value)
+        if folder != os.path.normpath(home) and os.path.isdir(folder):
+            return folder
+        return None
+    return None
 
 
 def _default_media_root():
@@ -564,7 +592,28 @@ def resolve_media_path(media, relative, roots=None, file_only=True):
                 from aobana.utils import sub_relpath
                 if name_key(sub_relpath(target, base)) == name_key(relative):
                     return target
+        target = _nfc_spelling(base, parts)
+        if target and inside_root(target, base) and (os.path.isfile(target) if file_only else os.path.exists(target)):
+            return target
     return None
+
+
+def _nfc_spelling(base, parts):
+    current = base
+    for part in parts:
+        exact = os.path.join(current, part)
+        if os.path.lexists(exact):
+            current = exact
+            continue
+        want = unicodedata.normalize("NFC", part)
+        try:
+            found = [entry.name for entry in os.scandir(current) if unicodedata.normalize("NFC", entry.name) == want]
+        except OSError:
+            return None
+        if len(found) != 1:
+            return None
+        current = os.path.join(current, found[0])
+    return os.path.realpath(current)
 
 
 def index_roots(media, first, roots=None):
@@ -736,14 +785,32 @@ def database_header(path):
 
 
 def is_database(path):
-    return database_header(path) == SQLITE_HEADER
+    import sqlite3
+    from aobana.utils import read_only_uri
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) < len(SQLITE_HEADER):
+            return False
+        conn = sqlite3.connect(read_only_uri(path), uri=True, timeout=0)
+    except (OSError, sqlite3.Error):
+        return False
+    try:
+        conn.execute("PRAGMA schema_version").fetchone()
+        return True
+    except sqlite3.OperationalError as e:
+        # locked by an index run's write: a database all the same, as open_index takes it
+        return "locked" in str(e) or "busy" in str(e)
+    except sqlite3.DatabaseError:
+        return False
+    finally:
+        conn.close()
 
 
 def open_index(path, table, **connect):
     if not is_database(path):
         return None
     import sqlite3
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, **connect)
+    from aobana.utils import read_only_uri
+    conn = sqlite3.connect(read_only_uri(path), uri=True, **connect)
     wait = conn.execute("PRAGMA busy_timeout").fetchone()[0]
     conn.execute("PRAGMA busy_timeout = 0")
     try:

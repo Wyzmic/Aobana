@@ -26,6 +26,7 @@
       if (check) check.disabled = libBusy() || coverageCounting || nothingToCheck();
       document.querySelectorAll('#an-report [data-run-lock]').forEach(b => { b.disabled = libBusy(); });
       anSaveButton();
+      syncPairs();
     }
     let figPoll = null;
 
@@ -42,10 +43,10 @@
                                                     ['custom', f.custom_disk, libLast.custom_indexed, libLast.custom_dir],
                                                     ['audio', f.audio_disk, libLast.audio_indexed, libLast.audio_dir]]) {
           const box = document.querySelector(`#lib-card-${which} .lib-facts`);
-          if (box) box.innerHTML = folderFacts(which, path, disk, indexed, f.counting);
+          if (box) box.innerHTML = folderFacts(which, path, disk, indexed, f.counting && !f.behind);
         }
         const audioBox = document.querySelector('#lib-card-audio .lib-facts-audio-media');
-        if (audioBox) audioBox.innerHTML = audioMediaFacts(mediaDirs(libLast, 'audio_media'), f.audio_media_disk, f.counting);
+        if (audioBox) audioBox.innerHTML = audioMediaFacts(mediaDirs(libLast, 'audio_media'), f.audio_media_disk, f.counting && !f.behind);
         if (!f.counting) { figPoll = null; pollActivity(); }
         else figPoll = setTimeout(poll, 1000);
       };
@@ -61,12 +62,273 @@
     }
     async function initLibraryTab() {
       setTitle(t('tab_library'));
+      const kept = store.get('aobana_library_tab');
+      openKeptSubTab('lib', kept, 'overview', !!kept && !!document.querySelector(`[data-lib-pane="${CSS.escape(kept)}"]`));
+      libPaneOpen = '';
+      renderLibraryTabs();
+      renderLibState(null);
       anLoading('lib_updating');
+      // The check's results and the Audio for books card are asked for with the library, not after it: on
+      // a slow phone those second waits ended after the panes showed, and Overview grew under the reader
+      let checked = false;
+      const analysis = loadAnalysis(true).finally(() => { checked = true; });
+      pairsAsked = loadPairs();
+      pairsEarly = true;
       await refreshLibrary();
-      // A link to a part of this page (#lib-workers, #lib-silence-scan from 指定's why) lands on it
-      const target = location.hash && document.getElementById(decodeURIComponent(location.hash.slice(1)));
-      if (target) target.scrollIntoView({ block: 'start' });
-      loadAnalysis();
+      // A link to a part of this page (#lib-workers, #lib-silence-scan from 指定's why) opens its sub-tab and lands on it
+      const target = libHashTarget();
+      const part = target && !target.matches('[data-lib-pane]') ? target : null;
+      if (part) {
+        const pane = part.closest('[data-lib-pane]');
+        if (pane && pane.dataset.libPane !== libPaneOpen) { libPaneOpen = pane.dataset.libPane; renderLibraryTabs(); }
+        part.scrollIntoView({ block: 'start' });
+      }
+      // Awaited, so the panes show with the check's card and the Audio for books card in
+      // (app.js#settleTabPanel); a link to a part lands on it again once the cards above it are in
+      if (!checked) anLoading('an_loading_results');
+      await analysis;
+      if (pairsAsked) await pairsAsked.catch(() => {});
+      anLoading(null);
+      if (part) part.scrollIntoView({ block: 'start' });
+    }
+
+    // One pane at a time, as Settings has (settings.js#renderSettingsTabs): Overview first, then Folders
+    // and Library Check, the workers at the bottom of Overview.
+    // The open pane is kept in the address, #lib-folders or #lib-check, so a reload or a link lands on it,
+    // and in the store, so the tab opens on it again (app.js#openKeptSubTab).
+    let libPaneOpen = '';
+    function libHashTarget() {
+      const id = decodeURIComponent(window.location.hash.slice(1));
+      if (!id) return null;
+      return document.querySelector(`[data-lib-pane="${CSS.escape(id.replace(/^lib-/, ''))}"]`) || document.getElementById(id);
+    }
+    // The check's results may no longer match the files (selection_valid): a dot on its sub-tab, seen from any
+    function libCheckStale() { return !!anReport && !anCanSelect; }
+    function renderLibraryTabs(keepFocus = false) {
+      const bar = document.getElementById('lib-tabs');
+      if (!bar) return;
+      const panes = [...document.querySelectorAll('[data-lib-pane]')];
+      if (!libPaneOpen) {
+        const target = libHashTarget();
+        const pane = target && target.closest('[data-lib-pane]');
+        libPaneOpen = pane ? pane.dataset.libPane : 'overview';
+      }
+      if (!panes.some(p => p.dataset.libPane === libPaneOpen)) libPaneOpen = 'overview';
+      store.set('aobana_library_tab', libPaneOpen);
+      const prevScroll = bar.scrollLeft;
+      // A redraw keeps focus on the sub-tab that had it, open or not; a sub-tab just opened takes it
+      const focusKey = keepFocus ? libPaneOpen : bar.contains(document.activeElement) ? document.activeElement.dataset.tabKey : '';
+      const stale = libCheckStale();
+      updateIndexBody(bar, panes.map(p => {
+        const key = p.dataset.libPane, on = key === libPaneOpen;
+        const dot = key === 'check' && stale ? '<span class="lib-tab-dot" aria-hidden="true"></span>' : '';
+        return `<button type="button" role="tab" class="nav-tab set-tab ${on ? 'active' : ''}" data-tab-key="${key}" aria-selected="${on}" onclick="openLibraryPane('${key}')"${dot ? ` title="${esc(t('lib_check_stale'))}"` : ''}>${esc(t(p.dataset.libLabel))}${dot}</button>`;
+      }).join(''));
+      panes.forEach(p => { p.hidden = p.dataset.libPane !== libPaneOpen; });
+      bindTabStripKeys(bar, (name, focus) => openLibraryPane(name, focus));
+      bar.scrollLeft = prevScroll;
+      const active = bar.querySelector('.set-tab.active');
+      scrollStripTo(bar, active);
+      requestAnimationFrame(() => scrollStripTo(bar, bar.querySelector('.set-tab.active')));
+      const focusTo = focusKey && bar.querySelector(`.set-tab[data-tab-key="${focusKey}"]`);
+      if (focusTo) { try { focusTo.focus({ preventScroll: true }); } catch (e) {} }
+    }
+    window.addEventListener('hashchange', () => {
+      if (!document.getElementById('lib-tabs') || TAB !== 'library') return;
+      libPaneOpen = '';
+      renderLibraryTabs();
+      const target = libHashTarget();
+      if (target && !target.matches('[data-lib-pane]')) settingsScrollTo(target);
+    });
+    // Back after a jump (an Overview row) returns to the pane and the place it was made from;
+    // Forward lands on the jump's target again
+    window.addEventListener('popstate', e => {
+      if (!document.getElementById('lib-tabs') || TAB !== 'library') return;
+      libPaneOpen = '';
+      renderLibraryTabs();
+      const s = e.state || {};
+      if (typeof s.libScroll === 'number') {
+        const y = s.libScroll;
+        window.scrollTo({ top: y, behavior: 'instant' });
+        requestAnimationFrame(() => window.scrollTo({ top: y, behavior: 'instant' }));
+      } else if (s.libTarget) {
+        const el = document.getElementById(s.libTarget);
+        if (el && !el.closest('[data-lib-pane][hidden]')) settingsScrollTo(el);
+      }
+    });
+    // `target`: the id of a part to land on in that pane (a media's row on Folders, from Overview).
+    // `push`: a jump from inside a pane is a step of its own, which Back undoes; the sub-tab bar
+    // replaces the entry, as Settings' does.
+    function openLibraryPane(name, focusTab = false, target = '', push = false) {
+      const url = window.location.pathname + window.location.search + (name === 'overview' ? '' : `#lib-${name}`);
+      const cur = history.state && typeof history.state === 'object' ? history.state : {};
+      if (push) {
+        history.replaceState({ ...cur, libScroll: window.scrollY }, '');
+        history.pushState({ libTarget: target }, '', url);
+      } else {
+        const { libScroll, libTarget, ...rest } = cur;
+        history.replaceState(rest, '', url);
+      }
+      libPaneOpen = name;
+      renderLibraryTabs(focusTab);
+      const el = target && document.getElementById(target);
+      if (el) settingsScrollTo(el); else window.scrollTo({ top: 0, behavior: 'instant' });
+    }
+
+    // The line beside Index library says what the app knows without reading the folders: nothing indexed
+    // yet, files an older version indexed (read again by the next run), or what is indexed. Whether files
+    // were added or changed only Index library's own estimate can tell, so it is not guessed here.
+    const LIB_OV_MEDIA = [['subs', 'subs', 'subs.db'], ['books', 'epub', 'epub.db'], ['manga', 'manga', 'manga.db'], ['audio', 'audio', 'audio.db'], ['custom', 'custom', 'custom.db']];
+    function libPct(pct) { return pct > 0 && pct < 1 ? '<1%' : `${Math.round(pct)}%`; }
+    // `lib` null: still loading, so the line holds its place from the first frame
+    function renderLibState(lib, files, rows, failed) {
+      const el = document.getElementById('lib-state');
+      if (!el) return;
+      el.hidden = !MEDIAS_ON.length;
+      const outdated = lib ? outdatedMedia(lib).reduce((n, [, count]) => n + count, 0) : 0;
+      const known = !!lib && LIB_OV_MEDIA.every(([which, on]) => !MEDIA_ON[on] || lib[which + '_indexed']);
+      let kind = 'ok', body;
+      // The library's answer failed: said so, not 「読み込み中…」 for good
+      if (failed) { kind = 'warn'; body = esc(t('load_failed')); }
+      else if (!known) { kind = 'wait'; body = esc(t('lib_updating')); }
+      else if (!rows) { kind = 'warn'; body = esc(t('lib_state_empty')); }
+      else if (outdated) { kind = 'warn'; body = esc(t('lib_state_outdated', { n: fmt(outdated) })); }
+      else body = `<strong>${esc(t('lib_state_indexed'))}</strong><span class="lib-state-counts">${libStateCount('lib_state_files', files)}${libStateCount('lib_state_rows', rows)}</span>`;
+      updateIndexBody(el, `<span class="lib-state-dot ${kind}" aria-hidden="true"></span><span class="lib-state-body ${kind}">${body}</span>`);
+    }
+    // A count keeps its number and its word on one line, and the number stands out: on a narrow
+    // screen the counts go under "Indexed" together
+    function libStateCount(key, n) {
+      const num = esc(fmt(n));
+      return `<span class="lib-state-n">${esc(t(key, { n: fmt(n) })).replace(num, `<b>${num}</b>`)}</span>`;
+    }
+    // One line per media that is on, largest first: its share of the indexed sentences and lines as a bar
+    // and its database's size; a press opens the Folders sub-tab at that media. The Audio for books card
+    // is asked for again with it, but the first time: the Library's first load asked already, and waits
+    // for that answer to show its panes with the card in (initLibraryTab)
+    let pairsAsked = null, pairsEarly = false;
+    function askPairs() {
+      if (pairsEarly) pairsEarly = false;
+      else pairsAsked = loadPairs();
+    }
+    function renderLibraryOverview(lib) {
+      const box = document.getElementById('lib-overview');
+      if (!box) return;
+      const sizes = lib.db_sizes || {};
+      const rows = LIB_OV_MEDIA.filter(([, on]) => MEDIA_ON[on]).map(([which, , db]) => ({ which, indexed: lib[which + '_indexed'], size: sizes[db] }));
+      const total = rows.reduce((n, r) => n + (r.indexed?.rows || 0), 0);
+      renderLibState(lib, rows.reduce((n, r) => n + (r.indexed?.files || 0), 0), total);
+      box.hidden = !rows.length;
+      if (!rows.length) { box.innerHTML = ''; askPairs(); return; }
+      const bytes = rows.reduce((n, r) => n + (r.size || 0), 0);
+      rows.sort((a, b) => (b.indexed?.rows || 0) - (a.indexed?.rows || 0));
+      updateIndexBody(box, `<h3>${esc(t('lib_ov_title'))}${bytes ? `<span class="lib-ov-total">${esc(fmtBytes(bytes))}</span>` : ''}</h3>
+        <div class="lib-ov-list">${rows.map(r => {
+          const n = r.indexed?.rows || 0, pct = total ? 100 * n / total : 0;
+          const count = !r.indexed ? esc(t('lib_updating')) : n ? `${esc(t('lib_ov_rows_' + r.which, { n: fmt(n) }))} <small>· ${esc(libPct(pct))}</small>` : esc(t('lib_ov_none'));
+          return `<button type="button" class="lib-ov-row" onclick="openLibraryPane('folders', false, 'lib-card-${r.which}', true)" title="${esc(t('lib_ov_open', { media: t('set_media_' + r.which) }))}">`
+            + `<strong>${esc(t('set_media_' + r.which))}</strong>`
+            + `<span class="lib-ov-track" aria-hidden="true"><span class="lib-ov-fill" style="width:${pct.toFixed(1)}%"></span></span>`
+            + `<span class="lib-ov-num">${count}</span>`
+            + `<span class="lib-ov-size">${r.size == null ? '' : esc(fmtBytes(r.size))}</span></button>`;
+        }).join('')}</div>`);
+      askPairs();
+    }
+    // The check at a glance on Overview: when it last ran, how many files, how many are left out, and
+    // whether its results may be out of date. No button to the sub-tab: the bar above has it
+    let anGlance = null;
+    function renderCheckGlance() {
+      const box = document.getElementById('lib-check-glance');
+      if (!box) return;
+      renderLibraryTabs();
+      if (nothingToCheck() || (!anGlance && !anRunning)) { box.hidden = true; return; }
+      let facts;
+      if (anRunning) facts = t('an_running');
+      else if (!anReport) facts = t('lib_check_never');
+      else {
+        const files = Object.entries(anReport.summary || {}).reduce((n, [m, s]) => n + (MEDIA_ON[m] ? s.files || 0 : 0), 0);
+        facts = t('an_summary', { files: fmt(files), when: anReport.generated_at });
+        const out = anGlance?.filtered?.count || 0;
+        if (out) facts += ' · ' + t('lib_check_left_out', { n: fmt(out) });
+      }
+      box.hidden = false;
+      // The chip beside the title, as the other cards' headings carry their figures
+      updateIndexBody(box, `<h3>${esc(t('lib_tab_check'))}`
+        + (libCheckStale() && !anRunning ? `<span class="lib-chip warn">${esc(t('lib_check_stale'))}</span>` : '')
+        + `</h3><div class="facts lib-glance-facts">${esc(facts)}</div>`);
+    }
+
+    // Which audiobook reads which book, on Overview above the check: always there, greyed with why
+    // while Books or Audiobooks is off (a link to its switch), either has nothing indexed, or an index
+    // run or the check runs. The paired books are a list to read; a run is polled
+    let pairsLast = null, pairsPoll = null, pairsWhyLast = null;
+    async function loadPairs() {
+      clearTimeout(pairsPoll);
+      let d = null;
+      // An answer that failed is said so, never drawn as "nothing indexed"; a busy index is asked again
+      try { d = await fetch('/api/library/pairs').then(okJson); } catch (e) { d = { failed: true, busy: !!e.busy }; }
+      if (TAB !== 'library') return;
+      pairsLast = d;
+      renderPairs();
+      if (d.busy || (d.state && d.state.running)) pairsPoll = setTimeout(loadPairs, 1000);
+    }
+    function pairsWhy(d) {
+      const off = [['epub', 'books'], ['audio', 'audio']].filter(([m]) => !MEDIA_ON[m]).map(([, which]) => which);
+      if (off.length === 2) return t('pairs_why_media_both', { a: t('set_media_books'), b: t('set_media_audio') });
+      if (off.length) return t('pairs_why_media', { media: t('set_media_' + off[0]), which: off[0] });
+      if (indexRunning || d?.blocked === 'index' || d?.busy) return esc(t('pairs_why_index'));
+      if (anRunning || d?.blocked === 'check') return esc(t('pairs_why_check'));
+      if (d?.failed) return esc(t('load_failed'));
+      if (d && (!d.books_n || !d.audio_n)) return esc(t('pairs_why_empty'));
+      return '';
+    }
+    // Redrawn when what greys it changes (syncRunButtons), not on every call
+    function syncPairs() {
+      const why = pairsWhy(pairsLast);
+      if (why !== pairsWhyLast) renderPairs();
+    }
+    function renderPairs() {
+      const box = document.getElementById('lib-pairs');
+      if (!box) return;
+      const d = pairsLast || {}, s = d.state || {};
+      const why = pairsWhy(pairsLast);
+      pairsWhyLast = why;
+      const running = !!s.running, locked = !!why || running || !pairsLast;
+      const shown = d.ran && MEDIA_ON.epub && MEDIA_ON.audio && d.books_n && d.audio_n;
+      const chip = shown && d.stale && !running ? `<span class="lib-chip warn">${esc(t('pairs_stale'))}</span>` : '';
+      const aud = a => `${esc(a.title)}${a.volume ? ` <small>${esc(a.volume)}</small>` : ''}${a.heard ? '' : ` <span class="pairs-tag">${esc(t('pairs_no_audio'))}</span>`}`;
+      let state = '';
+      if (running) state = `<div class="lib-refresh" role="status"><span class="spinner" aria-hidden="true"></span>${esc(t('pairs_running', { done: fmt(s.done || 0), total: fmt(s.total || 0) }))}</div>`;
+      else if (s.error) state = `<div class="notice">${esc(t('pairs_failed', { e: s.error }))}</div>`;
+      let facts = '', list = '';
+      if (pairsLast && !d.ran && !why) facts = esc(t('pairs_never'));
+      if (shown) {
+        const books = d.books || [];
+        const audio = books.reduce((n, b) => n + b.audio.length, 0);
+        facts = esc(t('pairs_summary', { books: fmt(books.length), audio: fmt(audio), when: d.ran_at || '' }));
+        if (d.stale && !running) facts += `<div class="seg-why">${esc(t('pairs_stale_note'))}</div>`;
+        if (books.length) list = `<details class="pairs-list"${pairsOpen(books.length)}><summary>${esc(t('pairs_books_title', { n: fmt(books.length) }))}</summary><ul>`
+          + books.map(b => `<li class="pairs-book"><div class="pairs-name"><strong>${esc(b.title)}</strong>${b.author ? ` <small>${esc(b.author)}</small>` : ''}</div><ul>`
+            + b.audio.map(a => `<li class="pairs-row"><span class="pairs-what">${aud(a)} <small class="pairs-said">${esc(t('pairs_said', { said: fmt(a.said), tried: fmt(a.tried) }))}</small></span></li>`).join('')
+            + '</ul></li>').join('') + '</ul></details>';
+      }
+      updateIndexBody(box, `<h3>${esc(t('pairs_title'))}${chip}</h3>
+        <div class="facts">${esc(t('pairs_lead'))}</div>
+        <div class="btns"><button type="button" class="btn" id="pairs-run" onclick="runPairs()"${locked ? ' disabled' : ''}>${esc(t('pairs_run'))}</button>${running ? `<button type="button" class="btn" onclick="stopPairs()">${esc(t('stop_btn'))}</button>` : ''}</div>
+        ${why ? `<div class="seg-why pairs-why">${why}</div>` : ''}${state}${facts ? `<div class="facts pairs-facts">${facts}</div>` : ''}${list}`);
+      const details = box.querySelector('details.pairs-list');
+      if (details) details.ontoggle = () => { pairsOpened = details.open; };
+    }
+    // The list is open while short (8 books or fewer), until it is opened or closed by hand
+    let pairsOpened = null;
+    function pairsOpen(n) { return (pairsOpened === null ? n <= 8 : pairsOpened) ? ' open' : ''; }
+    async function runPairs() {
+      await apiPost('/api/library/pairs/run', {}).catch(() => null);
+      loadPairs();
+    }
+    async function stopPairs() {
+      await apiPost('/api/library/pairs/stop', {}).catch(() => null);
+      loadPairs();
     }
 
     async function runIndex() {
@@ -124,7 +386,7 @@
       document.getElementById('checkfirst-modal').classList.remove('open');
       document.documentElement.style.overflow = '';
       if (!check) return runIndex();
-      document.getElementById('lib-analyse').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      openLibraryPane('check', false, 'lib-analyse');
       runAnalysis();
     }
 
@@ -160,7 +422,7 @@
       document.getElementById('unsaved-modal').classList.remove('open');
       document.documentElement.style.overflow = '';
       if (review === false) return runIndex();
-      if (review) document.getElementById('an-completed')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (review) openLibraryPane('check', false, 'an-completed');
     }
 
     function fmtDuration(s) {
@@ -185,6 +447,12 @@
         if (!el) continue;
         el.textContent = list ? t('lib_media_off', { list }) : '';
         el.hidden = !list;
+      }
+      // Every media off: Folders says so under its lead, with the way to turn one on
+      const foldersOff = document.getElementById('lib-folders-off');
+      if (foldersOff) {
+        if (!MEDIAS_ON.length && !foldersOff.innerHTML) foldersOff.innerHTML = t('lib_folders_all_off');
+        foldersOff.hidden = !!MEDIAS_ON.length;
       }
     }
 
@@ -262,6 +530,9 @@
     function syncCheckScope() {
       const btn = document.getElementById('an-run');
       if (btn) btn.disabled = nothingToCheck() || libBusy();
+      // The sub-tab stays with a line on why there is nothing to check
+      const why = document.getElementById('an-nothing');
+      if (why) why.hidden = !nothingToCheck();
     }
 
     // `keepAnswer`: the check a move starts itself keeps the move's answer; one started by hand clears it
@@ -290,11 +561,20 @@
       anPoll = setTimeout(poll, 1000);
     }
 
-    async function loadAnalysis() {
+    // quiet: the Library's first load says what it waits for itself (initLibraryTab)
+    async function loadAnalysis(quiet = false) {
       let d;
-      anLoading('an_loading_results');
+      if (!quiet) anLoading('an_loading_results');
       const media = ['subs', 'epub', 'manga', 'custom'].filter(m => MEDIA_ON[m]).join(',');
-      try { d = await fetch('/api/library/analysis?' + new URLSearchParams({ media })).then(r => r.json()); } catch (e) { return; } finally { anLoading(null); }
+      try { d = await fetch('/api/library/analysis?' + new URLSearchParams({ media })).then(okJson); }
+      catch (e) {
+        if (isCancel(e)) return;
+        if (e.busy) { setTimeout(loadAnalysis, 1000); return; }
+        // No report shown yet: the pane says so, never an empty pane
+        const box = document.getElementById('an-report');
+        if (box && !anReport) box.innerHTML = `<div class="error-text">${esc(t('load_failed'))}</div>`;
+        return;
+      } finally { if (!quiet) anLoading(null); }
       renderAnalysisStatus(d.status);
       if (d.status.running) pollAnalysis(); else { anViewMedia = media; renderAnalysis(d); }
     }
@@ -305,6 +585,7 @@
       s = s || {};
       anRunning = !!s.running;
       syncRunButtons();
+      renderCheckGlance();
       btn.querySelector('span').textContent = s.running ? t('an_running') : t('an_run');
       if (s.running) {
         const numeric = Number.isFinite(s.total) && s.total > 0;
@@ -645,6 +926,7 @@
       box.innerHTML = html + '</section>' + renderFiltered(d?.filtered || { count: 0, sections: [] });
       box.querySelectorAll('details.an-section').forEach(el => { if (open.has(el.dataset.anKey)) { el.open = true; anDrawMore(el); } });
       anSelectLabels(box); anSaveButton(); anSaveDraft();
+      anGlance = d || {}; renderCheckGlance();
     }
     function anSectionPicks(details) {
       const sec = details && anSections[Number(details.dataset.an)]; if (!sec) return null;

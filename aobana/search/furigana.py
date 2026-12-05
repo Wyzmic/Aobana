@@ -12,7 +12,7 @@ from aobana.utils import (
     ALPHA_CHARS, BOOK_RUBY_RE, DISPLAY_NONWORD_RE, DISPLAY_PUNCT_RE, GLOSS_KANA_ONE_SCRIPT_RE, GlossRuby, KANJI_CHARS,
     RUBY_RE, SPACED_RUBY_PREV_RE, SubsGlossRuby, build_ruby_lexicon, fold_compat, has_ruby_lexicon, katakana_to_hiragana,
     load_kanji_readings, load_ruby_decisions, load_ruby_merges, load_ruby_trims, ruby_merge_key, ruby_reading,
-    split_spaced_ruby, sudachi_pieces, work_folder,
+    read_only_uri, split_spaced_ruby, sudachi_pieces, work_folder,
 )
 from aobana import paths
 from aobana.indexing.subtitle_ruby import dictionary_prefixes, normalize_subtitle_ruby
@@ -98,7 +98,7 @@ def get_ruby_lexicon():
             path = db_path()
             if not paths.is_database(path):
                 continue
-            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            conn = sqlite3.connect(read_only_uri(path), uri=True)
             check = _BUILD_ABORT
             if check is not None:
                 conn.set_progress_handler(lambda: 1 if check() else 0, _BUILD_ABORT_STEPS)
@@ -135,7 +135,7 @@ def _lexicon_tables():
             path = db_path()
             if not paths.is_database(path):
                 continue
-            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
+            conn = sqlite3.connect(read_only_uri(path), uri=True, check_same_thread=False)
             conns[media] = conn
             usable, alone[media] = _lexicon_usable(conn)
             complete = complete and usable
@@ -306,7 +306,7 @@ def iter_spaced_ruby_candidates():
         path = db_path()
         if not paths.is_database(path):
             continue
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        conn = sqlite3.connect(read_only_uri(path), uri=True)
         try:
             rows = conn.execute(f"SELECT rowid, file, line FROM {table} WHERE instr(line, ?) > 0 OR instr(line, ?) > 0",
                                 ('(', '（' if media == 'epub' else '(')).fetchall()
@@ -600,6 +600,99 @@ def _one_word(text: str) -> bool:
 
 def gloss_is_ruby(base: str, gloss: str, okuri: str = "") -> bool:
     return gloss_span(base, gloss, okuri) is not None
+
+
+_NAME_GLUED_RE = re.compile(r'[ぁ-ゖァ-ヺー〓]')
+_NAME_NUMBER_RE = re.compile(r'第|[〇一二三四五六七八九十百千万]+$')
+_NAME_WORD_HEAD_RE = re.compile(rf'[{KANJI_CHARS}〆ヶぁ-ゖ]+$')
+_NAME_KANJI_RUN_RE = re.compile(rf'[{KANJI_CHARS}〆ヶ]+')
+_NAME_HIRAGANA_RE = re.compile(r'[ぁ-ゖー・]+')
+
+
+def _name_word_pattern(word: str) -> str:
+    return re.sub(r'(?:\(\.\+\))+', '(.+)', ''.join(
+        '(.+)' if _NAME_KANJI_RUN_RE.match(c) else re.escape(c) for c in word))
+
+
+def _name_word(name: str, run: int, key: str):
+    head = _NAME_WORD_HEAD_RE.search(name[:run])
+    if not head:
+        return None
+    for k in range(head.start(), run):
+        if k > head.start() and not re.match(rf'[{KANJI_CHARS}]', name[k]):
+            continue
+        word = name[k:run] + _NAME_KANJI_RUN_RE.match(name, run).group(0)
+        if re.fullmatch(_name_word_pattern(word), key):
+            return k
+    return None
+
+
+def name_reading_fits(base: str, furi: str) -> bool:
+    from aobana.search import reading
+    key = reading.fold(furi)
+    for families in (reading.SEARCH_MIN_FAMILIES, 1):
+        splits = reading.split_tries(base, key, families)
+        if splits != ():
+            return True
+    return False
+
+
+@functools.lru_cache(maxsize=8192)
+def name_ruby(name: str) -> tuple:
+    from aobana.search import reading
+    from aobana.utils import NAME_RUBY_RE
+    out = []
+    for m in NAME_RUBY_RE.finditer(name):
+        base, furi = m.group(1), m.group(2) or m.group(3) or m.group(4)
+        if _NAME_NUMBER_RE.match(base):
+            continue
+        if name_reading_fits(base, furi):
+            out.append((m.start(), m.start(), m.start() + len(base), furi, m.end()))
+            continue
+        hiragana = bool(_NAME_HIRAGANA_RE.fullmatch(furi))
+        if hiragana and m.start() and _NAME_GLUED_RE.match(name[m.start() - 1]):
+            word = _name_word(name, m.start(), ruby_merge_key(furi))
+            if word is not None:
+                out.append((word, word, m.start() + len(base), furi, m.end()))
+                continue
+        cut = gloss_span(base, furi)
+        if cut is None:
+            key = ruby_merge_key(furi)
+            if (not hiragana or len(key) < len(base)
+                    or not any(r and key.startswith(r) for r in reading.kanji_readings(base[0]))
+                    or not reading.dictionary_entries(furi)):
+                continue
+            cut = 0
+        out.append((m.start(), m.start() + cut, m.start() + len(base), furi, m.end()))
+    return tuple(out)
+
+
+def name_filter_texts(name: str) -> tuple:
+    drawn = name_ruby(name) if name and ('（' in name or '(' in name or '《' in name) else ()
+    if not drawn:
+        return (name,)
+    bases, readings, at = [], [], 0
+    for _, start, end, furi, close in drawn:
+        bases.append(name[at:end])
+        readings.append(name[at:start] + furi)
+        at = close
+    return (name, ''.join(bases) + name[at:], ''.join(readings) + name[at:])
+
+
+def name_reading_pieces(names) -> dict:
+    from aobana.utils import NAME_RUBY_RE
+    out = {}
+    for name in names:
+        if not name or not ('（' in name or '(' in name or '《' in name):
+            continue
+        drawn = {close: (run, start, end, furi) for run, start, end, furi, close in name_ruby(name)}
+        for m in NAME_RUBY_RE.finditer(name):
+            hit = drawn.get(m.end())
+            if hit:
+                out[name[hit[0]:m.end()]] = [hit[1] - hit[0], hit[2] - hit[0], hit[3]]
+            else:
+                out.setdefault(m.group(0), 0)
+    return out
 
 
 def _gloss_okuri(m) -> str:

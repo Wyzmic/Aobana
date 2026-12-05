@@ -14,7 +14,7 @@ from aobana.indexing.process_tree import OwnedProcess
 
 from aobana import paths
 from aobana.search import coverage
-from aobana.utils import media_walk, FILTER_COLUMNS, count_rows, filtered_rows, outdated_sources, missing_tables, ALLOW_REMOVAL_FLAG, JSONL_FLAG, name_key, trim_outdated, ruby_outdated, MEDIA_TABLES
+from aobana.utils import media_walk, read_only_uri, FILTER_COLUMNS, count_rows, filtered_rows, outdated_sources, missing_tables, ALLOW_REMOVAL_FLAG, JSONL_FLAG, name_key, trim_outdated, ruby_outdated, MEDIA_TABLES
 
 _LOCK = threading.Lock()
 _STATE = {"running": False}
@@ -137,7 +137,7 @@ def _read_table_needs():
         if not os.path.isfile(db):
             continue
         try:
-            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            conn = sqlite3.connect(read_only_uri(db), uri=True)
             try:
                 out[stage] = missing_tables(conn, stage)
             finally:
@@ -152,7 +152,7 @@ def _has_outdated(stage):
     if not os.path.isfile(db):
         return False
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        conn = sqlite3.connect(read_only_uri(db), uri=True)
         try:
             return outdated_sources(conn, stage) > 0
         finally:
@@ -207,9 +207,10 @@ def _save_figures(doc):
         pass
 
 
-def _walk_figures(key, shown):
+def _walk_figures(key, shown, kept=None):
     started = time.time()
     doc = {"key": key, "present": _roots_present(key), "complete": False, **{k: None for k in _FIG_KEYS}}
+    kept = kept or {}
     last_save = 0.0
 
     def publish(save=False):
@@ -223,6 +224,9 @@ def _walk_figures(key, shown):
 
     try:
         for name, root, media in zip(_FIG_KEYS, key, _FIG_MEDIA):
+            if name in kept:
+                doc[name] = kept[name]
+                continue
             def progress(found, other, name=name):
                 doc[name] = {"files": found, "loose": 0, "other": other, "counting": True}
                 publish()
@@ -243,8 +247,9 @@ def _walk_figures(key, shown):
             ensure_figures()
 
 
-def ensure_figures():
+def ensure_figures(visit=False):
     key = _figures_key()
+    kept = None
     with _LOCK:
         if _FSTATE.get("running"):
             _FSTATE["again"] = _FSTATE.get("key") != key
@@ -255,15 +260,20 @@ def ensure_figures():
                     and saved.get("present", present) == present)
         if good and not _FIG_STALE["stale"]:
             _FSTATE["saved"] = saved
-            return
+            if not visit:
+                return
+            # Files added or removed by hand show at the next visit, not only after Index library or a
+            # start: the dev library's folders walk in 0.33 s on the Mac and under 0.15 s on the phone.
+            # Custom's waits for those, as before: on the phone its 310,098 .ogg took 83-92 s
+            kept = {"custom_disk": saved.get("custom_disk")}
         _FIG_STALE["stale"] = False
         _FSTATE.update(running=True, key=key, again=False, started_at=time.time(), saved=saved if good else None,
                        **{k: None for k in _FIG_KEYS})
-    threading.Thread(target=_walk_figures, args=(key, good), daemon=True).start()
+    threading.Thread(target=_walk_figures, args=(key, good, kept), daemon=True).start()
 
 
-def figures():
-    ensure_figures()
+def figures(visit=False):
+    ensure_figures(visit)
     with _LOCK:
         running = bool(_FSTATE.get("running"))
         saved = _FSTATE.get("saved")
@@ -274,6 +284,9 @@ def figures():
             out = {k: _FSTATE.get(k) for k in keys}
     out = {k: (dict(v) if v else v) for k, v in out.items()}
     out["counting"] = running
+    # The walk runs behind the saved figures (a visit, a start): a folder with none saved was missing at
+    # the last walk and still is, so the page keeps saying so meanwhile rather than "counting"
+    out["behind"] = bool(running and saved and saved.get("key") == _figures_key())
     listed = filtered_rows(paths.filtered_list())
     for key, media in zip(_DISK_KEYS, _DISK_MEDIA):
         if out[key]:
@@ -316,9 +329,9 @@ def dismiss_notice(notice_id):
         _NOTICES[:] = [n for n in _NOTICES if n["id"] != notice_id]
 
 
-def describe(dbs, db_epub=None, db_manga=None):
+def describe(dbs, db_epub=None, db_manga=None, visit=False):
     subs, books = paths.subs_dir(), paths.books_dir()
-    fig = figures()
+    fig = figures(visit)
     summary = summaries()
     needs = summary.get("needs", {s: [] for s, _ in _STAGES})
     return {
@@ -346,6 +359,7 @@ def describe(dbs, db_epub=None, db_manga=None):
         "audio_disk": fig["audio_disk"],
         "audio_media_disk": fig.get("audio_media_disk"),
         "counting": fig["counting"],
+        "behind": fig["behind"],
         "subs_indexed": summary.get("subs_indexed"),
         "books_indexed": summary.get("books_indexed"),
         "manga_indexed": summary.get("manga_indexed"),
@@ -365,6 +379,7 @@ def describe(dbs, db_epub=None, db_manga=None):
         "silence_scan": silence_scan_facts(),
         "index": index_status(),
         "folder_errors": paths.companion_errors(),
+        "console_shown": paths.console_shown(), "console_kind": console_kind(),
         **{key: paths.media_roots(kind) for kind, key in paths.MEDIA_DIR_LIST_KEYS.items()},
         paths.AUDIO_MEDIA_DIRS: paths.audio_media_roots(),
     }
@@ -373,7 +388,8 @@ def describe(dbs, db_epub=None, db_manga=None):
 _SETTINGS_SNAPSHOT_VERSION = 2
 _SETTINGS_FIELDS = ("media", "subs_dir", "books_dir", "manga_dir", "custom_dir", "audio_dir", "audio_dirs", "data_dir",
                     "db_is_default", "db_sizes", "port", "port_env", "search_workers",
-                    "folder_picker", "subs_dirs", "books_dirs", "manga_dirs", "custom_dirs", "audio_media_dirs")
+                    "folder_picker", "subs_dirs", "books_dirs", "manga_dirs", "custom_dirs", "audio_media_dirs",
+                    "console_kind", "console_shown")
 
 
 def settings_view_data():
@@ -499,6 +515,8 @@ def set_media(media):
         return "busy"
     def change(cfg):
         state = {k: paths.media_enabled(k, cfg) for k in paths.MEDIA_KINDS}
+        # Made only once every media turned on has passed the overlap check: a later clash leaves no folder
+        made = []
         for kind, on in (media or {}).items():
             if kind not in paths.MEDIA_KINDS:
                 continue
@@ -509,17 +527,19 @@ def set_media(media):
                 current = None
             if on and not current:
                 folder = paths.default_media_folder(kind)
-                try:
-                    os.makedirs(folder, exist_ok=True)
-                except OSError:
-                    return f"not_found:{paths.MEDIA_DIR_KEYS[kind]}"
                 final = {paths.MEDIA_DIR_KEYS[k]: paths.set_roots(k, cfg) for k in paths.MEDIA_KINDS}
                 final[paths.MEDIA_DIR_KEYS[kind]] = [folder]
                 final["audio_media_dir"] = paths.audio_media_roots(cfg)
                 clash = folder_overlap(final, {paths.MEDIA_DIR_KEYS[kind]})
                 if clash:
                     return clash
+                made.append((kind, folder))
                 cfg[paths.MEDIA_DIR_LIST_KEYS[kind]] = [folder]
+        for kind, folder in made:
+            try:
+                os.makedirs(folder, exist_ok=True)
+            except OSError:
+                return f"not_found:{paths.MEDIA_DIR_KEYS[kind]}"
         cfg["media"] = state
     err = paths.update_config(change)
     if err:
@@ -882,6 +902,7 @@ def drop_index(kind):
         kept = [f for f in files if not _remove_retrying(f)]
         _after_db_change()
         _FIG_STALE["stale"] = True
+        _SILENCE_FACTS.clear()
         _forget_last_run()
         return None, kept
     finally:
@@ -1046,18 +1067,33 @@ def silence_scan_facts():
     out = {"on": paths.silence_scan(), "ffmpeg": bool(paths.ffmpeg_path()), "books": 0, "found": 0}
     db = paths.audio_db()
     if not os.path.isfile(db):
+        _SILENCE_FACTS.clear()
         return out
+    # A database deleted and made again is another file: never the deleted one's counts
     try:
-        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
+        key = (db, os.stat(db).st_ino)
+    except OSError:
+        return out
+    # An index run holding audio.db: no 5 s wait (Library and Settings took 5.5 s to answer) and
+    # not 0 found (「指定」 greyed for that visit): the last counts read, as the other counts wait
+    # 0.05 s
+    try:
+        with closing(sqlite3.connect(read_only_uri(db), uri=True, timeout=.05)) as conn:
             table = conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'audio_silences'").fetchone()
             out["books"], out["found"] = conn.execute(
                 "SELECT COUNT(*), " + ("COUNT(audio_silences.source_id) FROM sources LEFT JOIN audio_silences"
                                       " ON audio_silences.source_id = sources.id" if table else "0 FROM sources") +
                 " WHERE sources.audio IS NOT NULL AND COALESCE(sources.audio_fits, 1) != 0"
                 " AND sources.lines > 0").fetchone()
+        _SILENCE_FACTS.clear()
+        _SILENCE_FACTS[key] = (out["books"], out["found"])
     except sqlite3.Error:
-        pass
+        out["books"], out["found"] = _SILENCE_FACTS.get(key, (0, 0))
     return out
+
+
+# The last silence counts read from each audio.db (silence_scan_facts)
+_SILENCE_FACTS = {}
 
 
 def set_subtitle_tags(value):
@@ -1077,7 +1113,7 @@ def _custom_trim_pending():
     if not os.path.isfile(db):
         return 0
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=.05)
+        conn = sqlite3.connect(read_only_uri(db), uri=True, timeout=.05)
         try:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(sources)")}
             if "kind" not in cols:
@@ -1096,7 +1132,7 @@ def _custom_ruby_pending():
     if not os.path.isfile(db):
         return 0
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=.05)
+        conn = sqlite3.connect(read_only_uri(db), uri=True, timeout=.05)
         try:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(sources)")}
             if "kind" not in cols:
@@ -2864,7 +2900,7 @@ def _refresh_summary(key, generation):
             _SUMMARY['running'] = False
 
 def _summarize_db(st, name, db, data):
-    conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=.05)
+    conn = sqlite3.connect(read_only_uri(db), uri=True, timeout=.05)
     try:
         conn.execute('BEGIN')
         table = MEDIA_TABLES[st]

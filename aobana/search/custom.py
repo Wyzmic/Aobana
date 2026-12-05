@@ -10,7 +10,7 @@ from aobana import paths
 from aobana.search.furigana import highlight_and_furigana, work_key
 from aobana.search.reading import parse_reading_terms, row_matches, ruby_only_cannot_match
 from aobana.search.titles import format_custom_title, get_sort_key
-from aobana.utils import fold_title_filter, load_ruby_trims, name_key, ruby_merge_key
+from aobana.utils import load_ruby_trims, title_filter_match, title_filter_words, name_key, ruby_merge_key
 
 
 @functools.lru_cache(maxsize=2)
@@ -429,21 +429,22 @@ def folder_page(conn, path='', needle='', mode='title', offset=0, limit=500, exa
             # Its file's place as the list shows it, not its path on disk
             item.update(type='hit', path=ids[r['source_id']]['path'])
             rows.append(item)
-    elif needle:
-        folded = fold_title_filter(needle)
+    elif title_filter_words(needle):
+        words = title_filter_words(needle)
         lone_map = lone_file_map(sources)
+        from aobana.search.furigana import name_filter_texts
         # As the Media list's works and the names inside them: the folders whose own name matches,
         # then the files whose own name does; a matching folder stands for every file in it
         for child in conn.execute('SELECT * FROM custom_folders WHERE files > 0 AND path != ? ORDER BY order_key, path', (path,)):
             child = dict(child)
-            if (path and not child['path'].startswith(path + '/')) or folded not in fold_title_filter(child['name']):
+            if (path and not child['path'].startswith(path + '/')) or not title_filter_match(words, *name_filter_texts(child['name'])):
                 continue
             # A folder of one file under its own name is that file, as when browsing
             if child['files'] == 1 and child['path'] in lone_map:
                 continue
             rows.append(dict(child, type='folder', title=child['name'],
                              relative_title='｜'.join(child['path'][len(path) + 1 if path else 0:].split('/'))))
-        rows.extend(s for s in scoped if folded in fold_title_filter(relative_title(s).rpartition('｜')[2]))
+        rows.extend(s for s in scoped if title_filter_match(words, *name_filter_texts(relative_title(s).rpartition('｜')[2])))
     else:
         lone_map = lone_file_map(sources)
         for child in conn.execute('SELECT * FROM custom_folders WHERE parent = ? AND path != ? ORDER BY order_key, name', (path, path)):
@@ -570,12 +571,12 @@ def file_page(conn, file, needle='', exact=False, ruby_only=False, stop=None, of
         if sec in titled and (i == 0 or sec != order[i - 1][1]):
             fold_of = sec
         counts[fold_of] = counts.get(fold_of, 0) + 1
-    if heading and source['kind'] in PAGED_KINDS:
-        folded, first, fold_of, kept = fold_title_filter(heading), set(firsts), None, []
+    if title_filter_words(heading) and source['kind'] in PAGED_KINDS:
+        words, first, fold_of, kept = title_filter_words(heading), set(firsts), None, []
         for i, row in enumerate(order):
             if i in first:
                 fold_of = titled.get(row[1])
-            if fold_of and folded in fold_title_filter(fold_of):
+            if fold_of and title_filter_match(words, fold_of):
                 kept.append(row)
         order = kept
         firsts = fold_firsts(order)

@@ -43,7 +43,11 @@ def api_update_apply():
     return jsonify({"ok": True})
 
 
-HOLD_BEAT = 60
+# A space every few seconds: a tab switch is a page load, the worker ends with its page and the next
+# page starts another, and Firefox for Android keeps an ended worker's request, its connection
+# too, until the server writes again; it gives a server six connections, so with a space a minute
+# five quick switches left the next page waiting up to a minute before it was even asked for
+HOLD_BEAT = 5
 _ALIVE = {"pages": set(), "holds": 0, "quitting": False, "at": "/", "written": None,
           "start": None, "start_written": None}
 _ALIVE_LOCK = threading.Lock()

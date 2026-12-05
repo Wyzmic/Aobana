@@ -194,28 +194,53 @@
     window.matchMedia('(max-width: 720px)').addEventListener('change', () => { updateTopbarThresholds(); fitTopbar(); });
     topbarTouch.addEventListener('change', () => { updateTopbarThresholds(); fitTopbar(); });
 
+    function topbarSentinel(bar) {
+      let sentinel = document.getElementById('topbar-sentinel');
+      if (!sentinel) {
+        sentinel = document.createElement('div');
+        sentinel.id = 'topbar-sentinel';
+        sentinel.style.cssText = 'height:0;pointer-events:none;';
+        bar.parentElement.insertBefore(sentinel, bar);
+      }
+      return sentinel;
+    }
     document.addEventListener('DOMContentLoaded', () => {
       const bar = document.querySelector('.topbar');
       if (!bar) return;
-      const sentinel = document.createElement('div');
-      sentinel.id = 'topbar-sentinel';
-      sentinel.style.cssText = 'height:0;pointer-events:none;';
-      bar.parentElement.insertBefore(sentinel, bar);
-      new IntersectionObserver(([e]) => {
-        const stuck = !e.isIntersecting;
-        if (bar.classList.contains('is-sticky') !== stuck) {
-          topbarChange(bar, () => bar.classList.toggle('is-sticky', stuck));
-          fitTopbar();
-          queueDock();
-        }
-      }, { threshold: 0 }).observe(sentinel);
+      const sentinel = topbarSentinel(bar);
+      // Also at each scroll, which comes before the frame it moved is drawn: the observer answers after it, and a
+      // page put back where it was left showed the bar floating for a frame.
+      new IntersectionObserver(syncTopbarStuck, { threshold: 0 }).observe(sentinel);
+      window.addEventListener('scroll', syncTopbarStuck, { passive: true });
     });
+    function syncTopbarStuck() {
+      const bar = document.querySelector('.topbar');
+      const sentinel = document.getElementById('topbar-sentinel');
+      if (!bar || !sentinel) return;
+      const stuck = sentinel.getBoundingClientRect().top < 0;
+      if (bar.classList.contains('is-sticky') !== stuck) {
+        topbarChange(bar, () => bar.classList.toggle('is-sticky', stuck));
+        fitTopbar();
+        queueDock();
+      }
+    }
+    // A place set in an animation frame (media.js): its scroll comes a frame after it is drawn, so the bar and its
+    // docked rows are set there and then
+    function placeTopbarNow() {
+      syncTopbarStuck();
+      for (let i = 0; i < 4; i++) {
+        const n = docked.length;
+        checkDock();
+        if (docked.length === n) break;
+      }
+    }
 
     // The top bar's ✕ menu: Aobana stops as when its console window is closed (routes_update
     // api_quit). A running index or check is stopped first; the page then says Aobana has quit.
+    // Reading mode's 表示設定 has the same menu on its power button (reader_ui.js).
     function toggleQuitMenu(e) {
       e.stopPropagation();
-      const dd = document.getElementById('quit-dd');
+      const dd = e.currentTarget.closest('.quit-dd');
       const open = !dd.classList.contains('open');
       document.querySelectorAll('.dd.open').forEach(d => {
         d.classList.remove('open');
@@ -237,7 +262,7 @@
     // Keys as in every other menu: arrows open it and move between its items, Esc closes it and
     // returns to the ✕.
     document.addEventListener('keydown', e => {
-      const dd = e.target.closest?.('#quit-dd');
+      const dd = e.target.closest?.('.quit-dd');
       if (!dd) return;
       const btn = dd.querySelector('.dd-btn');
       const items = [...dd.querySelectorAll('.quit-item')];
@@ -254,11 +279,11 @@
         btn.focus();
       }
     });
-    // fromReader: the quit in Reading mode's 表示設定, which keeps the tabs as "keep" does and has
-    // the next start open Reading mode where it is, even in a new tab (routes_update api_quit).
+    // fromReader: the quit in Reading mode's 表示設定: the next start opens Reading mode where it
+    // is, even in a new tab (routes_update api_quit). Its "keep tabs" leaves the tab on the reader.
     async function quitAobana(e, keep, fromReader = false) {
       e.stopPropagation();
-      const dd = document.getElementById('quit-dd');
+      const dd = e.target.closest?.('.quit-dd') || document.getElementById('quit-dd');
       const note = dd.querySelector('.quit-note');
       const reading = fromReader ? readerPlace() : '';
       let res;
@@ -275,7 +300,7 @@
       }
       dd.classList.remove('open');
       if (quitChannel) quitChannel.postMessage(keep || reading ? 'keep' : 'quit');
-      showQuitPage(keep && !reading, reading);
+      showQuitPage(keep, keep ? '' : reading);
       return true;
     }
     // Every Aobana tab closes, or says Aobana has quit where the browser keeps it open: a page
@@ -505,11 +530,149 @@
       showAudioOnly(MEDIA_BOOT.search_audio_only === true);
     }
 
+    // Called by index.html as soon as the top bar is read, before any panel, so the first frame shows the
+    // page as the boot will, with no text flashing in the bar or the page on a tap on a tab.
+    // Until DOMContentLoaded it drew the Search panel on every tab, the one the HTML leaves showing, and a bar
+    // with every label. The bar's labels follow its width; the page's scrollbar takes the same room on every
+    // tab, short or long (app.css), so the width is the same from the first frame on every tab.
+    function bootFirstFrame() {
+      document.head.insertAdjacentHTML('beforeend', `<style id="boot-tab">[data-tab-panel]:not([data-tab-panel="${TAB}"]) { display: none !important; }</style>`);
+      applyI18n(document.querySelector('.topbar'));
+      document.querySelectorAll('.nav-tab').forEach(a => a.classList.toggle('active', a.dataset.tab === TAB));
+      goToKeptPlace();
+      fitTopbar();
+      // Media's list and work pages wait to be drawn and set where they were left (settleMediaPage); a
+      // Custom page keeps its own boot (custom.js, rm-booting)
+      if (TAB === 'media' && !(PARAMS.get('folder') && PARAMS.get('media') === 'custom')) document.documentElement.classList.add('media-settling');
+    }
+
+    // Media's list and work pages draw in passes (the bar of buttons, the list, then the place it was left:
+    // a reload showed the top for 90 ms, then jumped 1,500 px). They show once drawn and placed, in one
+    // go, and after 400 ms at the latest, so a slow answer shows its loading line.
+    function settleMediaPage(done) {
+      const show = () => { document.documentElement.classList.remove('media-settling'); releaseKeptPlace(); };
+      setTimeout(show, 400);
+      Promise.resolve(done).finally(show);
+    }
+
+    // Saved, Library and Settings draw in passes as their data comes (a list, then its ▶s; the counts, then
+    // the check; a snapshot, then the settings), and each pass moved the text for a frame (not so on
+    // Search or Guide, which draw once; Media: settleMediaPage). Their panes show
+    // once the tab's init has drawn them, in one go, and after 400 ms at the latest, so a slow answer
+    // shows its loading line. The sub-tab bar waits with them (its Library Check dot comes with the
+    // check); the heading shows at once.
+    function settleTabPanel(done) {
+      const panel = document.querySelector(`[data-tab-panel="${TAB}"]`);
+      if (!panel) return;
+      panel.classList.add('tab-settling');
+      const show = () => { panel.classList.remove('tab-settling'); releaseKeptPlace(); };
+      setTimeout(show, 400);
+      Promise.resolve(done).finally(show);
+    }
+
+    // Settings, Library and Saved come back where they were left after Back, Forward and a reload: the place
+    // is kept for each step of the tab's history, its sub-tab included, and set again once the panes are drawn.
+    // Come to from another tab, they open on the sub-tab last open, at its top (openKeptSubTab); a link and a
+    // sub-tab open at the top. The browser's own try came before the panes were drawn and found a short page:
+    // the top.
+    const tabPlaceHere = () => location.pathname + location.search + location.hash;
+    const tabPlaceKey = () => 'aobana_place_' + ((history.state && history.state.aobanaSeq) || '');
+    function readTabPlace() {
+      const nav = (performance.getEntriesByType('navigation')[0] || {}).type;
+      let kept = null;
+      if (nav === 'back_forward' || nav === 'reload') try { kept = JSON.parse(sessionStorage.getItem(tabPlaceKey()) || 'null'); } catch (e) {}
+      return kept && kept.y > 0 && kept.at === tabPlaceHere() ? kept : null;
+    }
+    function keepTabPlace(done) {
+      if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+      window.addEventListener('pagehide', () => {
+        try { sessionStorage.setItem(tabPlaceKey(), JSON.stringify({ at: tabPlaceHere(), y: Math.round(window.scrollY) })); } catch (e) {}
+      });
+      const kept = readTabPlace();
+      // 保存's お気に入り puts its first card back itself (cards.js restoreSearchReturn, html.search-return)
+      if (!kept || document.documentElement.classList.contains('search-return')) return done;
+      // Set as the panes show; a page still growing then (the Library's counts) gets it when long enough,
+      // unless the reader scrolls first or 3 s pass
+      let grown = null, stopped = false;
+      const stop = () => { stopped = true; if (grown) grown.disconnect(); ['wheel', 'touchstart', 'keydown', 'mousedown'].forEach(t => window.removeEventListener(t, stop, true)); };
+      ['wheel', 'touchstart', 'keydown', 'mousedown'].forEach(t => window.addEventListener(t, stop, true));
+      setTimeout(stop, 3000);
+      const place = () => {
+        if (stopped) return;
+        window.scrollTo({ top: kept.y, behavior: 'instant' });
+        if (Math.abs(window.scrollY - kept.y) < 2) return stop();
+        if (!grown) { grown = new ResizeObserver(place); grown.observe(document.body); }
+      };
+      Promise.resolve(done).finally(() => { releaseKeptPlace(); place(); });
+      return done;
+    }
+
+    // A page put back where it was left (Back, Forward, a reload) is there from the first frame, its height held
+    // until it is drawn: it showed its top, the bar floating, for a few frames, then jumped.
+    // Library, Settings, Saved (keepTabPlace), Media (mediaKeptY) and Search (searchKeptY) put a page back.
+    let keptPlaceHeld = false;
+    function goToKeptPlace() {
+      // A search's place is the app's to set (cards.js restoreSearchReturn): the browser's own, on a reload,
+      // put the page back at its top after it stood where it was left
+      if (TAB === 'search' && 'scrollRestoration' in history) history.scrollRestoration = 'manual';
+      const kept = TAB === 'library' || TAB === 'settings' || TAB === 'saved' ? readTabPlace() : null;
+      const y = kept ? kept.y : TAB === 'media' ? mediaKeptY() : TAB === 'search' ? searchKeptY() : 0;
+      const bar = document.querySelector('.topbar');
+      if (!(y > 0) || !bar) return;
+      if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+      document.body.style.minHeight = `${y + window.innerHeight}px`;
+      keptPlaceHeld = true;
+      window.scrollTo(0, y);
+      topbarSentinel(bar);
+      syncTopbarStuck();
+      if (TAB !== 'search') return;
+      // A search that never answers lets the page go after the 4 s its hidden results wait (index.html)
+      setTimeout(releaseKeptPlace, 4000);
+      // Chrome puts a page back at its top once it has read it, on a reload: until the results come and
+      // their card takes over, the page goes back where it was left, unless the reader scrolls
+      const evs = ['wheel', 'touchstart', 'keydown', 'mousedown'];
+      const guard = () => {
+        if (!keptPlaceHeld || document.querySelector('#results .card')) return off();
+        if (Math.round(window.scrollY) !== y) window.scrollTo(0, y);
+      };
+      const off = () => {
+        window.removeEventListener('scroll', guard);
+        evs.forEach(ev => window.removeEventListener(ev, off, true));
+      };
+      window.addEventListener('scroll', guard, { passive: true });
+      evs.forEach(ev => window.addEventListener(ev, off, { capture: true, passive: true }));
+    }
+    // The search's return (cards.js restoreSearchReturn) puts its card back once the results are in;
+    // until then the page stands where it was left, its results hidden
+    function searchKeptY() {
+      if (!document.documentElement.classList.contains('search-return')) return 0;
+      let s = null;
+      try { s = JSON.parse(sessionStorage.getItem('aobana_search_return') || 'null'); } catch (e) {}
+      return s && s.y > 0 ? s.y : 0;
+    }
+    function releaseKeptPlace() {
+      if (!keptPlaceHeld) return;
+      keptPlaceHeld = false;
+      document.body.style.minHeight = '';
+    }
+
+    // Library, Settings and 保存 come back on the sub-tab last open, at its top, when they are come to
+    // from another tab, as 保存 did already. The sub-tab goes in the address, so a reload and Back
+    // keep it with its place. Never over an address that names a sub-tab or a part, nor on a reload or
+    // Back, which keep their own. `known`: the kept sub-tab is one this page has
+    function openKeptSubTab(prefix, kept, first, known) {
+      if (location.hash || !kept || kept === first || !known) return;
+      const how = (performance.getEntriesByType('navigation')[0] || {}).type;
+      if (how === 'reload' || how === 'back_forward') return;
+      history.replaceState(history.state, '', `${location.pathname}${location.search}#${prefix}-${kept}`);
+    }
+
     document.addEventListener("DOMContentLoaded", () => {
       applyI18n();
       renderTopbarControls();
       document.querySelectorAll('.nav-tab').forEach(a => a.classList.toggle('active', a.dataset.tab === TAB));
       document.querySelectorAll('[data-tab-panel]').forEach(p => { p.hidden = p.dataset.tabPanel !== TAB; });
+      document.getElementById('boot-tab')?.remove();
 
       if (TAB === 'search') {
         store.set('aobana_last_search', window.location.pathname + window.location.search);
@@ -537,18 +700,18 @@
           if (link) { e.preventDefault(); link.click(); }
         });
       } else if (TAB === 'saved') {
-        initSavedTab();
+        settleTabPanel(keepTabPlace(initSavedTab()));
       } else if (TAB === 'media') {
         const seg = document.getElementById('media-seg');
         seg.innerHTML = MEDIAS.map(m => `<button type="button" class="seg-btn ${m === MEDIA_TAB_FILTER ? 'active' : ''}" data-media="${m}" onclick="setMediaTabFilter('${m}')">${esc(mediaLabel(m, true))}</button>`).join('');
         seg.hidden = MEDIAS.length === 1;
         document.getElementById('media-filter').addEventListener('input', onMediaFilterInput);
-        initMediaTab();
+        settleMediaPage(initMediaTab());
         initSidebarTooltip();
       } else if (TAB === 'library') {
-        initLibraryTab();
+        settleTabPanel(keepTabPlace(initLibraryTab()));
       } else if (TAB === 'settings') {
-        initSettingsTab();
+        settleTabPanel(keepTabPlace(initSettingsTab()));
       } else if (TAB === 'guide') {
         initGuideTab();
       }
@@ -614,7 +777,9 @@
         sidebarEl.addEventListener('mouseover', (e) => {
           const link = e.target.closest('.folder-link');
           if (!link) { scheduleHide(); return; }
-          const span = link.querySelector('.folder-name, span:first-child');
+          // The name itself, not the label around it with the medium's tag: the label never overflows, and since
+          // 3.0 no cut-off title showed its full name.
+          const span = link.querySelector('.folder-name') || link.querySelector('span:first-child');
           if (!span) { scheduleHide(); return; }
 
           if (span.scrollWidth - span.clientWidth > 1) {
@@ -684,8 +849,42 @@
       const activeCard = cards[activeCardIndex];
       if (activeCard) {
         activeCard.classList.add('keyboard-active');
-        activeCard.scrollIntoView({ behavior: 'auto', block: 'nearest' });
+        showActiveCard(activeCard, activeCardIndex === 0);
       }
+    }
+    // A card picked with the keys shows whole in the part of the window nothing covers: the top bar, a docked path
+    // or filter row and Search's pinned box sit over the page, and the card stopped under them (going up,
+    // the first card stayed half hidden). The first card brings the page to its top when it
+    // shows whole there, as the page was before any scroll.
+    function showActiveCard(card, first) {
+      const r = card.getBoundingClientRect();
+      if (first && r.bottom + window.scrollY <= window.innerHeight) { window.scrollTo({ top: 0, behavior: 'instant' }); return; }
+      let { top, bottom } = clearBand(Math.round(r.left + r.width / 2));
+      const gap = 8;
+      if (r.top < top + gap) {
+        // Going up brings back a row slid away while going down: it covers its place under the bar once the page moves
+        for (const el of document.querySelectorAll('.pin-away')) {
+          const s = getComputedStyle(el);
+          if (s.position === 'sticky' || s.position === 'fixed') top = Math.max(top, (parseFloat(s.top) || 0) + el.offsetHeight);
+        }
+      }
+      if (r.top < top + gap) window.scrollBy({ top: r.top - top - gap, behavior: 'instant' });
+      else if (r.bottom > bottom - gap) window.scrollBy({ top: Math.min(r.bottom - bottom + gap, r.top - top - gap), behavior: 'instant' });
+    }
+    // What covers the window down a column: whatever is fixed or sticky there, measured, as the rows docked differ by page
+    function clearBand(x) {
+      const covers = y => {
+        for (let n = document.elementFromPoint(x, y); n && n !== document.body; n = n.parentElement) {
+          const p = getComputedStyle(n).position;
+          if (p === 'fixed' || p === 'sticky') return true;
+        }
+        return false;
+      };
+      const h = window.innerHeight;
+      let top = 0, bottom = h;
+      for (let y = 0; y < h / 2; y += 4) if (covers(y)) top = y + 4;
+      for (let y = h - 1; y > h / 2; y -= 4) if (covers(y)) bottom = y - 3;
+      return { top, bottom };
     }
 
     // Two lists: the app's keys and Reading mode's. It opens on the one in use.
@@ -776,12 +975,21 @@
       document.addEventListener('keydown', trapDialogTab, true);
     });
 
+    // The tab tapped while it is open, in the bar or the ☰, does the same on every tab: the page slides
+    // to its top as it is, its sub-tab kept, with no reload. 保存 and Library bring their lists and
+    // counts up to date where they stand. Before, four tabs loaded again, Library back on Overview
+    document.addEventListener('click', e => {
+      const a = e.target.closest ? e.target.closest('.nav-tab[data-tab]') : null;
+      if (!a || a.dataset.tab !== TAB || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      setMenu(false);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      if (TAB === 'saved') refreshSavedPane();
+      else if (TAB === 'library') refreshLibraryTapped();
+    });
+
     function handleSearchTabClick(e) {
-      if (TAB === 'search') {
-        e.preventDefault();
-        window.scrollTo({ top: 0, behavior: 'smooth' });
-        return;
-      }
+      if (TAB === 'search') return;
       const last = store.get('aobana_last_search');
       if (last) {
         e.preventDefault();

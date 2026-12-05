@@ -25,9 +25,10 @@ from aobana.indexing.preparation import file_stat
 from aobana.utils import (
     ALLOW_REMOVAL_FLAG, INDEX_FORMAT, compact_if_worth, drop_orphan_lengths, emit, ensure_format_column,
     ensure_line_lengths, ensure_ruby_lexicon, ensure_stat_columns, file_sha256, filtered_names, fold_compat,
-    has_line_lengths, held_removals, is_outdated, katakana_to_hiragana, media_walk, name_key, norm_relpath,
-    parallel_map, report_outdated, say, start_output, stop_requested, stored_display_length, sudachi_tokenizer,
-    sudachi_pieces, token_lengths_blob, write_line_lengths, write_token_lengths, write_tokenizer_meta,
+    has_line_lengths, held_removals, is_outdated, katakana_to_hiragana, media_walk, name_key, name_not_utf8,
+    norm_relpath, parallel_map, read_only_uri, report_outdated, report_unnamed, say, start_output,
+    stop_requested, stored_display_length, sudachi_tokenizer, sudachi_pieces, token_lengths_blob,
+    write_line_lengths, write_token_lengths, write_tokenizer_meta,
 )
 
 MEDIA = 'audio'
@@ -132,11 +133,12 @@ def _order(name):
     return unicodedata.normalize("NFC", name_key(name)), name
 
 
-def walk(roots, audio_roots=()):
+def walk(roots, audio_roots=(), unnamed=None):
     subtitles, audio, seen = [], [], set()
+    unnamed = [] if unnamed is None else unnamed
     for root in list(roots) + [folder for folder in audio_roots if folder not in roots]:
         read_subtitles = root in roots
-        for dirpath, kept, _ in media_walk(root, MEDIA):
+        for dirpath, kept, _ in media_walk(root, MEDIA, unnamed=unnamed if read_subtitles else None):
             control.check_stop()
             for name in kept if read_subtitles else ():
                 path = os.path.join(dirpath, name)
@@ -149,7 +151,9 @@ def walk(roots, audio_roots=()):
                 names = []
             for name in names:
                 path = os.path.join(dirpath, name)
-                if reader.is_audio(name) and os.path.abspath(path) not in seen and os.path.isfile(path):
+                if reader.is_audio(name) and name_not_utf8(name):
+                    unnamed.append(path)
+                elif reader.is_audio(name) and os.path.abspath(path) not in seen and os.path.isfile(path):
                     seen.add(os.path.abspath(path))
                     audio.append((root, path))
     return subtitles, audio
@@ -313,8 +317,8 @@ def _prepare(job):
     return ('rows', job['key'], job['state'], (facts, chapters, rows))
 
 
-def jobs_of(roots, audio_roots=()):
-    subtitles, audio = walk(roots, audio_roots)
+def jobs_of(roots, audio_roots=(), unnamed=None):
+    subtitles, audio = walk(roots, audio_roots, unnamed)
     root_of = {path: root for root, path in subtitles + audio}
     books, spare = reader.library([path for _, path in subtitles + audio])
     jobs, seen = [], {}
@@ -684,7 +688,9 @@ def run_audiobook_indexer(force=False, outdated=False, allow_removal=False):
             conn.commit()
             control.committed(new_or_updated, skipped, removed)
 
-        jobs, spare = jobs_of(roots, audio_roots)
+        unnamed = []
+        jobs, spare = jobs_of(roots, audio_roots, unnamed)
+        report_unnamed(unnamed, list(roots) + list(audio_roots))
         filtered = filtered_names(paths.filtered_list(), MEDIA)
         n_filtered = sum(1 for job in jobs if job['key'] in filtered)
         jobs = [job for job in jobs if job['key'] not in filtered]
@@ -855,7 +861,7 @@ def run_audiobook_indexer(force=False, outdated=False, allow_removal=False):
 
 def check():
     roots = paths.media_roots(MEDIA)
-    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    conn = sqlite3.connect(read_only_uri(DB_PATH), uri=True)
     jobs, spare = jobs_of(roots, paths.audio_media_roots())
     filtered = filtered_names(paths.filtered_list(), MEDIA)
     jobs = [job for job in jobs if job['key'] not in filtered]

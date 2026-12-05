@@ -68,6 +68,8 @@ def ruby_re_for(media: str):
 _CUSTOM_READING = r'[ぁ-ゖァ-ヺーゝゞヽヾ・]+'
 CUSTOM_RUBY_RE = re.compile(rf'(?:｜([^｜()（）《》\n]+?)|([{KANJI_CHARS}〆ヶ]+))'
                             rf'(?:[(]({_CUSTOM_READING})[)]|（({_CUSTOM_READING})）|《({_CUSTOM_READING})》)')
+NAME_RUBY_RE = re.compile(rf'([{KANJI_CHARS}〆ヶ]+)[ 　]?'
+                          rf'(?:[(]({_CUSTOM_READING})[)]|（({_CUSTOM_READING})）|《({_CUSTOM_READING})》)')
 
 
 def custom_ruby(line):
@@ -222,8 +224,21 @@ def normalize_query(q: str) -> str:
     return ''.join(parts)
 
 
+_TITLE_FILTER_GAPS = re.compile(r'[\s・]')
+
+
 def fold_title_filter(text: str) -> str:
-    return katakana_to_hiragana(unicodedata.normalize('NFKC', text or '')).lower()
+    # Spaces and the name dot never count: 夏目漱石 finds 夏目 漱石, マルコポーロ マルコ・ポーロ
+    return _TITLE_FILTER_GAPS.sub('', katakana_to_hiragana(unicodedata.normalize('NFKC', text or '')).lower())
+
+
+def title_filter_words(needle: str) -> list:
+    return [w for w in (fold_title_filter(part) for part in (needle or '').split()) if w]
+
+
+def title_filter_match(words, *texts) -> bool:
+    hay = [fold_title_filter(t) for t in texts if t]
+    return all(any(w in h for h in hay) for w in words)
 
 
 def index_busy(error) -> bool:
@@ -741,6 +756,11 @@ def drop_ruby_lexicon(conn, source_ids):
 MEDIA_TABLES = {"subs": "subtitles", "epub": "epubs", "manga": "manga", "custom": "custom", "audio": "audio"}
 
 
+def read_only_uri(path) -> str:
+    name = str(path).replace("%", "%25").replace("?", "%3f").replace("#", "%23")
+    return f"file:{name}?mode=ro"
+
+
 def missing_tables(conn, media) -> list:
     if conn is None:
         return []
@@ -786,7 +806,7 @@ def _table_ranges(top, workers):
 
 def _ruby_chunk(job):
     db_path, table, media, lo, hi, out_path = job
-    src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    src = sqlite3.connect(read_only_uri(db_path), uri=True)
     out = sqlite3.connect(out_path)
     try:
         out.execute("CREATE TABLE r (source_id INTEGER, folder TEXT, base TEXT, reading TEXT, alone INTEGER, "
@@ -1031,12 +1051,21 @@ def _walk_key(name: str):
     return unicodedata.normalize("NFC", name_key(name)), name
 
 
-def media_walk(root: str, media: str, errors=None):
+def media_walk(root: str, media: str, errors=None, unnamed=None):
     for dirpath, dirnames, filenames in os.walk(root, onerror=errors.append if errors is not None else None):
         dirnames.sort(key=_walk_key)
         filenames.sort(key=_walk_key)
+        for name in [d for d in dirnames if name_not_utf8(d)]:
+            dirnames.remove(name)
+            inside = os.path.join(dirpath, name)
+            if unnamed is not None and any(media_file(f, media) for _, _, files in os.walk(inside) for f in files):
+                unnamed.append(inside)
         kept, other = [], 0
         for f in filenames:
+            if name_not_utf8(f):
+                if unnamed is not None and media_file(f, media):
+                    unnamed.append(os.path.join(dirpath, f))
+                continue
             if media_file(f, media):
                 kept.append(f)
             elif not f.startswith('.') and not (media == 'audio' and f.lower().endswith(AUDIO_FILE_EXTS)):
@@ -1044,11 +1073,37 @@ def media_walk(root: str, media: str, errors=None):
         yield dirpath, kept, other
 
 
-def media_walk_roots(roots, media, duplicates=None, deduplicate=True, errors=None):
+def name_not_utf8(name: str) -> bool:
+    try:
+        name.encode('utf-8')
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+def printable_name(path: str, root: str = '') -> str:
+    name = os.path.relpath(path, root) if root else path
+    return os.fsencode(name).decode('utf-8', 'backslashreplace')
+
+
+NAME_NOT_UTF8 = "the name is not UTF-8; rename it to index it"
+
+
+def report_unnamed(unnamed, roots):
+    from aobana import paths
+    tops = [os.path.abspath(r) for r in paths.root_list(roots)]
+    for path in unnamed:
+        whole = os.path.abspath(path)
+        root = next((r for r in tops if os.path.commonpath([whole, r]) == r), '')
+        name = printable_name(whole, root)
+        emit("failed", f"FAILED {name}: {NAME_NOT_UTF8}", file=name, error=NAME_NOT_UTF8)
+
+
+def media_walk_roots(roots, media, duplicates=None, deduplicate=True, errors=None, unnamed=None):
     from aobana import paths
     seen = {}
     for index, root in enumerate(paths.root_list(roots)):
-        for directory, kept, other in media_walk(root, media, errors):
+        for directory, kept, other in media_walk(root, media, errors, unnamed):
             winners = []
             for filename in kept:
                 path = os.path.join(directory, filename)
@@ -1396,24 +1451,64 @@ def ensure_stat_columns(conn):
             conn.execute(f"ALTER TABLE sources ADD COLUMN {col} INTEGER")
 
 
+# outdated_sources' answers, per database file as it is on disk (and Custom's two switches): every
+# page load asks (the re-index notice), and Custom's count reads each file's row in Python, so
+# several loads at once each took as long as all of them together
+_OUTDATED = {}
+_OUTDATED_LOCK = threading.Lock()
+
+
+def _file_key(path):
+    try:
+        st = os.stat(path)
+        return st.st_mtime_ns, st.st_size
+    except (OSError, ValueError):
+        return None
+
+
+def _rows_key(conn):
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(sources)")}
+    sums = "".join(f", total({c})" for c in ("index_format", "trimmed", "ruby") if c in cols)
+    return tuple(conn.execute(f"SELECT count(*), max(rowid){sums} FROM sources").fetchone())
+
+
 def outdated_sources(conn, media) -> int:
     if conn is None:
         return 0
     try:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(sources)")}
-        if "index_format" not in cols:
-            return conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0]
-        if media == "custom" and "kind" in cols:
+        path = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), "")
+        key = None
+        # A writer's own changes not yet committed are not in the file: counted afresh
+        if path and not conn.in_transaction:
             from aobana import paths
-            trimmed, trim = "trimmed" if "trimmed" in cols else "NULL", paths.custom_trim()
-            ruby, on = "ruby" if "ruby" in cols else "NULL", paths.custom_ruby()
-            return sum(is_outdated(media, relpath, fmt) or trim_outdated(kind, done, trim) or ruby_outdated(kind, read, on)
-                       for relpath, fmt, kind, done, read in conn.execute(
-                           f"SELECT relpath, index_format, kind, {trimmed}, {ruby} FROM sources"))
-        return sum(is_outdated(media, relpath, fmt) for relpath, fmt in conn.execute(
-            "SELECT relpath, index_format FROM sources WHERE index_format < ?", (INDEX_FORMAT[media],)))
+            key = (media, path, _file_key(path), _file_key(path + "-wal"), _rows_key(conn),
+                   (paths.custom_trim(), paths.custom_ruby()) if media == "custom" else None)
+        with _OUTDATED_LOCK:
+            if key is not None and key in _OUTDATED:
+                return _OUTDATED[key]
+            count = _count_outdated(conn, media)
+            if key is not None:
+                if len(_OUTDATED) > 16:
+                    _OUTDATED.clear()
+                _OUTDATED[key] = count
+        return count
     except Exception:
         return 0
+
+
+def _count_outdated(conn, media):
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(sources)")}
+    if "index_format" not in cols:
+        return conn.execute("SELECT COUNT(*) FROM sources").fetchone()[0]
+    if media == "custom" and "kind" in cols:
+        from aobana import paths
+        trimmed, trim = "trimmed" if "trimmed" in cols else "NULL", paths.custom_trim()
+        ruby, on = "ruby" if "ruby" in cols else "NULL", paths.custom_ruby()
+        return sum(is_outdated(media, relpath, fmt) or trim_outdated(kind, done, trim) or ruby_outdated(kind, read, on)
+                   for relpath, fmt, kind, done, read in conn.execute(
+                       f"SELECT relpath, index_format, kind, {trimmed}, {ruby} FROM sources"))
+    return sum(is_outdated(media, relpath, fmt) for relpath, fmt in conn.execute(
+        "SELECT relpath, index_format FROM sources WHERE index_format < ?", (INDEX_FORMAT[media],)))
 
 
 def report_outdated(conn, media):
@@ -1643,7 +1738,7 @@ def write_line_lengths(conn, rows, media, computed=False):
 
 def _lengths_chunk(job):
     db_path, table, media, lo, hi, out_path = job
-    src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    src = sqlite3.connect(read_only_uri(db_path), uri=True)
     out = sqlite3.connect(out_path)
     out.execute("CREATE TABLE IF NOT EXISTS l (rowid INTEGER PRIMARY KEY, chars INTEGER NOT NULL)")
     rows = []

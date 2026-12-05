@@ -21,6 +21,30 @@ APP_ID="aobana"
 
 up() { (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; }
 
+# proot's Ubuntu has no time zone of its own, so the server wrote every time in UTC (an export's
+# file name, a note's date, the log): it gets the phone's zone, or the phone's present offset where
+# Ubuntu has no file for that zone (POSIX writes the offset's sign the other way round)
+phone_tz() {
+    local zone rootfs off sign
+    zone="$(getprop persist.sys.timezone 2>/dev/null)"
+    for rootfs in "$PREFIX/var/lib/proot-distro/containers/$DISTRO/rootfs" \
+                  "$PREFIX/var/lib/proot-distro/installed-rootfs/$DISTRO"; do
+        if [ -n "$zone" ] && [ -f "$rootfs/usr/share/zoneinfo/$zone" ]; then
+            printf '%s' "$zone"
+            return
+        fi
+    done
+    off="$(date +%z 2>/dev/null)"
+    case "$off" in
+        [+-][0-9][0-9][0-9][0-9]) ;;
+        *) return ;;
+    esac
+    sign=-
+    [ "${off:0:1}" = "-" ] && sign=+
+    printf '<%s>%s%s:%s' "$off" "$sign" "${off:1:2}" "${off:3:2}"
+}
+SERVER_TZ="$(phone_tz)"
+
 target() {
     local at=""
     [ -f "$AOBANA_DIR/data/kept-tab" ] && at="$(head -n 1 "$AOBANA_DIR/data/kept-tab" 2>/dev/null)"
@@ -72,7 +96,7 @@ trap stop_server INT TERM HUP
 
 first=1
 while :; do
-    proot-distro login "$DISTRO" -- env AOBANA_TERMUX=1 AOBANA_UPDATER=1 PYTHONPATH="$AOBANA_DIR" \
+    proot-distro login "$DISTRO" -- env ${SERVER_TZ:+"TZ=$SERVER_TZ"} AOBANA_TERMUX=1 AOBANA_UPDATER=1 PYTHONPATH="$AOBANA_DIR" \
         python3 -m aobana.server.app &
     PID=$!
 

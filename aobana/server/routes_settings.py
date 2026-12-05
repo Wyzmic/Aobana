@@ -10,7 +10,7 @@ app = server.app
 @app.route("/api/library", methods=["GET"])
 def api_library():
     db_subs, db_epub = server.get_db()
-    data = {**library.describe(server._media_connections(db_subs, db_epub)),
+    data = {**library.describe(server._media_connections(db_subs, db_epub), visit=request.args.get("visit") == "1"),
             "folder_picker": folder_picker.available()}
     library.save_settings_snapshot(data)
     return jsonify(data)

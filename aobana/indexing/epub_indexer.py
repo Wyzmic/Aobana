@@ -2039,11 +2039,14 @@ def run_epub_indexer(force=False, outdated=False, allow_removal=False, rebuild=F
         failed = 0
         roots_by_path = {}
         from aobana.utils import media_walk_roots
-        for source_root, root, kept, other in media_walk_roots(roots, "epub"):
+        from aobana.utils import report_unnamed
+        unnamed = []
+        for source_root, root, kept, other in media_walk_roots(roots, "epub", unnamed=unnamed):
             control.check_stop()
             epub_files.extend(os.path.join(root, f) for f in kept)
             roots_by_path.update({os.path.join(root, f): source_root for f in kept})
             ignored += other
+        report_unnamed(unnamed, roots)
 
         say(f"Found {len(epub_files)} .epub file(s) in {EPUB_ROOT_DIR}.")
         if ignored:

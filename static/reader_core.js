@@ -514,6 +514,7 @@
         const res = await fetch(`/api/reading/chapters?media=${encodeURIComponent(media)}&folder=${encodeURIComponent(folder)}`);
         if (!res.ok) throw new Error('chapters failed');
         const data = await res.json();
+        await NAME_READY;
         if (openGen !== rmState.openGen || !isReadingModeOpen()) return;
         rmState.files = data.files || [];
         rmState.prefsKey = data.prefs_key || media;
@@ -1469,7 +1470,9 @@
     // to the book's end, and on into the next volume, the reader turning to each chapter as it comes
     function rmFillExtraActions(part) {
       const slot = document.getElementById('rm-extra-actions');
-      if (part && part.media === 'audio') {
+      if (part && part.media === 'epub' && rmVoiceButton(part)) {
+        if (slot) slot.innerHTML = rmVoiceButton(part);
+      } else if (part && part.media === 'audio') {
         const first = rmAudioHeard(part) ? part.lines.find(r => r.audio) : null;
         if (slot) slot.innerHTML = first && typeof audioButton === 'function' ? audioButton(first, false, null, null)
           .replace('class="icon-btn audio-play"', 'class="sq-btn audio-play rm-topbar-play" data-audio-then="volume"')
@@ -1477,9 +1480,125 @@
       } else if (typeof rmUpdateExtraActions === 'function') rmUpdateExtraActions(part);
       else if (slot) slot.innerHTML = '';
       if (typeof audioMarkTopPlay === 'function') audioMarkTopPlay();
+      if (part && part.media === 'epub') rmVoiceLoad(part);
+    }
+
+    // A book its audiobooks were paired with (Library): the top bar's ▶ plays the chapter from the
+    // first sentence on the screen, on to the chapter's end, the sentence playing lit. It is lit with
+    // the CSS Custom Highlight API: the page's text is not touched, so notes, the saved place and a
+    // selection stay where they are. The sentences are asked for once a chapter, after it shows
+    const rmVoice = { file: '', lines: null, loading: null, offsets: null };
+    function rmVoiceLoad(part) {
+      if (!part || part.media !== 'epub' || !MEDIA_ON.audio) return;
+      if (rmVoice.file === part.file && (rmVoice.lines || rmVoice.loading)) return;
+      const file = part.file;
+      Object.assign(rmVoice, { file, lines: null, offsets: null });
+      rmVoice.loading = fetch('/api/reading/voices?file=' + encodeURIComponent(file)).then(r => r.ok ? r.json() : null).catch(() => null).then(d => {
+        if (rmVoice.file !== file) return;
+        rmVoice.loading = null;
+        rmVoice.lines = d && Array.isArray(d.lines) ? d.lines : [];
+        if (rmVoice.lines.length && rmState.part && rmState.part.file === file) rmFillExtraActions(rmState.part);
+      });
+    }
+    // The chapter's sentences of one audiobook, from its first: a chapter is read by one, but a
+    // sentence of the next volume at its end plays no more than its own
+    function rmVoiceRun() {
+      const lines = rmVoice.lines || [];
+      const file = lines.length ? lines[0].voice.file : '';
+      return { file, lines: lines.filter(l => l.voice.file === file) };
+    }
+    function rmVoiceButton(part) {
+      if (!part || rmVoice.file !== part.file || !rmVoice.lines || !rmVoice.lines.length || typeof audioIcon !== 'function') return '';
+      const run = rmVoiceRun();
+      const rows = [...new Set(run.lines.flatMap(l => l.voice.rows))];
+      const label = esc(t('player_book'));
+      return `<button type="button" class="sq-btn audio-play rm-topbar-play rm-voice-play" data-audio-media="audio" data-audio-file="${esc(encodeURIComponent(run.file))}" data-audio-row="${rows[0]}" data-audio-book="${rows.join(',')}" data-continuous="0" aria-label="${label}" title="${label}">${audioIcon('play')}</button>`;
+    }
+    // Where each sentence stands in the chapter's text, as anchors count it: found in order, each
+    // after the last, a sentence the page words otherwise by a piece of 8 characters, else left out
+    function rmVoiceOffsets() {
+      if (rmVoice.offsets) return rmVoice.offsets;
+      const all = rmPartPlainText();
+      const strip = s => (s || '').replace(/[\s　​]+/g, '');
+      let from = 0;
+      rmVoice.offsets = (rmVoice.lines || []).map(l => {
+        const needle = strip(l.text);
+        let at = needle.length >= 2 ? all.indexOf(needle, from) : -1;
+        for (let i = 0; at < 0 && i + 8 <= needle.length; i += 4) {
+          const k = all.indexOf(needle.slice(i, i + 8), from);
+          if (k >= 0 && k - from < 4000) at = Math.max(from, k - i);
+        }
+        if (at < 0) return null;
+        from = at + needle.length;
+        return { at, len: needle.length, all };
+      });
+      return rmVoice.offsets;
+    }
+    // The first sentence on the screen: the one the place on the screen is in, else the next
+    function rmVoiceFirstOnScreen() {
+      const offsets = rmVoiceOffsets();
+      const here = (rmReadAnchor() || {}).char_offset || 0;
+      const run = new Set(rmVoiceRun().lines);
+      let pick = -1;
+      offsets.forEach((o, i) => {
+        if (!o || !run.has(rmVoice.lines[i])) return;
+        if (o.at <= here && o.at + o.len > here) pick = i;
+        else if (pick < 0 && o.at >= here) pick = i;
+      });
+      return pick < 0 ? null : rmVoice.lines[pick].voice.rows[0];
+    }
+    // A sentence's text on the page as a range: in a paged chapter only on the section shown
+    function rmVoiceRange(o) {
+      const root = document.getElementById('rm-epub-root');
+      if (!root || !o) return null;
+      const paged = rmState.layout === 'paginated';
+      const base = paged ? (rmState.secCharStarts[rmState.secIndex] || 0) : 0;
+      if (paged && rmState.secCharLens && (o.at < base || o.at >= base + (rmState.secCharLens[rmState.secIndex] || 0))) return null;
+      const loc = rmLocateAnchorOffset(root, Math.max(0, o.at - base), o.all.slice(o.at, o.at + 24));
+      if (!loc) return null;
+      const { nodes } = rmCollectAnchorNodes(root);
+      let k = nodes.findIndex(n => n.node === loc.node);
+      if (k < 0) return null;
+      const range = document.createRange();
+      range.setStart(loc.node, loc.rawIdx);
+      let left = o.len, idx = loc.rawIdx;
+      for (; k < nodes.length && left > 0; k++, idx = 0) {
+        const s = nodes[k].text;
+        for (; idx < s.length && left > 0; idx++) {
+          if (RM_ANCHOR_WS_RE.test(s[idx])) continue;
+          if (--left === 0) range.setEnd(nodes[k].node, idx + 1);
+        }
+      }
+      return left > 0 ? null : range;
+    }
+    function rmVoiceUnmark() {
+      if (typeof CSS !== 'undefined' && CSS.highlights) CSS.highlights.delete('rm-voice-line');
+    }
+    globalThis.rmVoiceUnmark = rmVoiceUnmark;
+    // The audiobook sentence playing: its book sentence lit, and brought on the screen while the
+    // player follows (the page turned in paged view, as a jump to a sentence does)
+    function rmVoiceFollowRow(rowid, shouldFollow) {
+      const i = (rmVoice.lines || []).findIndex(l => l.voice.rows.includes(Number(rowid)));
+      const o = i < 0 ? null : rmVoiceOffsets()[i];
+      if (!o) { rmVoiceUnmark(); return null; }
+      let range = rmVoiceRange(o);
+      const sc = rmScrollerEl();
+      const vr = sc && sc.getBoundingClientRect();
+      const shown = r => {
+        const box = r && r.getBoundingClientRect();
+        return !!box && !!vr && rmRectInViewport(box, vr, rmState.dir === 'vertical', rmState.layout === 'paginated', rmState.layout === 'paginated' || rmState.dir === 'vertical' ? 2 : rmAnchorTopPad());
+      };
+      if (shouldFollow && !shown(range)) {
+        rmRestoreAnchor({ ...rmAnchorAtOffset(o.at, o.all), center: true });
+        range = rmVoiceRange(o);
+      }
+      if (!range || typeof CSS === 'undefined' || !CSS.highlights || typeof Highlight === 'undefined') { rmVoiceUnmark(); return null; }
+      CSS.highlights.set('rm-voice-line', new Highlight(range));
+      return null;
     }
     // The first line on the screen with its own ▶, where the top ▶ starts while the player is elsewhere
     function rmFirstPlayableOnScreen() {
+      if (rmState.part && rmState.part.media === 'epub') return rmVoiceFirstOnScreen();
       const sc = rmScrollerEl(), root = document.getElementById('rm-epub-root');
       if (!sc || !root) return null;
       const vr = sc.getBoundingClientRect(), vertical = rmState.dir === 'vertical', paginated = rmState.layout === 'paginated';
@@ -1494,6 +1613,12 @@
     // whole book's turning to its next chapter is no such change (rmState.audioTurning).
     function rmAudioPartWillChange(nextItem) {
       const part = rmState.part;
+      if (part && part.media === 'epub' && nextItem && nextItem.file !== part.file && typeof pagePlayer !== 'undefined' && pagePlayer
+        && pagePlayer.state !== 'closed' && pagePlayer.fromTop && rmVoice.lines?.length && pagePlayer.file?.file === rmVoiceRun().file) {
+        pagePlayer.close();
+        rmVoiceUnmark();
+        return;
+      }
       if (rmState.audioTurning || !part || part.media !== 'audio' || !nextItem || nextItem.file === part.file) return;
       if (rmAudioPlayingBook(part)) pagePlayer.close();
     }
@@ -1537,6 +1662,7 @@
     function rmAudioFollowRow(rowid, shouldFollow, setScrollGuard) {
       const dlg = document.getElementById('reading-mode');
       if (!dlg || dlg.hidden) return null;
+      if (rmState.part && rmState.part.media === 'epub') return rmVoiceFollowRow(rowid, shouldFollow);
       const line = dlg.querySelector(`.audiobook-line[data-rowid="${CSS.escape(String(rowid))}"]`);
       const prev = rmAudioLastLine;
       const sc = rmScrollerEl();

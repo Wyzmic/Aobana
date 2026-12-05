@@ -237,15 +237,12 @@
         rmRenderToc();
       }
     }
-    function rmTocBuildTree(files, queryFolded) {
+    function rmTocBuildTree(files, words) {
       const root = { name: '', folders: new Map(), items: [], count: 0, hasActive: false };
       files.forEach((it, i) => {
         const parts = Array.isArray(it.folder_parts) ? it.folder_parts : [];
         const title = it.title || it.file;
-        if (queryFolded) {
-          const hay = foldTitleFilter([...parts, title].join(' '));
-          if (!hay.includes(queryFolded)) return;
-        }
+        if (words.length && !titleFilterMatch(words, ...parts.flatMap(nameFilterTexts), ...nameFilterTexts(title))) return;
         let node = root;
         const active = i === rmState.partIndex;
         if (active) node.hasActive = true;
@@ -269,21 +266,21 @@
       for (const child of node.folders.values()) {
         const open = expandAll || child.hasActive;
         out.push(`<details class="rm-toc-folder" style="--rm-toc-depth:${depth}"${open ? ' open' : ''}>
-          <summary><span class="rm-toc-arrow" aria-hidden="true">▸</span><span class="rm-toc-folder-name">${esc(child.name)}</span><span class="rm-toc-folder-n">${esc(fmt(child.count))}</span></summary>
+          <summary><span class="rm-toc-arrow" aria-hidden="true">▸</span><span class="rm-toc-folder-name">${nameHtml(child.name)}</span><span class="rm-toc-folder-n">${esc(fmt(child.count))}</span></summary>
           <div class="rm-toc-folder-body">${rmTocRenderTree(child, expandAll, depth + 1)}</div>
         </details>`);
       }
       for (const { i, title, active } of node.items) {
-        out.push(`<button type="button" class="rm-toc-item ${active ? 'active' : ''}" data-idx="${i}" onclick="rmJumpToc(${i})"><span>${esc(title)}</span></button>`);
+        out.push(`<button type="button" class="rm-toc-item ${active ? 'active' : ''}" data-idx="${i}" onclick="rmJumpToc(${i})"><span>${nameHtml(title)}</span></button>`);
       }
       return out.join('');
     }
     function rmTocFilesHtml() {
       const hasTree = rmState.files.some(it => Array.isArray(it.folder_parts) && it.folder_parts.length > 0);
-      const q = rmTocQuery.trim() ? foldTitleFilter(rmTocQuery.trim()) : '';
+      const words = titleFilterWords(rmTocQuery);
       if (hasTree) {
-        const tree = rmTocBuildTree(rmState.files, q);
-        return tree.count ? rmTocRenderTree(tree, !!q, 0) : `<div class="rm-toc-empty">${esc(t('rm_toc_no_match'))}</div>`;
+        const tree = rmTocBuildTree(rmState.files, words);
+        return tree.count ? rmTocRenderTree(tree, !!words.length, 0) : `<div class="rm-toc-empty">${esc(t('rm_toc_no_match'))}</div>`;
       }
       const head = rmTocCommonHead(rmState.files.map(it => it.title || it.file));
       const label = s => (head && s.startsWith(head) && s.length > head.length ? s.slice(head.length) : s);
@@ -291,7 +288,7 @@
       const out = [];
       rmState.files.forEach((it, i) => {
         const shown = label(it.title || it.file);
-        if (q && !foldTitleFilter(shown + ' ' + (it.book_folder || '')).includes(q)) return;
+        if (words.length && !titleFilterMatch(words, ...nameFilterTexts(shown), it.book_folder)) return;
         const g = it.subtitle_group || (it.book_folder && { kind: 'book', label: it.book_folder });
         if (g && g.kind !== 'other') {
           const gName = g.kind === 'season' ? t('group_season', { n: g.order })
@@ -302,7 +299,7 @@
             out.push(`<div class="rm-toc-group">${esc(gName)}</div>`);
           }
         }
-        out.push(`<button type="button" class="rm-toc-item ${i === rmState.partIndex ? 'active' : ''}" data-idx="${i}" onclick="rmJumpToc(${i})"><span>${esc(shown)}</span></button>`);
+        out.push(`<button type="button" class="rm-toc-item ${i === rmState.partIndex ? 'active' : ''}" data-idx="${i}" onclick="rmJumpToc(${i})"><span>${nameHtml(shown)}</span></button>`);
       });
       return out.length ? out.join('') : `<div class="rm-toc-empty">${esc(t('rm_toc_no_match'))}</div>`;
     }
@@ -418,14 +415,14 @@
       }
     }
 
-    // Quit from 表示設定: the panel closes and the place is saved first, so the next start opens
-    // Reading mode as a reader would, without the panel; the page then says Aobana has quit, as the
-    // top bar's quit does (app.js quitAobana fromReader).
-    async function rmQuitFromReader(e) {
+    // Quit from 表示設定's menu, the top bar's two choices: the panel closes and the place is saved
+    // first, so the next start opens Reading mode as a reader would, without the panel. Quit shows
+    // the page saying Aobana has quit; keep tabs leaves this tab on the reader (app.js quitAobana).
+    async function rmQuitFromReader(e, keep) {
       rmToggleSettings(false);
       if (typeof rmSaveProgressNow === 'function') rmSaveProgressNow(true);
       if (typeof rmFlushLivePrefs === 'function') rmFlushLivePrefs(true);
-      await quitAobana(e, true, true);
+      await quitAobana(e, !!keep, true);
     }
 
     function rmToggleSettings(force) {
@@ -488,7 +485,14 @@
         <div class="rm-drawer-head">
           <span>${esc(t('rm_settings'))}</span>
           <span class="rm-drawer-head-btns">
-            <button type="button" class="sq-btn rm-quit-btn" onclick="rmQuitFromReader(event)" aria-label="${esc(t('rm_quit_here'))}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/></svg></button>
+            <div class="dd quit-dd rm-quit-dd">
+              <button type="button" class="sq-btn dd-btn rm-quit-btn" onclick="toggleQuitMenu(event)" aria-haspopup="menu" aria-expanded="false" title="${esc(t('quit_app'))}" aria-label="${esc(t('quit_app'))}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/></svg></button>
+              <div class="dd-menu" role="menu">
+                <button type="button" class="dd-item quit-item" role="menuitem" onclick="rmQuitFromReader(event, false)"><svg class="dd-ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/></svg><span>${esc(t('quit_app'))}</span></button>
+                <button type="button" class="dd-item quit-item" role="menuitem" onclick="rmQuitFromReader(event, true)"><svg class="dd-ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M10 9v6M14 9v6"/></svg><span>${esc(t('quit_keep_tabs'))}</span></button>
+                <div class="quit-note" role="status" hidden></div>
+              </div>
+            </div>
             <button type="button" class="sq-btn" onclick="rmToggleSettings(false)" aria-label="${esc(t('close'))}">✕</button>
           </span>
         </div>
@@ -625,7 +629,9 @@
               <input type="range" min="25" max="100" step="5" value="${p.image_scale || 80}" oninput="rmLiveRangePref('image_scale', Number(this.value), this.nextElementSibling, this.value + '%')" onchange="rmUpdatePrefs({image_scale:Number(this.value)}, {rebuildSettings:false, endDrag:true})">
               <span class="rm-range-val">${p.image_scale || 80}%</span>
             </div>
-          </div>` : ''}` : ''}
+          </div>` : ''}
+          ${rmState.media === 'epub' && layoutVal === 'paginated' ? rmPageImageHtml(p, v => `rmUpdatePrefs({page_image:'${v}'})`,
+            `oninput="rmLiveRangePref('page_image_scale', Number(this.value), this.nextElementSibling, this.value + '%')" onchange="rmUpdatePrefs({page_image_scale:Number(this.value)}, {rebuildSettings:false, endDrag:true})"`) : ''}` : ''}
           ${isSubs && !(rmState.part && rmState.part.source === 'db') ? `
           <div class="rm-set-row-inline">
             <span class="rm-set-label">${esc(t('rm_sub_timestamps'))}</span>
@@ -995,6 +1001,13 @@
     const rmSearchFolder = () => rmState.media === 'custom' ? String(rmState.folder || '').split('/')[0] : rmState.folder;
     // A row's part: its file, or an audiobook's chapter (the book, a backslash, its number)
     const rmSearchFile = r => rmState.media === 'audio' ? r.file + String.fromCharCode(92) + (r.chapter_no || 0) : r.file;
+    // The work's own count, from its title's count: a scoped search the server answers from the whole
+    // library's search of the same words gives that library's total as global_total
+    function rmSearchTotal(data, folder) {
+      const counts = data && data.folder_counts;
+      const n = counts && Object.prototype.hasOwnProperty.call(counts, folder) ? counts[folder] : null;
+      return typeof n === 'number' ? n : -1;
+    }
     function rmSearchText(r) {
       const doc = new DOMParser().parseFromString(r.display_line || r.line || '', 'text/html');
       doc.querySelectorAll('rt, rp').forEach(n => n.remove());
@@ -1136,7 +1149,7 @@
       const files = new Set(rmState.files.map(f => f.file));
       const got = results.filter(r => files.has(rmSearchFile(r)));
       // The whole top folder came back for a Custom folder inside it: the list counts its own rows
-      if (s.total === null) s.total = got.length === results.length && typeof data.global_total === 'number' ? data.global_total : -1;
+      if (s.total === null) s.total = got.length === results.length ? rmSearchTotal(data, rmSearchFolder()) : -1;
       const from = s.rows.length;
       s.rows.push(...got);
       s.offset += results.length;

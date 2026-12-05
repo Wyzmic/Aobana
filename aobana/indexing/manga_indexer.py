@@ -463,10 +463,13 @@ def run_manga_indexer(force=False, outdated=False, allow_removal=False, rebuild=
         mokuro_paths = []
         roots_by_path = {}
         from aobana.utils import media_walk_roots
-        for source_root, dirpath, kept, _ in media_walk_roots(roots, "manga"):
+        from aobana.utils import report_unnamed
+        unnamed = []
+        for source_root, dirpath, kept, _ in media_walk_roots(roots, "manga", unnamed=unnamed):
             control.check_stop()
             mokuro_paths.extend(os.path.join(dirpath, fname) for fname in kept)
             roots_by_path.update({os.path.join(dirpath, fname): source_root for fname in kept})
+        report_unnamed(unnamed, roots)
         say(f"Found {len(mokuro_paths)} .mokuro file(s) in {MANGA_ROOT_DIR}.")
         emit("total", f"TOTAL {len(mokuro_paths)}", quiet=True, total=len(mokuro_paths))
 

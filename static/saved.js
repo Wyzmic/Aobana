@@ -16,9 +16,32 @@
       setTitle(t('tab_saved'));
       // The cards reuse the search tab's containers (toggleContext, the keyboard navigation), moved here
       document.querySelector('[data-saved-pane="favorites"]').append(document.getElementById('empty-state'), document.getElementById('results'));
-      const hash = decodeURIComponent(location.hash.slice(1)).replace(/^saved-/, '');
       const kept = store.get('aobana_saved_tab');
-      openSavedPane(savedPaneKnown(hash) ? hash : savedPaneKnown(kept) ? kept : 'favorites', false);
+      openKeptSubTab('saved', kept, 'favorites', savedPaneKnown(kept));
+      const hash = decodeURIComponent(location.hash.slice(1)).replace(/^saved-/, '');
+      return openSavedPane(savedPaneKnown(hash) ? hash : 'favorites', false);
+    }
+
+    // The tab tapped while open (app.js): the open pane's list as it now stands, asked for before it is
+    // drawn, so nothing blinks. Left as it is while a note is written or asked about, 選択 is on or an
+    // Undo waits
+    async function refreshSavedPane() {
+      const pane = savedPaneOpen;
+      if (savedNoteEditing || savedNoteAsking || favPicking || Object.keys(savedUndoBatch).length) return;
+      if (pane === 'favorites') {
+        savedSentences = loadSavedSentences();
+        unstarredAt.clear();
+        savedFavoritesReady = false;
+        return openSavedPane(pane, false);
+      }
+      let data = null;
+      // A failed answer leaves the list as it stands: its body read as data emptied it
+      try { data = await fetch(pane === 'reading' ? '/api/reading/state?titles=1' : '/api/reading/notes').then(okJson); }
+      catch (e) { return; }
+      if (savedPaneOpen !== pane || savedNoteEditing || savedNoteAsking || favPicking) return;
+      if (pane === 'reading') savedWorks = (data && data.works) || {};
+      else savedNotes = (data && data.works) || {};
+      return openSavedPane(pane, false);
     }
 
     window.addEventListener('hashchange', () => {
@@ -33,7 +56,7 @@
     // next opening
     function relocateFavorites(tries = 0) {
       savedFavoritesReady = true;
-      relocateSaved().then(ok => ok !== false, () => false).then(answered => {
+      return relocateSaved().then(ok => ok !== false, () => false).then(answered => {
         // After the first relocation, which draws the list again
         if (!tries && savedPaneOpen === 'favorites') restoreSearchReturn();
         if (answered) return;
@@ -48,6 +71,8 @@
       if (!savedPaneKnown(pane)) pane = 'favorites';
       // Undo lives only while 続きから読む stays open
       if (pane !== 'reading') savedUndoDrop();
+      // Select mode is one pane's: another pane ends it, its ticks with it
+      if (favPicking && pane !== savedPaneOpen) savedSelToggle(false);
       savedPaneOpen = pane;
       store.set('aobana_saved_tab', pane);
       const bar = document.getElementById('saved-tabs');
@@ -64,12 +89,13 @@
       document.querySelectorAll('[data-saved-pane]').forEach(p => { p.hidden = p.dataset.savedPane !== pane; });
       if (setHash) history.replaceState(history.state, '', location.pathname + location.search + '#saved-' + pane);
       updateSavedMeta();
+      // Settled once the pane is drawn with what its first answers bring (app.js#settleTabPanel)
       if (pane === 'favorites') {
         showSavedSentences();
-        favLoadTitleKeys().then(learned => { if (learned && savedPaneOpen === 'favorites') showSavedSentences(); });
-        if (!savedFavoritesReady) relocateFavorites();
-      } else if (pane === 'reading') renderSavedReading();
-      else renderSavedNotes();
+        const keys = favLoadTitleKeys().then(learned => { if (learned && savedPaneOpen === 'favorites') showSavedSentences(); });
+        return Promise.allSettled([keys, savedFavoritesReady ? null : relocateFavorites()]);
+      }
+      return pane === 'reading' ? renderSavedReading() : renderSavedNotes();
     }
 
     // お気に入り's toolbar while it has a sentence: its order, and Export (exports.js) for the whole
@@ -80,15 +106,9 @@
       const order = favOrder();
       const works = savedSentences.length ? favWorks() : [];
       const work = favWorkChosen();
-      // The tick row: how many are ticked, all or none, Export for them, and 完了
-      const picked = favOrdered().filter(s => favPicked.has(s.id)).length;
-      const pickRow = favPicking
-        ? `<span class="saved-picked" role="status">${esc(t('fav_picked', { n: fmt(picked) }))}</span>
-           <button type="button" class="btn" onclick="favPickAll(${picked ? 'false' : 'true'})">${esc(t(picked ? 'fav_pick_none' : 'fav_pick_all'))}</button>
-           <button type="button" class="btn primary" ${picked ? '' : 'disabled'} onclick="exportOpen('favorites')">${esc(t('export_open'))}</button>
-           <button type="button" class="btn" onclick="favPickToggle(false)">${esc(t('fav_pick_done'))}</button>`
-        : `<button type="button" class="btn" onclick="favPickToggle(true)">${esc(t('fav_pick'))}</button>
-           <button type="button" class="btn" onclick="exportOpen('favorites')">${esc(t('export_open'))}</button>`;
+      // 選択 turns Select mode on (完了 while it is on, its bar at the foot: savedSelBar); Export
+      // here is the whole list's, gone while the bar has its own
+      const pickRow = `${savedSelButtonHTML()}${favPicking ? '' : `<button type="button" class="btn" onclick="exportOpen('favorites')">${esc(t('export_open'))}</button>`}`;
       // The work menu's lines with their counts are part of what the bar is drawn from, so a ★
       // removed or put back here redraws the counts
       const workOptions = works.length > 1 ? [{ value: '', label: t('fav_work_all', { n: fmt(savedSentences.length) }) },
@@ -108,6 +128,7 @@
           title: t('fav_work_title'), left: true, onChange: savedSetFavWork });
       }
       bar.hidden = !html;
+      savedSelBar();
     }
 
     // 新しい順 is the list as saved, 古い順 the other way. 作品順 goes work by work in Media's title
@@ -133,12 +154,146 @@
     }
 
     // One work at a time, or all: the list shows that work's sentences, and Export takes what the
-    // list shows. 選択 puts a tick on each card; a press anywhere on a card ticks it, and Export then
-    // takes the ticked sentences only. Another work, or 完了, takes the ticks away.
+    // list shows. 選択 turns Select mode on in お気に入り or in 読書メモ: each item gets a checkbox,
+    // a press anywhere on it ticks it, and the bar at the foot counts the ticks, with Export for them
+    // and a clear. Another work takes the favorites' ticks away; 完了, another pane, or leaving the
+    // tab ends Select mode.
     const FAV_WORK_KEY = 'aobana_saved_work';
     const favWorkKey = s => `${s.media_type || 'subs'}|${favWork(s)}`;
     let favPicking = false;
     const favPicked = new Set();
+    const notePicked = new Set();
+    const savedNoteKey = (g, n) => JSON.stringify([g.wkey, n.id]);
+
+    function savedSelButtonHTML() {
+      return `<button type="button" class="btn saved-sel-btn" aria-pressed="${favPicking}" onclick="savedSelToggle()">${esc(t(favPicking ? 'fav_pick_done' : 'fav_pick'))}</button>`;
+    }
+
+    // The ticked favorites in the pane's order, and the ticked notes by work as the pane lists them
+    const savedPickedFavs = () => favOrdered().filter(s => favPicked.has(s.id));
+    function savedPickedNoteGroups() {
+      const groups = (document.querySelector('[data-saved-pane="notes"]') || {})._groups || [];
+      return groups.map(g => ({ g, list: g.notes.filter(n => notePicked.has(savedNoteKey(g, n))) })).filter(r => r.list.length);
+    }
+
+    // An item's checkbox: a real one, named by the item's own words, without furigana
+    function savedSelBoxHTML(attr, key, on, label) {
+      const name = String(label || '').replace(/\s+/g, ' ').trim();
+      return `<input type="checkbox" class="sel-box" ${attr}="${esc(key)}"${on ? ' checked' : ''} aria-label="${esc(name.length > 80 ? name.slice(0, 80) + '…' : name)}">`;
+    }
+    function favSelBoxHTML(id, on) {
+      const s = savedSentences.find(x => x.id === id);
+      return savedSelBoxHTML('data-sel-fav', id, on, s ? exportPlainLine(s.display_line || s.line) : id);
+    }
+
+    function savedSelToggle(on = !favPicking) {
+      favPicking = !!on;
+      favPicked.clear();
+      notePicked.clear();
+      document.getElementById('results')?.classList.toggle('fav-picking', favPicking);
+      document.querySelectorAll('#results .card').forEach(favPickSyncCard);
+      savedSyncExportBar();
+      if (savedPaneOpen === 'notes' && savedNotes) renderSavedNotes();
+      savedSelBar();
+    }
+
+    // Every item the open pane lists, ticked
+    function savedSelAll() {
+      if (savedPaneOpen === 'favorites') favOrdered().forEach(s => favPicked.add(s.id));
+      else if (savedPaneOpen === 'notes') {
+        ((document.querySelector('[data-saved-pane="notes"]') || {})._groups || [])
+          .forEach(g => savedNotesOfKind(g.notes, savedNotesKind).forEach(n => notePicked.add(savedNoteKey(g, n))));
+      }
+      savedSelSync();
+    }
+    function savedSelClear() {
+      favPicked.clear();
+      notePicked.clear();
+      savedSelSync();
+    }
+
+    // A favorite keeps when, in ms, a note in s (the notes' own times); the mark says the day, the
+    // year too for another year's
+    const savedDoneAt = (item, inSeconds) => {
+      const v = Number(item && item.exported_at);
+      return Number.isFinite(v) && v > 0 ? (inSeconds ? v * 1000 : v) : 0;
+    };
+    function savedDoneHTML(ms) {
+      if (!ms) return '';
+      const d = new Date(ms), md = `${d.getMonth() + 1}/${d.getDate()}`;
+      const date = d.getFullYear() === new Date().getFullYear() ? md : LANG === 'ja' ? `${d.getFullYear()}/${md}` : `${md}/${d.getFullYear()}`;
+      return `<span class="saved-done">${esc(t('export_done_mark', { date }))}</span>`;
+    }
+
+    // The items of the open pane never exported: what 「未書き出しを選択」 ticks
+    function savedSelNewKeys() {
+      if (savedPaneOpen === 'favorites') return favOrdered().filter(s => !savedDoneAt(s)).map(s => s.id);
+      if (savedPaneOpen !== 'notes') return [];
+      return ((document.querySelector('[data-saved-pane="notes"]') || {})._groups || [])
+        .flatMap(g => savedNotesOfKind(g.notes, savedNotesKind).filter(n => !savedDoneAt(n, true)).map(n => savedNoteKey(g, n)));
+    }
+    // Ticks those alone, so Export sends only what no export has written yet
+    function savedSelNew() {
+      favPicked.clear();
+      notePicked.clear();
+      savedSelNewKeys().forEach(k => (savedPaneOpen === 'favorites' ? favPicked : notePicked).add(k));
+      savedSelSync();
+    }
+
+    // Each checkbox drawn to its tick, and the bar's count
+    function savedSelSync() {
+      document.querySelectorAll('#results .card').forEach(favPickSyncCard);
+      document.querySelectorAll('[data-saved-pane="notes"] .sel-box[data-sel-note]').forEach(box => {
+        box.checked = notePicked.has(box.dataset.selNote);
+        box.closest('.rm-note-item')?.classList.toggle('sel-picked', box.checked);
+      });
+      savedSelBar();
+    }
+
+    // How many the open pane has ticked
+    const savedSelCount = () => savedPaneOpen === 'favorites' ? savedPickedFavs().length
+      : savedPickedNoteGroups().reduce((a, r) => a + r.list.length, 0);
+    // Export of the ticks, to the open pane's own folder
+    function savedSelExport() {
+      if (!savedSelCount()) return;
+      if (savedPaneOpen === 'favorites') exportOpen('favorites');
+      else exportOpen('notes', 'picked');
+    }
+
+    // The bar at the foot while Select mode is on in お気に入り or 読書メモ: how many are ticked (read
+    // out as it changes), すべて選択 for the open pane, a clear, Export and 完了
+    function savedSelBar() {
+      let bar = document.getElementById('saved-sel-bar');
+      if (!(favPicking && TAB === 'saved' && (savedPaneOpen === 'favorites' || savedPaneOpen === 'notes'))) {
+        bar?.remove();
+        return;
+      }
+      if (!bar) {
+        bar = document.createElement('div');
+        bar.id = 'saved-sel-bar';
+        bar.className = 'saved-sel-bar';
+        bar.setAttribute('role', 'region');
+        bar.setAttribute('aria-label', t('sel_bar'));
+        bar.innerHTML = `<span class="saved-sel-count" aria-live="polite"></span>
+          <div class="saved-sel-btns">
+            <button type="button" class="btn" onclick="savedSelAll()">${esc(t('fav_pick_all'))}</button>
+            <button type="button" class="btn" data-sel="new" onclick="savedSelNew()">${esc(t('fav_pick_new'))}</button>
+            <button type="button" class="btn" data-sel="clear" onclick="savedSelClear()">${esc(t('fav_pick_none'))}</button>
+            <button type="button" class="btn primary" data-sel="export" onclick="savedSelExport()">${esc(t('export_open'))}</button>
+            <button type="button" class="btn" onclick="savedSelToggle(false)">${esc(t('fav_pick_done'))}</button>
+          </div>`;
+        document.getElementById('task-stack').insertBefore(bar, document.getElementById('coverage-notice'));
+      }
+      const n = savedSelCount();
+      const text = t('fav_picked', { n: fmt(n) });
+      const count = bar.querySelector('.saved-sel-count');
+      if (count.textContent !== text) count.textContent = text;
+      bar.querySelector('[data-sel="clear"]').disabled = !n;
+      bar.querySelector('[data-sel="new"]').disabled = !savedSelNewKeys().length;
+      bar.querySelector('[data-sel="export"]').disabled = !n;
+    }
+    // A page kept by the browser for Back comes back out of Select mode, as a tab left
+    window.addEventListener('pagehide', () => { if (favPicking) savedSelToggle(false); });
 
     // The works the favorites come from, in 作品順's order where it is known, with their counts
     function favWorks() {
@@ -178,52 +333,56 @@
       return favPicking ? list.filter(s => favPicked.has(s.id)) : list;
     }
 
-    function favPickToggle(on = !favPicking) {
-      favPicking = !!on;
-      favPicked.clear();
-      document.getElementById('results')?.classList.toggle('fav-picking', favPicking);
-      document.querySelectorAll('#results .card').forEach(favPickSyncCard);
-      savedSyncExportBar();
-    }
-    function favPickAll(on) {
-      if (on) favOrdered().forEach(s => favPicked.add(s.id));
-      else favPicked.clear();
-      document.querySelectorAll('#results .card').forEach(favPickSyncCard);
-      savedSyncExportBar();
-    }
-    // A card in tick mode is one checkbox: role, state and a place in the Tab order
+    // A card in Select mode carries its checkbox, ticked or not; out of it, none
     function favPickSyncCard(card) {
       const id = card.id.replace(/^card-/, '');
       const on = favPicking && favPicked.has(id);
       card.classList.toggle('fav-picked', on);
-      if (favPicking) {
-        card.setAttribute('role', 'checkbox');
-        card.setAttribute('aria-checked', String(on));
-        card.tabIndex = 0;
-      } else {
-        card.removeAttribute('role');
-        card.removeAttribute('aria-checked');
-        card.removeAttribute('tabindex');
+      let box = card.querySelector(':scope > .sel-box');
+      if (favPicking && !box) {
+        card.insertAdjacentHTML('afterbegin', favSelBoxHTML(id, on));
+        box = card.querySelector(':scope > .sel-box');
+      } else if (!favPicking && box) {
+        box.remove();
+        box = null;
       }
+      if (box) box.checked = on;
     }
-    // In tick mode a press anywhere on a card ticks it, before any button inside it acts
+    // The item a press in Select mode ticks: a favorite's card, or a note in 読書メモ
+    function savedSelItem(target) {
+      if (!favPicking || TAB !== 'saved') return null;
+      if (savedPaneOpen === 'favorites') return target.closest?.('#results .card') || null;
+      if (savedPaneOpen === 'notes') return target.closest?.('[data-saved-pane="notes"] .rm-note-item') || null;
+      return null;
+    }
+    function savedSelFlip(item, on) {
+      const box = item.querySelector('.sel-box');
+      if (!box) return;
+      const key = box.dataset.selFav ?? box.dataset.selNote;
+      const set = box.dataset.selFav != null ? favPicked : notePicked;
+      on = on ?? !set.has(key);
+      if (on) set.add(key); else set.delete(key);
+      box.checked = on;
+      item.classList.toggle(box.dataset.selFav != null ? 'fav-picked' : 'sel-picked', on);
+      savedSelBar();
+    }
+    // In Select mode a press anywhere on an item ticks it, before any button inside it acts; the
+    // checkbox itself ticks as a checkbox does, by a press or by Space, and says so (change)
     function favPickEvent(e) {
-      if (!favPicking || TAB !== 'saved' || savedPaneOpen !== 'favorites') return;
-      const card = e.target.closest?.('#results .card');
-      if (!card) return;
-      if (e.type === 'keydown' && !(e.key === ' ' || e.key === 'Enter')) return;
-      if (e.type === 'keydown' && e.target !== card) return;
+      const item = savedSelItem(e.target);
+      if (!item || e.target.closest?.('.sel-box')) return;
       e.preventDefault();
       e.stopPropagation();
-      const id = card.id.replace(/^card-/, '');
-      if (favPicked.has(id)) favPicked.delete(id); else favPicked.add(id);
-      favPickSyncCard(card);
-      savedSyncExportBar();
+      savedSelFlip(item);
     }
     document.addEventListener('click', favPickEvent, true);
-    document.addEventListener('keydown', favPickEvent, true);
-    // A tap that ticks a card is no lookup. Yomitan reads a tap as the finger lifts, so the point is
-    // covered from the touch on (core.js makeShield), inside the card, where the click then ticks it.
+    document.addEventListener('change', e => {
+      const box = e.target.closest?.('.sel-box');
+      const item = box && savedSelItem(box);
+      if (item) savedSelFlip(item, box.checked);
+    });
+    // A tap that ticks an item is no lookup. Yomitan reads a tap as the finger lifts, so the point is
+    // covered from the touch on (core.js makeShield), inside the item, where the click then ticks it.
     // A card is its children's containing block (content-visibility), so the cover sits by the card.
     let favPickShield = null;
     function favPickUnshield() {
@@ -234,9 +393,8 @@
     }
     window.addEventListener('pointerdown', e => {
       favPickUnshield();
-      if (!favPicking || TAB !== 'saved' || savedPaneOpen !== 'favorites') return;
       if ((e.pointerType !== 'touch' && e.pointerType !== 'pen') || !e.isPrimary) return;
-      const card = e.target.closest?.('#results .card');
+      const card = savedSelItem(e.target);
       if (!card) return;
       const r = card.getBoundingClientRect();
       const el = makeShield(e.clientX - r.left - card.clientLeft, e.clientY - r.top - card.clientTop, 64);
@@ -301,9 +459,11 @@
           </div>
         </div>`;
       }
+      // 「書き出し済み」 at the row's end, where an export wrote it
+      const done = savedDoneHTML(savedDoneAt(s));
       return s.note
-        ? `<div class="fav-note"><div class="fav-note-text">${esc(s.note)}</div><button type="button" class="btn fav-note-btn" onclick="favNoteEdit('${id}')">${esc(t('rm_notes_edit'))}</button></div>`
-        : `<div class="fav-note"><button type="button" class="btn fav-note-btn fav-note-add" onclick="favNoteEdit('${id}')">${esc(t('favnote_add'))}</button></div>`;
+        ? `<div class="fav-note"><div class="fav-note-text">${esc(s.note)}</div><button type="button" class="btn fav-note-btn" onclick="favNoteEdit('${id}')">${esc(t('rm_notes_edit'))}</button>${done}</div>`
+        : `<div class="fav-note"><button type="button" class="btn fav-note-btn fav-note-add" onclick="favNoteEdit('${id}')">${esc(t('favnote_add'))}</button>${done}</div>`;
     }
 
     function favNoteRefresh(id) {
@@ -385,7 +545,7 @@
       if (!savedWorks) {
         pane.innerHTML = `<div class="status-line" style="padding:2em;">${esc(t('loading'))}</div>`;
         try {
-          const data = await fetch('/api/reading/state?titles=1').then(r => r.json());
+          const data = await fetch('/api/reading/state?titles=1').then(okJson);
           savedWorks = (data && data.works) || {};
         } catch (e) {
           if (isCancel(e)) return;
@@ -546,12 +706,42 @@
 
     const savedNotePlace = (n, g) => savedPlace(g.media, savedShortPart(n.part_title || n.file, g.folder), n.scroll_ratio, n.page);
 
+    // A note's quote in an audiobook, or in a book its audiobook says, has a ▶: the whole
+    // sentences it stands on, as its export's audio. Asked once for the notes as loaded, the buttons
+    // put in when the answer comes. Never stored: a note keeps its words, not its audio
+    let savedNoteVoices = new Map(), savedNoteVoicesFor = null;
+    function savedNoteVoiceButton(key) {
+      const voice = savedNoteVoices.get(key);
+      return voice ? audioButton({ media_type: 'epub', voice }) : '';
+    }
+    async function savedNoteVoicesLoad(groups) {
+      if (savedNoteVoicesFor === savedNotes || typeof exportNoteCard !== 'function') return;
+      const asked = savedNotes;
+      savedNoteVoicesFor = asked;
+      const wanted = [];
+      for (const g of groups) {
+        if (!MEDIA_ON.audio || (g.media === 'epub' ? !MEDIA_ON.epub : g.media !== 'audio')) continue;
+        for (const n of g.notes) {
+          const card = exportNoteCard(n, g, false);
+          const ask = g.media === 'audio' ? card.audio : card.match;
+          if (ask) wanted.push([savedNoteKey(g, n), ask]);
+        }
+      }
+      if (!wanted.length) return;
+      const res = await apiPost('/api/export/voices', { matches: wanted.map(w => w[1]) }).catch(() => null);
+      if (asked !== savedNotes || !res || !Array.isArray(res.voices)) { if (asked === savedNotes) savedNoteVoicesFor = null; return; }
+      savedNoteVoices = new Map(wanted.map((w, i) => [w[0], res.voices[i]]).filter(v => v[1]));
+      for (const box of document.querySelectorAll('.rm-note-item-quote[data-voice-key]')) {
+        if (!box.querySelector('.audio-play')) box.insertAdjacentHTML('afterbegin', savedNoteVoiceButton(box.dataset.voiceKey));
+      }
+    }
+
     async function renderSavedNotes() {
       const pane = document.querySelector('[data-saved-pane="notes"]');
       if (!savedNotes) {
         pane.innerHTML = `<div class="status-line" style="padding:2em;">${esc(t('loading'))}</div>`;
         try {
-          const data = await fetch('/api/reading/notes').then(r => r.json());
+          const data = await fetch('/api/reading/notes').then(okJson);
           savedNotes = (data && data.works) || {};
         } catch (e) {
           if (isCancel(e)) return;
@@ -567,7 +757,9 @@
         return;
       }
       const furi = !!rmNotesState.copyFuri;
-      const bar = `<div class="saved-notes-toolbar">${rmNotesCopyRowsHtml()}<button type="button" class="btn saved-export-btn" onclick="exportOpen('notes')">${esc(t('export_open'))}</button></div>`;
+      // 選択 as in お気に入り; while it is on, the bar at the foot has Export
+      pane.classList.toggle('saved-sel', favPicking);
+      const bar = `<div class="saved-notes-toolbar">${rmNotesCopyRowsHtml()}<div class="saved-notes-toolbar-btns">${savedSelButtonHTML()}${favPicking ? '' : `<button type="button" class="btn saved-export-btn" onclick="exportOpen('notes')">${esc(t('export_open'))}</button>`}</div></div>`;
       // Two tabs, メモ and 引用, each by work: a memo shows its quote in it, 引用 lists the quotes saved alone
       const rowsOf = kind => groups.map((g, gi) => ({ g, gi, list: savedNotesOfKind(g.notes, kind) })).filter(r => r.list.length);
       const count = kind => rowsOf(kind).reduce((a, r) => a + r.list.length, 0);
@@ -580,6 +772,7 @@
         : `<div class="saved-empty">${esc(t(emptyKey))}</div>`);
       const ta = document.getElementById('saved-note-edit');
       if (ta) { rmAutoGrowTextarea(ta, false); try { ta.focus({ preventScroll: true }); } catch (e) {} }
+      savedNoteVoicesLoad(groups);
     }
 
     const SAVED_NOTE_KINDS = [['memos', 'rm_notes_kind_memos', 'saved_notes_count', 'saved_no_memos'], ['quotes', 'rm_notes_kind_quotes', 'saved_quotes_count', 'saved_no_quotes']];
@@ -591,7 +784,10 @@
       store.set('aobana_saved_notes_kind', savedNotesKind);
       savedNoteEditing = null;
       savedNoteAsking = null;
+      // The other tab's ticks go, as another work takes the favorites' ticks away: the bar counts what the tab shows
+      notePicked.clear();
       renderSavedNotes();
+      savedSelBar();
     }
 
     // One work's memos or quotes; ni is the note's place in the work's list, as savedNoteAt reads it
@@ -606,9 +802,13 @@
         const q = rmNoteShownQuote(n, furi);
         const editing = savedNoteEditing && savedNoteEditing.wkey === g.wkey && savedNoteEditing.id === n.id;
         const asking = savedNoteAsking && savedNoteAsking.wkey === g.wkey && savedNoteAsking.id === n.id;
-        return `<div class="rm-note-item${kind === 'quotes' ? ' is-quote' : ''}">
+        const key = savedNoteKey(g, n);
+        const ticked = favPicking && notePicked.has(key);
+        return `<div class="rm-note-item${kind === 'quotes' ? ' is-quote' : ''}${ticked ? ' sel-picked' : ''}">
+          ${favPicking ? savedSelBoxHTML('data-sel-note', key, ticked, [savedNotePlace(n, g), rmNoteShownQuote(n, false), n.text].filter(Boolean).join(' · ')) : ''}
           <div class="rm-note-item-head">
             <button type="button" class="rm-note-place" ${on ? '' : 'disabled'} onclick="savedJumpNote(${gi}, ${ni})">${esc(savedNotePlace(n, g))}</button>
+            ${savedDoneHTML(savedDoneAt(n, true))}
             <div class="rm-note-item-actions"${asking ? ' data-asking="1"' : ''}>
               <button type="button" class="btn" ${on ? '' : 'disabled'} onclick="savedJumpNote(${gi}, ${ni})">${esc(t('rm_notes_jump'))}</button>
               <button type="button" class="btn" onclick="savedCopyNotes(${gi}, ${ni}, true, this)">${esc(t('rm_notes_copy'))}</button>
@@ -619,7 +819,7 @@
                 : `<button type="button" class="btn" onclick="savedAskDelete(${gi}, ${ni}, this)">${esc(t('rm_notes_delete'))}</button>`}
             </div>
           </div>
-          ${q ? `<div class="rm-note-item-quote">${esc(q)}</div>` : ''}
+          ${q ? `<div class="rm-note-item-quote"${g.media === 'epub' || g.media === 'audio' ? ` data-voice-key="${esc(key)}"` : ''}>${savedNoteVoiceButton(key)}${esc(q)}</div>` : ''}
           ${editing
             ? `<textarea class="rm-notes-textarea" id="saved-note-edit" placeholder="${esc(t('rm_notes_placeholder'))}" oninput="rmAutoGrowTextarea(this)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&(event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault();savedSaveNote(${gi}, ${ni});}">${esc(n.text || '')}</textarea>
               <div class="rm-notes-comp-actions">

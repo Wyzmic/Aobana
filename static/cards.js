@@ -142,12 +142,12 @@
         const savedItemData = {...r, id: rId};
         if (!savedItemData.original_q) savedItemData.original_q = currentQ;
 
-        // お気に入り's tick mode (saved.js): the card is one checkbox, ticked or not
+        // お気に入り's Select mode (saved.js): the card carries its checkbox, ticked or not
         const picking = TAB === 'saved' && typeof favPicking !== 'undefined' && favPicking;
         const ticked = picking && favPicked.has(rId);
         html += `
-        <div class="card${ticked ? ' fav-picked' : ''}" id="card-${rId}"${picking ? ` role="checkbox" aria-checked="${ticked}" tabindex="0"` : ''}>
-          ${TAB === 'saved' ? '<span class="fav-tick" aria-hidden="true"></span>' : ''}
+        <div class="card${ticked ? ' fav-picked' : ''}" id="card-${rId}">
+          ${picking ? favSelBoxHTML(rId, ticked) : ''}
           <div class="card-meta">
             <div class="src">${audioButton(r)}${withCopy(srcWithReveal(r), audioCopyButton(r))}</div>
             <div class="chars">${knowledgeHtml(r)}${r.char_count !== undefined ? esc(t('chars', { n: r.char_count })) : ''}</div>
@@ -302,17 +302,29 @@
         const ctx = c.querySelector('.context');
         if (ctx && window.getComputedStyle(ctx).display !== 'none') open.push(i);
       });
+      // y: where the page stood, so it stands there from the first frame while the results come
+      // (app.js#searchKeptY)
       const state = { url: location.pathname + location.search, tab: TAB, count: allResults.length,
-        index: cards.indexOf(card), dy: Math.round(card.getBoundingClientRect().top), open };
+        index: cards.indexOf(card), dy: Math.round(card.getBoundingClientRect().top), y: Math.round(window.scrollY), open };
       if (auto) state.auto = 1;
       try { sessionStorage.setItem(SEARCH_RETURN, JSON.stringify(state)); } catch (e) {}
     }
     // The cards above it take their real height only once near the screen (content-visibility,
     // app.css), and nothing holds the page still (overflow-anchor: none): placed once, the card
     // drifted by tens of pixels. It is held at its height for 1.5 s, as the list changes size and
-    // each frame, until a scroll, a tap or a key (as media.js holds a line)
+    // each frame, until a scroll, a tap or a key (as media.js holds a line). Answers once the card
+    // has stood still two frames, 0.4 s at the most: the results show then, not while it moves
+    // (they moved 500 px in three frames as they showed)
     function holdCardAt(card, dy) {
-      const place = () => window.scrollBy(0, card.getBoundingClientRect().top - dy);
+      let settled, still = 0;
+      const ready = new Promise(r => { settled = r; });
+      setTimeout(() => settled(), 400);
+      // still: the frames since the card last had to move
+      const place = () => {
+        const off = card.getBoundingClientRect().top - dy;
+        if (Math.abs(off) >= 1) still = 0;
+        window.scrollBy(0, off);
+      };
       place();
       const until = performance.now() + 1500, evs = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
       let stop = false;
@@ -324,12 +336,15 @@
         if (stop || !card.isConnected || now > until) {
           sized.disconnect();
           evs.forEach(ev => window.removeEventListener(ev, halt, true));
+          settled();
           return;
         }
+        if (++still >= 3) settled();
         place();
         requestAnimationFrame(settle);
       };
       requestAnimationFrame(settle);
+      return ready;
     }
     async function restoreSearchReturn() {
       let s = null;
@@ -339,10 +354,10 @@
         if (!s || s.url !== location.pathname + location.search || s.tab !== TAB) return;
         try { sessionStorage.removeItem(SEARCH_RETURN); } catch (e) {}
         if (s.index < 0) return;
-        // Saved on leaving, not by a card: Back or Forward (the Search tab makes it a card's, app.js),
-        // never a reload
+        // Saved on leaving, not by a card: Back, Forward or a reload (the Search tab makes it a card's,
+        // app.js), never a page opened afresh
         const how = performance.getEntriesByType ? (performance.getEntriesByType('navigation')[0] || {}).type : '';
-        if (s.auto && how !== 'back_forward') return;
+        if (s.auto && how !== 'back_forward' && how !== 'reload') return;
         for (let tries = 0; allResults.length < s.count && hasMoreResults && tries < 200; tries++) {
           if (isFetchingMore) { await new Promise(r => setTimeout(r, 100)); continue; }
           await fetchMoreResults();
@@ -353,9 +368,10 @@
         // Opened before the card is placed: an open context above it moves it down
         const btns = (Array.isArray(s.open) ? s.open : []).map(i => cards[i] && cards[i].querySelector('button[onclick*="toggleContext"]'));
         await Promise.all(btns.filter(Boolean).map(btn => toggleContext(btn).catch(() => {})));
-        holdCardAt(card, s.dy);
+        await holdCardAt(card, s.dy);
       } finally {
         document.documentElement.classList.remove('search-return');
+        releaseKeptPlace();
       }
     }
     // A page the browser kept whole needs nothing, and a later reload must not jump
@@ -609,7 +625,7 @@
           if (a.u.gone) { gone.add(s.id); continue; }
           s.rowid = a.u.rowid; s.file = a.u.file;
         }
-        if (a.v && a.v.audio) savedVoices.set(s.id, a.v);
+        if (a.v && (a.v.audio || a.v.voice)) savedVoices.set(s.id, a.v);
       }
       if (!moved && !before && !savedVoices.size) return true;
       if (moved) {
@@ -620,7 +636,8 @@
       return true;
     }
 
-    // id -> {audio, time} of the saved lines that have audio now; never stored: a star keeps the sentence, not its audio
+    // id -> {audio, time} of the saved lines that have audio now, a book's line {voice}; never
+    // stored: a star keeps the sentence, not its audio
     const savedVoices = new Map();
     // In the order its menu chose (saved.js favOrdered)
     function showSavedSentences() {
@@ -669,16 +686,20 @@
     });
 
     function srcWithReveal(r) {
-      const title = r.title || r.folder || '';
+      const named = nameParts(r.title || r.folder || '');
+      const title = namePartsHtml(named);
       const mediaIcon = openInMediaIconHTML(r);
       const icon = mediaIcon && mediaIcon + openInReaderIconHTML(r);
       // An audiobook's result says when in the audio it is, a sentence the speech model wrote with ＊ before it
-      if (!icon) return `${esc(title)}${r.page ? ' · ' + pageLabel(r) : ''}${r.time ? ' · ' + ownMarkHTML(r) + esc(r.time) : ''}`;
-      if (r.time) return `${esc(title)} · <span class="reveal-glue">${ownMarkHTML(r)}${esc(r.time)}${icon}</span>`;
-      if (r.page) return `${esc(title)} · <span class="reveal-glue">${pageLabel(r)}${icon}</span>`;
-      const chars = [...title];
+      if (!icon) return `${title}${r.page ? ' · ' + pageLabel(r) : ''}${r.time ? ' · ' + ownMarkHTML(r) + esc(r.time) : ''}`;
+      if (r.time) return `${title} · <span class="reveal-glue">${ownMarkHTML(r)}${esc(r.time)}${icon}</span>`;
+      if (r.page) return `${title} · <span class="reveal-glue">${pageLabel(r)}${icon}</span>`;
+      // The icon glued to the last letter, or to the last word with its reading over it
+      const end = named.pop() || { text: '' };
+      if (end.base) return `${namePartsHtml(named)}<span class="reveal-glue">${namePartsHtml([end])}${icon}</span>`;
+      const chars = [...end.text];
       const last = chars.pop() || '';
-      return `${esc(chars.join(''))}<span class="reveal-glue">${esc(last)}${icon}</span>`;
+      return `${namePartsHtml(named)}${esc(chars.join(''))}<span class="reveal-glue">${esc(last)}${icon}</span>`;
     }
 
     const COPY_ICONS = {

@@ -52,6 +52,50 @@
     function esc(s) {
       return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
     }
+    // A name's written reading, 漢字（かな）, drawn as furigana over its word: every such piece of a name the
+    // server found, longest first by its first letter, with the reading it draws, or 0 where it stays as written
+    // A page drawn before they come (a first start on a big library) waits 1.5 s at most, then shows names as written
+    let NAME_PIECES = new Map();
+    const NAME_READY = Promise.race([new Promise(done => setTimeout(done, 1500)), fetch('/api/name-readings').then(r => r.ok ? r.json() : {}).then(d => {
+      const byFirst = new Map();
+      for (const [piece, drawn] of Object.entries((d && d.pieces) || {})) {
+        if (!byFirst.has(piece[0])) byFirst.set(piece[0], []);
+        byFirst.get(piece[0]).push([piece, drawn]);
+      }
+      for (const list of byFirst.values()) list.sort((a, b) => b[0].length - a[0].length);
+      NAME_PIECES = byFirst;
+    }).catch(() => {})]);
+    // A name as its parts: { text } as written, { base, reading } a word with its reading over it
+    function nameParts(s) {
+      const text = String(s == null ? '' : s), parts = [];
+      let at = 0;
+      for (let i = 0; i < text.length;) {
+        const hit = (NAME_PIECES.get(text[i]) || []).find(([piece]) => text.startsWith(piece, i));
+        if (!hit) { i++; continue; }
+        const [piece, drawn] = hit;
+        if (drawn) {
+          parts.push({ text: text.slice(at, i + drawn[0]) }, { base: piece.slice(drawn[0], drawn[1]), reading: drawn[2] });
+          at = i + piece.length;
+        }
+        i += piece.length;
+      }
+      parts.push({ text: text.slice(at) });
+      return parts.filter(p => p.base || p.text);
+    }
+    // The reading sits over its word, and the line grows above the word to hold it (app.css ruby.name-ruby)
+    function nameRubyHtml(baseHtml, reading) {
+      return `<ruby class="name-ruby"><span class="name-rb">${baseHtml}</span><rt>${esc(reading)}</rt></ruby>`;
+    }
+    function namePartsHtml(parts) {
+      return parts.map(p => p.base ? nameRubyHtml(esc(p.base), p.reading) : esc(p.text)).join('');
+    }
+    function nameHtml(s) { return namePartsHtml(nameParts(s)); }
+    // What a title filter finds a name by: as written, its words alone, and read
+    function nameFilterTexts(s) {
+      const parts = nameParts(s);
+      if (!parts.some(p => p.base)) return [s];
+      return [s, parts.map(p => p.base || p.text).join(''), parts.map(p => p.reading || p.text).join('')];
+    }
     function fmt(n) { return Number(n || 0).toLocaleString(LANG === 'ja' ? 'ja-JP' : 'en-US'); }
     // A count after a label: 「メモ（2）」 in Japanese (style guide J6), "Notes (2)" in English
     function countLabel(label, n) { return LANG === 'ja' ? `${label}（${fmt(n)}）` : `${label} (${fmt(n)})`; }
@@ -98,7 +142,7 @@
       + '.search-btn, .reveal-btn, .path-back, .path-crumbs, .modal-close, .menu-btn, .sidebar-more, .media-kind, summary, label[for], '
       + '.rm-topbar-title, .rm-drawer-head, .rm-set-label, .rm-range-val, .rm-footer, .rm-toc-bm-item, '
       + '.rm-bm-where, .rm-bm-name, .rm-toast, .rm-sub-ts, .rm-font-btn, .rm-font-opt, .rm-note-place, .rm-fallback-banner, '
-      + '.anki-check, .anki-deck, .known-cols label, .an-keeper-label, .audio-volume, .history-chip button, .filter-chip button, .guide-toc-list a, .quit-note'
+      + '.anki-check, .anki-deck, .known-cols label, .an-keeper-label, .audio-volume, .history-chip button, .filter-chip button, .guide-toc-list a, .quit-note, .lib-ov-row'
       + (TOUCH_ONLY ? ', .folder-link, .media-row, .filter-chip, .history-chip a, .rm-search-row, .episode-header, .rm-toc-group, .rm-toc-item' : '');
     function hideLabelText(node) {
       const parent = node.parentElement;
@@ -746,7 +790,7 @@
 
     const FAV_TEXT = new Set(['id', 'legacy_id', 'line', 'file', 'media_type', 'title', 'folder', 'original_q',
       'readings', 'base_forms', 'clean_text', 'note']);
-    const FAV_INT = new Set(['rowid', 'page', 'char_count', 'note_at']);
+    const FAV_INT = new Set(['rowid', 'page', 'char_count', 'note_at', 'exported_at']);
     const FAV_HTML = new Set(['display_line', 'context']);
     function cleanFavorite(s) {
       if (!s || typeof s !== 'object' || typeof s.line !== 'string') return null;
@@ -947,6 +991,14 @@
     async function busyAnswer(res) {
       if (!res || res.status !== 503) return false;
       try { return !!(await res.clone().json()).busy; } catch (e) { return false; }
+    }
+    // An answer's data, never an error's body read as data: a 500 drew an empty Media list and no
+    // folders. An error throws, with `busy` set when an index run holds the database
+    async function okJson(res) {
+      if (res.ok) return res.json();
+      const err = new Error('HTTP ' + res.status);
+      err.busy = await busyAnswer(res);
+      throw err;
     }
 
     let epSentinelObserver = new IntersectionObserver((entries) => {

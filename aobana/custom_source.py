@@ -67,7 +67,18 @@ class Catalog:
         self.files = {}
         documents = {}
         identities = {}
-        markdown = [(path, utils.name_key(relpath)) for path, relpath in files if relpath.lower().endswith('.md')]
+        files = list(files)
+        texts = {}
+        for path, relpath in files:
+            if relpath.lower().endswith('.md'):
+                try:
+                    with open(path, 'rb') as handle:
+                        texts[utils.name_key(relpath)] = decode_bytes(handle.read())[0]
+                except OSError:
+                    # A page it cannot open stays out: its own read names it in the run's failures
+                    continue
+        markdown = [(path, utils.name_key(relpath)) for path, relpath in files
+                    if relpath.lower().endswith('.md') and utils.name_key(relpath) in texts]
         counts = {}
         for _, key in markdown:
             counts[clean_path(key)] = counts.get(clean_path(key), 0) + 1
@@ -80,9 +91,7 @@ class Catalog:
                 normalized = key
             identities[normalized] = key
             self.files[key] = path
-            with open(path, 'rb') as handle:
-                text = decode_bytes(handle.read())[0]
-            documents[key] = (normalized, text)
+            documents[key] = (normalized, texts[key])
         directories = {posixpath.dirname(name) for name in identities}
         directories |= {name[:i] for name in list(directories) for i, c in enumerate(name) if c == '/'}
         pairs = {key: posixpath.splitext(name)[0] for key, (name, _) in documents.items()

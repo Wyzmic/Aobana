@@ -1,10 +1,12 @@
 import base64
+import bisect
 import codecs
 import concurrent.futures
 import datetime
 import html
 import os
 import re
+import sqlite3
 import subprocess
 import threading
 import urllib.parse
@@ -30,6 +32,10 @@ MAX_TEXT = 32 * 1024 * 1024
 PAGE_BYTES_PER_SECOND = 64000 / 8 * 4 / 3
 # A note's audio covers its quote, at most this many sentences of an audiobook
 NOTE_ROWS = 12
+# The lines an item's context takes before and after it, as Search's context
+CONTEXT_LINES = 3
+# The longest sentence or quote looked for in the audiobooks
+MATCH_CHARS = 2000
 NAME_CHARS = 80
 # And at most this many bytes in UTF-8: a file name holds 255 on Linux, macOS and Android, less the
 # date and time a whole list adds, a ' (999)' and '.html'. 80 Japanese characters are 240 bytes, so
@@ -181,7 +187,7 @@ def _units(text):
     return kept, len(kept.encode('utf-16-le')) // 2
 
 
-def _audiobook_note(ref):
+def _audiobook_note_rows(ref):
     from aobana.search import audiobook
     from aobana.search.engine import media_query
     note = ref.get('note')
@@ -225,7 +231,15 @@ def _audiobook_note(ref):
         end = offset + max(1, length) - 1
         last = max(i for i, start in enumerate(starts) if start <= end)
     last = min(last, first + NOTE_ROWS - 1)
-    return _audiobook_clip(conn, source['id'], rows[first][2], rows[last][3])
+    return conn, source['id'], rows, first, last
+
+
+def _audiobook_note(ref):
+    found = _audiobook_note_rows(ref)
+    if found is None:
+        return None
+    conn, source_id, rows, first, last = found
+    return _audiobook_clip(conn, source_id, rows[first][2], rows[last][3])
 
 
 def _audiobook(ref):
@@ -247,6 +261,373 @@ def _clip(ref):
         return None
 
 
+def _book_share(rowid, file):
+    _, db_epub = server.get_db()
+    if db_epub is None:
+        return None
+    source = db_epub.execute("SELECT source_id FROM chapters WHERE file = ?", (file,)).fetchone()
+    if source is None:
+        return None
+    first, last = db_epub.execute("SELECT MIN(first_rowid), MAX(last_rowid) FROM chapters WHERE source_id = ?",
+                                  (source[0],)).fetchone()
+    if first is None or last <= first:
+        return None
+    return min(1.0, max(0.0, (rowid - first) / (last - first)))
+
+
+def _match_place(place):
+    if not isinstance(place, dict) or place.get('media') != 'epub':
+        return '', None
+    try:
+        if 'note' in place:
+            found = _text_note_rows(place)
+            if found is None:
+                return '', None
+            rows, first, last = found
+            return ''.join(rows[i][1] or '' for i in range(first, last + 1)), _book_share(rows[first][0], place['note']['file'])
+        rowid, file = place.get('rowid'), place.get('file')
+        if isinstance(rowid, int) and not isinstance(rowid, bool) and isinstance(file, str):
+            return '', _book_share(rowid, file)
+    except (ValueError, OSError, IndexError, TypeError, KeyError, ZeroDivisionError, sqlite3.Error):
+        pass
+    return '', None
+
+
+def _match_found(match):
+    if not isinstance(match, dict) or not isinstance(match.get('text'), str) or len(match['text']) > MATCH_CHARS:
+        return None
+    finder = _same_finder(match)
+    if finder is None:
+        return None
+    conn, find, around, paired = finder
+    try:
+        found = find(match['text'], around)
+        if found is None:
+            return None
+        return (*found, _second_reading(conn, paired, found[0]))
+    except (ValueError, OSError, IndexError, TypeError, KeyError, sqlite3.Error):
+        return None
+
+
+def _match_clip(match):
+    from aobana.search import audiobook
+    found = _match_found(match)
+    if found is None:
+        return None
+    conn = _audiobook_conn()
+    try:
+        source_id, first, last, _ = found
+        known = audiobook.facts(conn, [first, last])
+        if first not in known or last not in known:
+            return None
+        return _audiobook_clip(conn, source_id, known[first][1], known[last][2])
+    except (ValueError, OSError, IndexError, TypeError, KeyError, sqlite3.Error):
+        return None
+
+
+# Two audiobooks paired with one book read the same part of it when their stretches of it share
+# at least this much of the shorter: two editions of one book, never two volumes or two halves
+SAME_PART = 0.5
+
+
+def _second_reading(conn, paired, source_id):
+    from aobana.search import pairing
+    from aobana.search.titles import format_audiobook_title
+    mine = next((p for p in paired or [] if p[0] == source_id), None)
+    if mine is None:
+        return ''
+
+    # The stretch as the pairs found it, without the margin book_audiobooks adds on each side
+    def stretch(p):
+        return p[1] + pairing.SPAN_MARGIN, p[2] - pairing.SPAN_MARGIN
+    lo, hi = stretch(mine)
+    for other in paired:
+        if other[3] >= mine[3]:
+            continue
+        olo, ohi = stretch(other)
+        shorter = min(hi - lo, ohi - olo)
+        if shorter > 0 and min(hi, ohi) - max(lo, olo) >= SAME_PART * shorter:
+            row = conn.execute("SELECT title, volume FROM sources WHERE id = ?", (source_id,)).fetchone()
+            if row is None or not row[0]:
+                return ''
+            return format_audiobook_title(f"{row[0]}{chr(92)}{row[1]}" if row[1] else row[0])
+    return ''
+
+
+def _same_finder(match):
+    from aobana.search import audiobook
+    if not isinstance(match, dict) or match.get('media') == 'audio':
+        return None
+    work, media = match.get('work'), match.get('media')
+    work = work if isinstance(work, str) else ''
+    media = media if isinstance(media, str) else ''
+    conn = _audiobook_conn()
+    if conn is None:
+        return None
+    around, share = _match_place(match.get('place'))
+    paired = None
+    if media == 'epub':
+        from aobana.search import pairing
+        paired = pairing.book_audiobooks(conn, server.get_db()[1], work)
+
+    def find(text, near=''):
+        return audiobook.same_sentence(conn, text, work, media, near, share, paired)
+    return conn, find, around, paired
+
+
+def _item_clip(item):
+    if not isinstance(item, dict):
+        return None, False
+    clip = _clip(item.get('audio'))
+    if clip is not None:
+        return clip, False
+    clip = _match_clip(item.get('match'))
+    return clip, clip is not None
+
+
+# The most audiobook sentences an item's own audio may span, as the plan found it and the page
+# sends it back: a note's NOTE_ROWS or a quote's audiobook.SAME_MAX_ROWS, with room for the
+# sentences a quote's run passes over (a line of punctuation alone has no letters to match)
+ITEM_SPAN_ROWS = 4 * NOTE_ROWS
+
+
+def _own_ref(own):
+    if not isinstance(own, dict) or not isinstance(own.get('media'), str):
+        return None
+    rowid = own.get('rowid')
+    rowid = rowid if isinstance(rowid, int) and not isinstance(rowid, bool) else None
+    try:
+        if own['media'] == 'audio' and 'note' in own:
+            found = _audiobook_note_rows(own)
+            if found is None:
+                return None
+            _, _, rows, first, last = found
+            return {'media': 'audio', 'rowids': [rows[first][0], rows[last][0]]}
+    except (ValueError, OSError, IndexError, TypeError, KeyError, sqlite3.Error):
+        return None
+    if rowid is None:
+        return None
+    if own['media'] == 'audio':
+        return {'media': 'audio', 'rowids': [rowid, rowid]}
+    return {'media': own['media'], 'rowid': rowid} if own['media'] in CLIPS else None
+
+
+def _item_found(item):
+    if not isinstance(item, dict):
+        return None, False, '', None
+    ref = _own_ref(item.get('audio'))
+    clip = _line_clip(ref, ITEM_SPAN_ROWS) if ref else None
+    if clip is not None:
+        return ref, False, '', clip
+    found = _match_found(item.get('match'))
+    ref = {'media': 'audio', 'rowids': [found[1], found[2]]} if found else None
+    clip = _line_clip(ref, ITEM_SPAN_ROWS) if ref else None
+    if clip is None:
+        return None, False, '', None
+    return ref, True, found[3], clip
+
+
+def _card_clip(card):
+    if isinstance(card, dict) and 'found' in card:
+        return _line_clip(card['found'], ITEM_SPAN_ROWS) if card['found'] else None
+    return _item_clip(card)[0]
+
+
+def _line_context(ref):
+    media, rowid, file = ref.get('media'), ref.get('rowid'), ref.get('file')
+    if media not in server.MEDIA_NAMES or not isinstance(rowid, int) or isinstance(rowid, bool) \
+            or not isinstance(file, str):
+        return None
+    from aobana.server.routes_reader import api_context
+    query = {'rowid': rowid, 'file': file, 'media': media, 'before': CONTEXT_LINES, 'after': CONTEXT_LINES}
+    with app.test_request_context('/api/context', query_string=query):
+        response = app.make_response(api_context())
+    data = response.get_json(silent=True) if response.status_code == 200 else None
+    lines, at = (data or {}).get('lines'), (data or {}).get('match')
+    if not isinstance(lines, list) or not isinstance(at, int) or isinstance(at, bool) or not 0 <= at < len(lines):
+        return None
+    rows = data.get('rows') if media in ('audio', 'custom') else None
+    rowids = [row['rowid'] for row in rows if isinstance(row, dict) and isinstance(row.get('rowid'), int)] \
+        if isinstance(rows, list) and len(rows) == len(lines) else []
+    return {'lines': [line if isinstance(line, str) else '' for line in lines], 'at': [at, at],
+            'audio': {'media': media, 'rowids': rowids} if rowids else None}
+
+
+def _around(rows, first, last, text=1):
+    lo, hi = max(0, first - CONTEXT_LINES), min(len(rows) - 1, last + CONTEXT_LINES)
+    return {'lines': [html.escape(rows[i][text] or '') for i in range(lo, hi + 1)], 'at': [first - lo, last - lo]}, lo, hi
+
+
+def _audiobook_note_context(ref):
+    found = _audiobook_note_rows(ref)
+    if found is None:
+        return None
+    _, _, rows, first, last = found
+    out, lo, hi = _around(rows, first, last)
+    out['audio'] = {'media': 'audio', 'rowids': [rows[i][0] for i in range(lo, hi + 1)]}
+    return out
+
+
+def _part_rows(media, file):
+    from aobana.indexing import source_ranges
+    db_subs, db_epub = server.get_db()
+    if media == 'epub' and db_epub is not None:
+        spans = db_epub.execute("SELECT first_rowid, last_rowid FROM chapters WHERE file = ?", (file,)).fetchall()
+        conn, table = db_epub, 'epubs'
+    elif media == 'subs' and db_subs is not None and source_ranges.ready(db_subs):
+        source = db_subs.execute("SELECT id FROM sources WHERE relpath = ?", (file,)).fetchone()
+        spans = db_subs.execute("SELECT first_rowid, last_rowid FROM source_ranges WHERE source_id = ? "
+                                "ORDER BY first_rowid", (source[0],)).fetchall() if source else []
+        conn, table = db_subs, 'subtitles'
+    else:
+        return None
+    rows = []
+    for first, last in spans:
+        rows.extend((row[0], row[1]) for row in conn.execute(
+            f"SELECT rowid, clean_text FROM {table} WHERE rowid BETWEEN ? AND ? AND file = ? ORDER BY rowid",
+            (first, last, file)))
+    return rows or None
+
+
+def _text_note_rows(ref, placed=False):
+    from aobana.search import audiobook
+    note, media = ref.get('note'), ref.get('media')
+    if not isinstance(note, dict) or not isinstance(note.get('file'), str):
+        return None
+    quote = audiobook.same_key(note.get('quote'), media)
+    rows = _part_rows(media, note['file']) if quote else None
+    if not rows:
+        return None
+    keys = [audiobook.same_key(row[1]) for row in rows]
+    starts, chars, size, size_chars = [], [], 0, 0
+    for row, key in zip(rows, keys):
+        starts.append(size)
+        chars.append(size_chars)
+        size += len(key)
+        size_chars += len(row[1] or '')
+    joined = ''.join(keys)
+    offset, total = note.get('char_offset'), note.get('char_total')
+    known = all(isinstance(v, int) and not isinstance(v, bool) for v in (offset, total)) and total > 0 and 0 <= offset <= total
+    if placed and not known:
+        return None
+    near = size_chars * offset / total if known else 0
+
+    # A place in the keys as a place in the part's characters, where the note's offset counts: a
+    # key leaves out the punctuation and spaces, more of them in one sentence than another
+    def at_char(pos):
+        row = bisect.bisect_right(starts, pos) - 1
+        return chars[row] + (pos - starts[row]) * len(rows[row][1] or '') / max(1, len(keys[row]))
+    probe = quote[:16]
+    found, pos = None, joined.find(probe)
+    while pos >= 0:
+        if found is None or abs(at_char(pos) - near) < abs(at_char(found) - near):
+            found = pos
+        pos = joined.find(probe, pos + 1)
+    if found is None:
+        return None
+    first = bisect.bisect_right(starts, found) - 1
+    last = bisect.bisect_right(starts, found + len(quote) - 1) - 1 if note.get('selected') is True else first
+    return rows, first, min(max(last, first), first + NOTE_ROWS - 1)
+
+
+def _text_note_context(ref):
+    found = _text_note_rows(ref, placed=True)
+    if found is None:
+        return None
+    rows, first, last = found
+    out, _, _ = _around(rows, first, last)
+    out['audio'] = None
+    return out
+
+
+# A reading note's context, by its work's media; the others have none
+NOTE_CONTEXTS = {'audio': _audiobook_note_context, 'epub': _text_note_context, 'subs': _text_note_context}
+
+
+def _context(ref):
+    if not isinstance(ref, dict):
+        return None
+    try:
+        if 'note' in ref:
+            find = NOTE_CONTEXTS.get(ref.get('media'))
+            return find(ref) if find else None
+        return _line_context(ref)
+    except (ValueError, OSError, IndexError, TypeError, KeyError, ZeroDivisionError, sqlite3.Error):
+        return None
+
+
+# Furigana in a context line's HTML, left out of its text
+RUBY_TEXT_RE = re.compile(r'<(rt|rp)\b[^>]*>.*?</\1\s*>', re.I | re.S)
+TAG_RE = re.compile(r'<[^>]+>')
+
+
+def _line_text(line):
+    return html.unescape(TAG_RE.sub('', RUBY_TEXT_RE.sub('', line if isinstance(line, str) else '')))
+
+
+def _context_match(context, match):
+    lines = context.get('lines') if isinstance(context, dict) else None
+    if not isinstance(lines, list) or not lines:
+        return None
+    finder = _same_finder(match)
+    if finder is None:
+        return None
+    _, find, _, _ = finder
+    refs = []
+    try:
+        for line in lines:
+            text = _line_text(line).strip()
+            found = find(text) if text and len(text) <= MATCH_CHARS else None
+            refs.append({'media': 'audio', 'rowids': [found[1], found[2]]} if found else None)
+    except (ValueError, OSError, IndexError, TypeError, KeyError, sqlite3.Error):
+        return None
+    return {'lines': refs} if any(refs) else None
+
+
+def _context_line_refs(context):
+    audio = context.get('audio') if isinstance(context, dict) else None
+    lines = context.get('lines') if isinstance(context, dict) else None
+    if not isinstance(audio, dict) or not isinstance(lines, list) or len(lines) > 4 * CONTEXT_LINES + NOTE_ROWS:
+        return []
+    if isinstance(audio.get('lines'), list) and len(audio['lines']) == len(lines):
+        refs = [ref if isinstance(ref, dict) else None for ref in audio['lines']]
+    elif isinstance(audio.get('rowids'), list) and len(audio['rowids']) == len(lines):
+        media = audio.get('media')
+        refs = [{'media': media, 'rowids': [r, r]} if media == 'audio' else {'media': media, 'rowid': r}
+                for r in audio['rowids']]
+    else:
+        return []
+    at = context.get('at')
+    own = range(at[0], at[1] + 1) if isinstance(at, list) and len(at) == 2 \
+        and all(isinstance(i, int) and not isinstance(i, bool) for i in at) else range(0)
+    return [None if i in own else ref for i, ref in enumerate(refs)]
+
+
+# The most audiobook sentences one line of a context may take
+LINE_SPAN_ROWS = 12
+
+
+def _line_clip(ref, most=LINE_SPAN_ROWS):
+    from aobana.search import audiobook
+    if not isinstance(ref, dict):
+        return None
+    rowids = ref.get('rowids')
+    if ref.get('media') != 'audio':
+        return _clip({'media': ref.get('media'), 'rowid': ref.get('rowid')})
+    if not isinstance(rowids, list) or len(rowids) != 2 \
+            or not all(isinstance(r, int) and not isinstance(r, bool) for r in rowids) \
+            or not 0 <= rowids[1] - rowids[0] < most:
+        return None
+    try:
+        conn = _audiobook_conn()
+        known = audiobook.facts(conn, rowids) if conn is not None else {}
+        if rowids[0] not in known or rowids[1] not in known or known[rowids[0]][0] != known[rowids[1]][0]:
+            return None
+        return _audiobook_clip(conn, known[rowids[0]][0], known[rowids[0]][1], known[rowids[1]][2])
+    except (ValueError, OSError, IndexError, TypeError, KeyError, sqlite3.Error):
+        return None
+
+
 def _items(body, key='items'):
     items = body.get(key) if isinstance(body, dict) else None
     if not isinstance(items, list) or len(items) > MAX_ITEMS:
@@ -254,18 +635,140 @@ def _items(body, key='items'):
     return items
 
 
+def _seconds(clip):
+    return (round(clip.seconds, 2) if clip.seconds else 0.0) if clip else None
+
+
+# The newest plan each page asked for, by the page's client token: an older one still running
+# for the same page stops at its next item (a switch flipped, or the window opened again)
+_LOOKS = {}
+_LOOKS_LOCK = threading.Lock()
+LOOK_PAGES = 64
+
+
+def _look_start(client):
+    if not isinstance(client, str) or not client or len(client) > 100:
+        return ''
+    look = uuid.uuid4().hex
+    with _LOOKS_LOCK:
+        _LOOKS.pop(client, None)
+        _LOOKS[client] = look
+        while len(_LOOKS) > LOOK_PAGES:
+            _LOOKS.pop(next(iter(_LOOKS)))
+    return look
+
+
+def _look_stale(client, look):
+    if not look:
+        return False
+    with _LOOKS_LOCK:
+        return _LOOKS.get(client) != look
+
+
 @app.route('/api/export/plan', methods=['POST'])
 def api_export_plan():
     server._require_page()
-    items = _items(request.get_json(silent=True))
-    seconds = []
+    body = request.get_json(silent=True)
+    items = _items(body)
+    client = body.get('client')
+    look = _look_start(client)
+    with_context = body.get('context') is True
+    with_sound = with_context and body.get('context_audio') is True
+    seconds, matched, contexts, extra, found, names = [], 0, [], 0.0, [], []
     for item in items:
-        clip = _clip(item.get('audio')) if isinstance(item, dict) else None
-        seconds.append(round(clip.seconds, 2) if clip and clip.seconds else (0.0 if clip else None))
+        if _look_stale(client, look):
+            return jsonify({'error': 'stopped'}), 409
+        ref, came, name, clip = _item_found(item)
+        matched += came
+        seconds.append(_seconds(clip))
+        found.append(ref)
+        names.append(name or None)
+        if with_context:
+            context = _context(item.get('context')) if isinstance(item, dict) else None
+            if context is not None:
+                if not with_sound:
+                    context['audio'] = None
+                elif context.get('audio') is None:
+                    context['audio'] = _context_match(context, item.get('match'))
+                # One line at a time, in its lines' order (_context_line_refs): the page sends them back
+                refs = _context_line_refs(context)
+                context['audio'] = {'lines': refs} if any(refs) else None
+                heard = [s for s in (_seconds(_line_clip(ref)) for ref in refs if ref) if s]
+                context['seconds'] = round(sum(heard), 2) if heard else None
+                extra += context['seconds'] or 0
+            contexts.append(context)
     heard = [s for s in seconds if s is not None]
-    return jsonify({'ffmpeg': bool(paths.ffmpeg_path()), 'audio': sum(1 for s in heard),
-                    'bytes': int(sum(heard) * PAGE_BYTES_PER_SECOND), 'seconds': seconds,
-                    'blocked': overlapping_media_folder()})
+    answer = {'ffmpeg': bool(paths.ffmpeg_path()), 'audio': len(heard), 'matched': matched,
+              'bytes': int((sum(heard) + extra) * PAGE_BYTES_PER_SECOND), 'seconds': seconds,
+              'found': found, 'names': names, 'blocked': overlapping_media_folder()}
+    if with_context:
+        answer['contexts'] = contexts
+    return jsonify(answer)
+
+
+@app.route('/api/export/voices', methods=['POST'])
+def api_export_voices():
+    server._require_page()
+    from aobana.search import audiobook, pairing
+    matches = _items(request.get_json(silent=True), 'matches')
+    conn, db_epub = _audiobook_conn(), server.get_db()[1]
+    paired, out = {}, []
+    for match in matches:
+        voice = None
+        try:
+            if conn is not None and isinstance(match, dict) and match.get('media') == 'audio' and isinstance(match.get('note'), dict):
+                found = _audiobook_note_rows(match)
+                if found is not None and audiobook.heard(conn, [found[1]]):
+                    _, _, rows, first, last = found
+                    said = audiobook.row_source(conn, rows[first][0])
+                    voice = {'file': said[1], 'rows': [row[0] for row in rows[first:last + 1]]} if said else None
+            elif conn is not None and db_epub is not None and isinstance(match, dict) and match.get('media') == 'epub' \
+                    and isinstance(match.get('text'), str) and 0 < len(match['text']) <= MATCH_CHARS \
+                    and isinstance(match.get('work'), str):
+                work = match['work']
+                if work not in paired:
+                    paired[work] = pairing.book_audiobooks(conn, db_epub, work)
+                if paired[work]:
+                    around, share = _match_place(match.get('place'))
+                    found = audiobook.same_sentence(conn, match['text'], work, 'epub', around, share, paired[work])
+                    if found and audiobook.heard(conn, [found[0]]):
+                        said = audiobook.row_source(conn, found[1])
+                        voice = {'file': said[1], 'rows': list(range(found[1], found[2] + 1))} if said else None
+        except (ValueError, OSError, IndexError, TypeError, KeyError, sqlite3.Error):
+            voice = None
+        out.append(voice)
+    return jsonify({'voices': out})
+
+
+@app.route('/api/export/marked', methods=['POST'])
+def api_export_marked():
+    server._require_page()
+    from aobana.server import routes_reader as reader
+    wanted = {}
+    for ref in _items(request.get_json(silent=True), 'notes'):
+        if not isinstance(ref, dict) or not all(isinstance(ref.get(k), str) and ref.get(k) for k in ('media', 'folder', 'id')):
+            continue
+        media = ref['media'].strip().lower()
+        if media in reader._READER_ALLOWED_MEDIA:
+            wanted.setdefault(f"{media}:{reader._work_folder(media, ref['folder'])}", set()).add(ref['id'])
+    now = int(datetime.datetime.now().timestamp())
+    works = {}
+    with reader._READER_NOTES_LOCK:
+        doc = reader._read_reader_notes()
+        for wkey, ids in wanted.items():
+            notes = doc['works'].get(wkey)
+            if not isinstance(notes, list):
+                continue
+            hit = False
+            for note in notes:
+                if isinstance(note, dict) and note.get('id') in ids:
+                    note['exported_at'] = now
+                    hit = True
+            if hit:
+                works[wkey] = reader._sorted_work_notes(notes)
+        if works:
+            reader._write_reader_notes(doc)
+    return jsonify({'ok': True, 'at': now, 'works': works})
 
 
 def _written(folder, stem, ext, data):
@@ -313,7 +816,16 @@ def api_export():
         return _written(folder, stem, 'html', page_html(page, cards, [None] * len(cards)).encode('utf-8'))
     if not paths.ffmpeg_path():
         return jsonify({'error': 'ffmpeg'}), 503
-    clips = [_clip(card.get('audio')) if isinstance(card, dict) else None for card in cards]
+    # Each card's own line's audio, as the plan found it, then each line of its context with audio, cut together
+    clips = [_card_clip(card) for card in cards]
+    places = []
+    for n, card in enumerate(cards):
+        refs = _context_line_refs(card.get('context')) if isinstance(card, dict) else []
+        for i, ref in enumerate(refs):
+            clip = _line_clip(ref) if ref else None
+            if clip:
+                places.append((n, i))
+                clips.append(clip)
     if not any(clips):
         return jsonify({'error': 'no_audio'}), 400
     job = uuid.uuid4().hex
@@ -321,7 +833,7 @@ def api_export():
         for old in [k for k, v in _JOBS.items() if v.get('finished')][:-8]:
             _JOBS.pop(old, None)
         _JOBS[job] = {'done': 0, 'total': sum(1 for c in clips if c), 'finished': False}
-    threading.Thread(target=_page_job, args=(job, page, cards, clips, folder, stem), daemon=True).start()
+    threading.Thread(target=_page_job, args=(job, page, cards, clips, places, folder, stem), daemon=True).start()
     return jsonify({'job': job})
 
 
@@ -347,10 +859,12 @@ def _cut(clip):
     return cut_mp3(clip.path, clip.start, clip.end, timeout=60, gain_db=clip.gain)
 
 
-def _page_job(job, page, cards, clips, folder, stem):
+def _page_job(job, page, cards, clips, places, folder, stem):
     from aobana.server.audio_cut import FfmpegMissing
-    audio = [None] * len(cards)
-    missing = 0
+    audio = [None] * len(clips)
+    # The cards with a clip that could not be cut, its own or one of its context's lines
+    owners = list(range(len(cards))) + [n for n, _ in places]
+    missing = set()
     try:
         wanted = [i for i, clip in enumerate(clips) if clip]
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -363,14 +877,18 @@ def _page_job(job, page, cards, clips, folder, stem):
                 except FfmpegMissing:
                     raise
                 except (ValueError, OSError, subprocess.SubprocessError):
-                    missing += 1
+                    missing.add(owners[i])
                 done += 1
                 _progress(job, done=done)
         if not any(audio):
             _progress(job, finished=True, error='no_audio')
             return
-        path, same = _write(folder, stem, 'html', page_html(page, cards, audio).encode('utf-8'))
-        _progress(job, finished=True, result=dict(_answer(path), missing=missing, same=same))
+        own, around = audio[:len(cards)], [{} for _ in cards]
+        for (n, i), cut in zip(places, audio[len(cards):]):
+            if cut:
+                around[n][i] = cut
+        path, same = _write(folder, stem, 'html', page_html(page, cards, own, around).encode('utf-8'))
+        _progress(job, finished=True, result=dict(_answer(path), missing=len(missing), same=same))
     except FfmpegMissing:
         _progress(job, finished=True, error='ffmpeg')
     except Exception as error:
@@ -385,22 +903,58 @@ def _lines(value):
     return _text(value).replace('\n', '<br>')
 
 
-def page_html(page, cards, audio):
+def _context_lines(card):
+    context = card.get('context')
+    lines = context.get('lines') if isinstance(context, dict) else None
+    at = context.get('at') if isinstance(context, dict) else None
+    if not isinstance(lines, list) or len(lines) > 4 * CONTEXT_LINES + NOTE_ROWS or not isinstance(at, list) \
+            or len(at) != 2 or not all(isinstance(i, int) and not isinstance(i, bool) for i in at) \
+            or not 0 <= at[0] <= at[1] < len(lines):
+        return [], []
+    lines = [line if isinstance(line, str) else '' for line in lines]
+    return lines[:at[0]], lines[at[1] + 1:]
+
+
+def page_html(page, cards, audio, around=None):
     lang = 'ja' if page.get('lang') == 'ja' else 'en'
     note_label = _text(page.get('note_label'), 40)
+    line_label = _text(page.get('line_label'), 40)
+    voice_label = _text(page.get('voice_label'), 40)
+    around = around if around is not None else [None] * len(cards)
     out = []
-    for n, (card, clip) in enumerate(zip(cards, audio), 1):
+    for n, (card, clip, more) in enumerate(zip(cards, audio, around), 1):
         card = card if isinstance(card, dict) else {}
         sentence, source, note = card.get('sentence'), card.get('source'), card.get('note')
-        body = []
+        before, after = _context_lines(card)
+        more = more if isinstance(more, dict) else {}
+        skip = len(before) + 1
+
+        def cx(line, i):
+            cut = more.get(i)
+            if not cut:
+                return f'<p class="cx" lang="ja">{_lines(line)}</p>'
+            return (f'<p class="cx ln" lang="ja"><button type="button" class="lp" aria-label="{line_label}">▶</button>'
+                    f'{_lines(line)}<audio class="cx" preload="none" src="data:audio/mpeg;base64,{cut}"></audio></p>')
+        body = [cx(line, i) for i, line in enumerate(before)]
         if isinstance(sentence, str) and sentence.strip():
-            body.append(f'<p class="ja" lang="ja">{_lines(sentence)}</p>')
+            parts = card.get('parts')
+            if isinstance(parts, list) and len(parts) == 3 and all(isinstance(p, str) for p in parts) \
+                    and ''.join(parts) == sentence:
+                text = f'{_lines(parts[0])}<mark>{_lines(parts[1])}</mark>{_lines(parts[2])}'
+            else:
+                text = _lines(sentence)
+            body.append(f'<p class="ja" lang="ja">{text}</p>')
+        body += [cx(line, skip + i) for i, line in enumerate(after)]
         if isinstance(source, str) and source.strip():
             body.append(f'<p class="src">{_text(source, 600)}</p>')
         if isinstance(note, str) and note.strip():
             body.append(f'<div class="note"><b>{note_label}</b>{_lines(note)}</div>')
         if clip:
             body.append(f'<audio controls preload="metadata" src="data:audio/mpeg;base64,{clip}"></audio>')
+            # The audiobook it came from, where another reads the same part (_second_reading)
+            voice = card.get('voice')
+            if isinstance(voice, str) and voice.strip():
+                body.append(f'<p class="voice">{voice_label}: <span lang="ja">{_text(voice, 200)}</span></p>')
         # The number on a line of its own above, so every line of the card starts at its edge
         out.append(f'<article class="card"><div class="n">{n}</div>{"".join(body)}</article>')
     play = (f'<button type="button" id="all">▶ {_text(page.get("play_all"), 40)}</button>'
@@ -437,8 +991,16 @@ button{{font:inherit;font-size:14px;border:0;border-radius:999px;padding:6px 14p
 .n{{color:var(--mute);font-size:13px;line-height:1.3;margin:0 0 2px}}
 .ja{{font-size:18px;line-height:1.6;font-weight:600;margin:0 0 4px;overflow-wrap:anywhere}}
 .src{{color:var(--mute);font-size:13px;margin:0 0 8px;overflow-wrap:anywhere}}
+.voice{{color:var(--mute);font-size:13px;margin:6px 0 0;overflow-wrap:anywhere}}
 .note{{background:var(--tint);border-radius:8px;padding:8px 10px;margin:0 0 10px;font-size:15px;overflow-wrap:anywhere}}
 .note b{{display:block;font-size:12px;color:var(--mute);font-weight:500}}
+.cx{{color:var(--mute);font-size:16px;line-height:1.6;margin:0 0 4px;overflow-wrap:anywhere}}
+.ja+.cx{{margin-top:2px}}
+mark{{background:var(--tint);color:var(--tsuyu);border-radius:3px;padding:0 2px}}
+.lp{{font-size:11px;line-height:1;padding:3px 6px;margin:0 6px 0 0;vertical-align:2px;background:var(--tint);color:var(--tsuyu)}}
+.cx.on{{color:var(--ink)}}
+.cx.on .lp{{background:var(--tsuyu);color:var(--sheet)}}
+audio.cx{{display:none}}
 .card>:last-child{{margin-bottom:0}}
 audio{{display:block;width:100%;height:36px}}
 </style></head><body><main class="wrap">
@@ -447,11 +1009,12 @@ audio{{display:block;width:100%;height:36px}}
 {cards}
 </main>
 <script>
-const players=[...document.querySelectorAll('audio')];let at=-1;
-function mark(p){{players.forEach(q=>q.closest('.card').classList.toggle('playing',q===p))}}
+const every=[...document.querySelectorAll('audio')];const players=every.filter(p=>!p.classList.contains('cx'));let at=-1;
+function mark(p){{document.querySelectorAll('.card').forEach(c=>c.classList.toggle('playing',!!p&&c.contains(p)))}}
 function next(){{at++;if(at>=players.length){{at=-1;mark(null);return}}const p=players[at];mark(p);p.currentTime=0;p.play().catch(()=>{{}})}}
-players.forEach((p,i)=>{{p.addEventListener('play',()=>{{players.forEach(q=>{{if(q!==p)q.pause()}});mark(p);if(at>=0)at=i}});p.addEventListener('ended',()=>{{if(at>=0)next();else mark(null)}})}});
-const all=document.getElementById('all');if(all)all.onclick=()=>{{players.forEach(q=>q.pause());at=-1;next()}};
+every.forEach(p=>{{p.addEventListener('play',()=>{{every.forEach(q=>{{if(q!==p)q.pause()}});mark(p);if(at>=0)at=players.indexOf(p)}});p.addEventListener('ended',()=>{{if(at>=0)next();else mark(null)}})}});
+const all=document.getElementById('all');if(all)all.onclick=()=>{{every.forEach(q=>q.pause());at=-1;next()}};
+document.querySelectorAll('.lp').forEach(b=>{{const a=b.parentElement.querySelector('audio');b.onclick=()=>{{if(a.paused){{at=-1;a.currentTime=0;a.play().catch(()=>{{}})}}else a.pause()}};a.addEventListener('play',()=>b.parentElement.classList.add('on'));['pause','ended'].forEach(e=>a.addEventListener(e,()=>b.parentElement.classList.remove('on')))}});
 </script></body></html>
 '''
 

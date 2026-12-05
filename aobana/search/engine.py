@@ -12,6 +12,7 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures.process import BrokenProcessPool
+from operator import itemgetter
 from pathlib import Path
 from aobana.indexing.subtitle_ruby import has_native_ruby
 
@@ -875,13 +876,9 @@ def _parallel_chrono_runs(conn, table, media, q, exact, seed, runs, folder_set, 
             merged.extend(part); seen += n
             if entry is not None:
                 entry['pass_done'] = seen
-        files = {}
-        ids = [r[_LEAN_ROWID] for r in merged]
-        for i in range(0,len(ids),500):
-            chunk = ids[i:i+500]
-            files.update(conn.execute(f"SELECT rowid,file FROM {table} WHERE rowid IN ({','.join('?' for _ in chunk)})",chunk))
-        merged.sort(key=lambda r:(files[r[_LEAN_ROWID]],r[_LEAN_ROWID]))
-        return merged,seen
+        # Each worker's rows end with their file (_search_results), so no row is looked up again
+        merged.sort(key=itemgetter(6, _LEAN_ROWID))
+        return [r[:6] for r in merged],seen
     except (ImportError,OSError,NotImplementedError,BrokenProcessPool):
         return None
     finally:
@@ -3063,6 +3060,19 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
                 else:
                     score = 1.0 if i1 else -1.0 if other else 0.0
                 return got[:_LEAN_SCORE] + (score,) + got[_LEAN_SCORE + 1:]
+
+        if scan_only and sort == "chrono":
+            # A worker's 時系列順 rows end with their file, for _parallel_chrono_runs to order them by;
+            # a file's rows share one string, so it is sent to the parent once
+            filed_pass1, last_file = pass1, [None]
+
+            def pass1(r, m_type):
+                got = filed_pass1(r, m_type)
+                if got is None:
+                    return None
+                if r[2] != last_file[0]:
+                    last_file[0] = r[2]
+                return (*got, last_file[0])
 
         cache_key, runs = _search_key(q, sort, seed, media, exact, folder_set, file, targets, folder_media, ruby_only, learn)
         if scan_only:

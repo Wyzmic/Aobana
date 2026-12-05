@@ -2,15 +2,21 @@
     // HTML page with each line's audio inside it. Aobana writes the file into its Exports folder
     // (routes_export.py) and says where, with Open, and Open folder on a computer; the browser
     // downloads nothing. For お気に入り a switch keeps or leaves out where each line is from; a reading
-    // note always says where it is from, its context.
+    // note always says where it is from. A second switch adds the lines around each item, and a third
+    // their audio to the page with audio, both on at first. A line
+    // with no audio of its own takes the same sentence's in an audiobook (the server finds it).
     const EXPORT_TEXT_KEY = 'aobana_export_text';
     const EXPORT_SOURCE_KEY = 'aobana_export_source';
+    const EXPORT_CONTEXT_KEY = 'aobana_export_context';
+    const EXPORT_CONTEXT_AUDIO_KEY = 'aobana_export_context_audio';
     const exportState = { kind: '', one: false, quote: false, cards: [], texts: null, name: '', what: '', scope: '', plan: null, seq: 0, busy: false, from: null };
     const EXPORT_ICON = '<path d="M12 3v12"/><path d="m7 8 5-5 5 5"/><path d="M5 13v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/>';
 
     const EXPORT_TEXT_FORMATS = ['txt', 'md', 'html'];
     const exportTextFormat = () => EXPORT_TEXT_FORMATS.includes(store.get(EXPORT_TEXT_KEY)) ? store.get(EXPORT_TEXT_KEY) : 'txt';
     const exportWithSource = () => exportState.kind !== 'favorites' || store.get(EXPORT_SOURCE_KEY) !== 'off';
+    const exportWithContext = () => store.get(EXPORT_CONTEXT_KEY) !== 'off';
+    const exportWithContextAudio = () => exportWithContext() && store.get(EXPORT_CONTEXT_AUDIO_KEY) !== 'off';
 
     // Text Markdown would read as formatting, kept as written
     const exportMdText = text => String(text || '').replace(/([\\`*_[\]<>])/g, '\\$1');
@@ -35,41 +41,95 @@
     }
 
     // One favorite as the page and the files show it: the sentence, where it is from, its note, and
-    // its audio's line, which the server finds again (a line with no audio there has none)
+    // its audio's line, which the server finds again (a line with no audio there has none). A line of
+    // another media than audiobooks may take the audio of the same sentence in its work's own
+    // audiobook (match, its place the item's ctx), and its context is read again at export (ctx), the
+    // one it was saved with kept for a failed read
     function exportFavoriteCard(s) {
       const voice = typeof savedVoices !== 'undefined' ? savedVoices.get(s.id) : null;
       const r = voice ? { ...s, ...voice } : s;
       const title = r.title || r.folder || '';
       const page = r.page ? t('page_n', { n: fmt(r.page) }) : '';
-      const audio = (r.media_type === 'audio' || r.media_type === 'custom') && Number.isInteger(r.rowid)
-        ? { media: r.media_type, rowid: r.rowid } : null;
+      const media = r.media_type || 'subs';
+      const audio = (media === 'audio' || media === 'custom') && Number.isInteger(r.rowid)
+        ? { media, rowid: r.rowid } : null;
+      const sentence = exportPlainLine(r.display_line || r.line);
+      const ctx = Number.isInteger(r.rowid) && typeof r.file === 'string' ? { media, rowid: r.rowid, file: r.file } : null;
       return {
-        sentence: exportPlainLine(r.display_line || r.line),
+        id: s.id,
+        sentence,
         source: [title, page, r.time || ''].filter(Boolean).join(' · '),
         note: typeof r.note === 'string' ? r.note.trim() : '',
         audio,
+        match: media !== 'audio' && sentence ? { text: sentence, work: r.folder || r.title || '', media, place: ctx } : null,
+        ctx,
+        saved: typeof r.context === 'string' ? r.context : '',
         name: [title, page, r.time || ''].filter(Boolean).join(' '),
       };
     }
 
     // One reading note: its quote where the reader selected one, its work and place, its text; in an
-    // audiobook, the sentences it stands on give it audio
+    // audiobook, the sentences it stands on give it audio; in another media its quote may find the
+    // same sentence in its work's own audiobook, inside the line it is on there (match, its place the
+    // note's ctx). Its context is found around its place (ctx).
     function exportNoteCard(n, g, furi) {
       const place = savedNotePlace(n, g);
       const work = LANG === 'ja' ? `『${g.folder}』` : g.folder;
-      const audio = g.media === 'audio'
-        ? { media: 'audio', note: { file: n.file, char_offset: n.char_offset || 0, quote: n.quote || '', selected: !!n.selected } } : null;
+      const at = { file: n.file, char_offset: n.char_offset || 0, char_total: n.char_total || 0, quote: n.quote || '', selected: !!n.selected };
+      const audio = g.media === 'audio' ? { media: 'audio', note: at } : null;
+      const quote = rmNoteShownQuote(n, false);
       return {
         sentence: rmNoteShownQuote(n, furi),
         source: [work, place].filter(Boolean).join(' · '),
         note: String(n.text || '').trim(),
         audio,
+        match: g.media !== 'audio' && quote ? { text: quote, work: g.folder, media: g.media, place: { media: g.media, note: at } } : null,
+        ctx: { media: g.media, note: at },
+        n,
+        g,
         name: [g.folder, savedShortPart(n.part_title || n.file, g.folder)].filter(Boolean).join(' '),
       };
     }
 
+    // An item's context as the files show it: {before, at, after} plain lines, or null. The server's,
+    // read for this export; a favorite whose read failed keeps the context it was saved with, its line
+    // found again by its words
+    function exportContextOf(i) {
+      const c = exportState.cards[i];
+      const got = exportState.plan && exportState.plan.contexts ? exportState.plan.contexts[i] : null;
+      const plain = list => list.map(exportPlainLine);
+      if (got && Array.isArray(got.lines) && Array.isArray(got.at)) {
+        const lines = plain(got.lines);
+        return { before: lines.slice(0, got.at[0]), at: lines.slice(got.at[0], got.at[1] + 1), after: lines.slice(got.at[1] + 1), audio: got.audio || null };
+      }
+      if (!c || !c.saved) return null;
+      const lines = plain(c.saved.split(/<div class="spacer"><\/div>/));
+      const bare = s => s.replace(/\s+/g, '');
+      const k = lines.findIndex(l => bare(l) === bare(c.sentence));
+      return k < 0 ? null : { before: lines.slice(0, k), at: [lines[k]], after: lines.slice(k + 1), audio: null };
+    }
+
+    // The lines around an item in reading order, its own line marked: ▶ in text, bold in Markdown;
+    // raw, the mark is that line already written. Markdown ends each line with two spaces, so each
+    // stays a line of its own
+    function exportAroundLines(cx, mark, md, raw = false) {
+      const line = l => md ? `${exportMdText(l)}  ` : l;
+      const own = raw ? mark : md ? `**${exportMdText(mark)}**  ` : `▶ ${mark}`;
+      const out = [...cx.before.map(line), own, ...cx.after.map(line)];
+      return md ? [...out.map(l => l.replace(/\s*\n\s*/g, ' ')), ''] : out;
+    }
+
+    // A note's quote in the lines it stands on: {pre, q, post}, those lines whole with the quote
+    // among them; null where the quote is not in them as shown (with its furigana, say)
+    function exportQuoteIn(cx, q) {
+      const text = cx.at.join('');
+      const k = q ? text.indexOf(q) : -1;
+      return k < 0 ? null : { pre: text.slice(0, k), q, post: text.slice(k + q.length) };
+    }
+
     // The sentence first: in Markdown its heading, where it is from under it in smaller italics, a
-    // rule between two favorites
+    // rule between two favorites. With its context, the number alone heads the lines around the
+    // sentence, the sentence marked among them
     function exportFavoritesText(cards, md, withSource) {
       const meta = t('export_meta_favorites', { n: fmt(cards.length), date: exportToday() });
       const title = t('export_name_favorites');
@@ -77,14 +137,17 @@
       const lines = md ? [`# ${title}`, '', meta] : [title, meta];
       cards.forEach((c, i) => {
         const source = withSource ? c.source : '';
+        const cx = exportWithContext() ? exportContextOf(exportState.cards.indexOf(c)) : null;
         lines.push('');
         if (md) {
           if (i) lines.push('---', '');
-          lines.push(`### ${i + 1}. ${exportMdText((c.sentence || source).replace(/\s*\n\s*/g, ' '))}`, '');
+          if (cx && c.sentence) lines.push(`### ${i + 1}.`, '', ...exportAroundLines(cx, c.sentence, true));
+          else lines.push(`### ${i + 1}. ${exportMdText((c.sentence || source).replace(/\s*\n\s*/g, ' '))}`, '');
           if (source && c.sentence) lines.push(`*${exportMdText(source)}*`, '');
           if (c.note) lines.push(`**${label}**: ${c.note}`);
         } else {
-          lines.push(`${i + 1}. ${c.sentence}`);
+          if (cx && c.sentence) lines.push(`${i + 1}.`, ...exportAroundLines(cx, c.sentence, false));
+          else lines.push(`${i + 1}. ${c.sentence}`);
           if (source) lines.push(source);
           if (c.note) lines.push(`${label}: ${c.note}`);
         }
@@ -92,13 +155,30 @@
       return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
     }
 
+    // A note's context in place of its quote line (rmFormatNotes' around): the line its quote is on
+    // marked, the quote in 「」 (bold in Markdown) inside it; for a memo with none, the line it is on.
+    // A quote not found in its line as shown keeps its own line after the context
+    function exportNoteAround(n, q, md) {
+      if (!exportWithContext()) return null;
+      const i = exportState.cards.findIndex(c => c.n === n);
+      const cx = i >= 0 ? exportContextOf(i) : null;
+      if (!cx) return null;
+      if (!q) return exportAroundLines(cx, cx.at.join(' '), md);
+      const [open, close] = LANG === 'ja' ? ['「', '」'] : ['"', '"'];
+      const at = exportQuoteIn(cx, q);
+      if (at) return exportAroundLines(cx, md ? `${exportMdText(at.pre)}**${exportMdText(at.q)}**${exportMdText(at.post)}  `
+        : `▶ ${at.pre}${open}${at.q}${close}${at.post}`, md, true);
+      return [...exportAroundLines(cx, cx.at.join(' '), md), md ? `> ${q}` : `${open}${q}${close}`];
+    }
+
     // Each work's notes as the Notes drawer copies them (rmFormatNotes), under the export's title. In
-    // Markdown a step smaller than the copy, as the favorites: the work ##, each note ###, a rule between two
+    // Markdown a step smaller than the copy, as the favorites: the work ##, each note ###, a rule
+    // between two
     function exportNotesText(groups, md, furi) {
       const n = groups.reduce((a, r) => a + r.list.length, 0);
       const title = t('export_name_notes');
       const head = md ? `# ${title}\n\n${t('export_meta_notes', { n: fmt(n), date: exportToday() })}` : `${title}\n${t('export_meta_notes', { n: fmt(n), date: exportToday() })}`;
-      const parts = groups.map(r => rmFormatNotes(r.list, furi, true, true, { work: r.g.folder, place: x => savedNotePlace(x, r.g) }, md)).filter(Boolean)
+      const parts = groups.map(r => rmFormatNotes(r.list, furi, true, true, { work: r.g.folder, place: x => savedNotePlace(x, r.g), around: exportNoteAround }, md)).filter(Boolean)
         // A blank line after a quote, or Markdown reads the memo below it as part of the quote
         .map(p => md ? p.replace(/^(>.*)\n(?=[^>\n])/gm, '$1\n\n') : p)
         .map(p => md ? p.replace(/^## /gm, '### ').replace(/^# /gm, '## ').replace(/\n\n### /g, '\n\n---\n\n### ') : p);
@@ -112,12 +192,14 @@
     }
 
     // kind 'favorites' (a, a favorite's id, for one) or 'notes' (a, b: a note's group and place, for
-    // one; b -1: the group's notes, one work). A whole お気に入り list is what the pane shows: its
-    // order, its work, and only the ticked sentences while the ticks are out (saved.js favExportList).
+    // one; b -1: the group's notes, one work; a 'picked': the notes ticked in Select mode). A whole
+    // お気に入り list is what the pane shows: its order, its work, and only the ticked sentences
+    // while the ticks are out (saved.js favExportList).
     async function exportOpen(kind, a = null, b = null) {
       if (exportState.busy) return exportShowModal();
       const furi = !!(typeof rmNotesState !== 'undefined' && rmNotesState.copyFuri);
       let cards = [], texts, name, what = '', quote = false, scope = '';
+      const picked = a === 'picked';
       const oneWork = kind === 'notes' && a != null && b === -1;
       if (kind === 'favorites') {
         if (a == null && typeof favLoadTitleKeys === 'function') await favLoadTitleKeys();
@@ -129,14 +211,14 @@
         name = a == null ? [t('export_name_favorites'), scope].filter(Boolean).join(' ') : cards[0].name;
         if (a != null) what = cards[0].sentence;
       } else {
-        let groups = exportNoteGroups();
+        let groups = picked ? savedPickedNoteGroups() : exportNoteGroups();
         if (oneWork) {
           const g = ((document.querySelector('[data-saved-pane="notes"]') || {})._groups || [])[a];
           const list = g ? savedNotesOfKind(g.notes, savedNotesKind) : [];
           if (!list.length) return;
           groups = [{ g, list }];
           scope = g.folder;
-        } else if (a != null) {
+        } else if (a != null && !picked) {
           const { g, n } = savedNoteAt(a, b);
           if (!n) return;
           groups = [{ g, list: [n] }];
@@ -145,23 +227,44 @@
         if (!groups.length) return;
         groups.forEach(r => r.list.forEach(n => cards.push(exportNoteCard(n, r.g, furi))));
         texts = md => exportNotesText(groups, md, furi);
-        name = a == null || oneWork ? [t('export_name_notes'), scope].filter(Boolean).join(' ') : cards[0].name;
-        if (a != null && !oneWork) what = cards[0].sentence || cards[0].note || cards[0].source;
+        name = a == null || oneWork || picked ? [t('export_name_notes'), scope].filter(Boolean).join(' ') : cards[0].name;
+        if (a != null && !oneWork && !picked) what = cards[0].sentence || cards[0].note || cards[0].source;
       }
-      Object.assign(exportState, { kind, one: a != null && !oneWork, quote, cards, texts, name, what, scope, plan: null, seq: exportState.seq + 1, from: document.activeElement });
+      const one = a != null && !oneWork && !picked;
+      Object.assign(exportState, { kind, one, quote, cards, texts, name, what, scope, plan: null, seq: exportState.seq + 1, from: document.activeElement });
       exportShowModal();
       exportPlan(exportState.seq);
     }
 
+    // Which items have audio and the page's size; with the context switch on, each item's context too.
+    // Each item's audio is looked up here, once for the window: the export sends back where it was
+    // found (exportPageCard). A newer look stops the one before, here and on the server (client)
+    let exportPlanAbort = null;
     async function exportPlan(seq) {
-      const items = exportState.cards.map(c => ({ audio: c.audio }));
-      let plan = { ffmpeg: !(typeof MEDIA_BOOT !== 'undefined' && MEDIA_BOOT.ffmpeg === false), audio: 0, bytes: 0, blocked: null };
+      const context = exportWithContext();
+      const items = exportState.cards.map(c => ({ audio: c.audio, match: c.match, ...(context ? { context: c.ctx } : {}) }));
+      let plan = { ffmpeg: !(typeof MEDIA_BOOT !== 'undefined' && MEDIA_BOOT.ffmpeg === false), audio: 0, matched: 0, bytes: 0, blocked: null }, failed = false;
+      exportPlanAbort?.abort();
+      const abort = exportPlanAbort = new AbortController();
       try {
-        const res = await apiPost('/api/export/plan', { items });
-        if (res && !res.error) plan = res;
-      } catch (e) {}
+        const res = await fetch('/api/export/plan', { method: 'POST', headers: { 'Content-Type': 'application/json', ...API_HEADERS }, signal: abort.signal,
+          body: JSON.stringify({ items, context, context_audio: context && exportWithContextAudio(), client: clientToken }) }).then(okJson);
+        if (res && !res.error) plan = res; else failed = true;
+      } catch (e) {
+        // A look stopped by a newer one, or by the window closing, draws nothing
+        if (isCancel(e)) return;
+        // An index run holding the database: asked again each second while the window waits
+        if (e.busy && seq === exportState.seq) {
+          if (exportPlanAbort === abort) exportPlanAbort = null;
+          setTimeout(() => { if (seq === exportState.seq) exportPlan(seq); }, 1000);
+          return;
+        }
+        failed = true;
+      }
+      if (exportPlanAbort === abort) exportPlanAbort = null;
       if (seq !== exportState.seq) return;
-      exportState.plan = plan;
+      // A failed look says so: read as none, the window said no audio and the text lost its context
+      exportState.plan = failed ? { ...plan, failed: true } : plan;
       exportRender();
     }
 
@@ -196,6 +299,8 @@
     function exportClose() {
       const m = document.getElementById('export-modal');
       if (!m || !m.classList.contains('open')) return;
+      // A look still running is no longer wanted
+      if (!exportState.busy && !exportState.plan) { exportPlanAbort?.abort(); exportState.seq += 1; }
       m.classList.remove('open');
       document.documentElement.style.overflow = '';
       const from = exportState.from;
@@ -219,11 +324,28 @@
     function exportAudioInfo() {
       const s = exportState, p = s.plan;
       if (!p) return { text: t('export_audio_counting'), ok: false };
-      if (p.blocked) return { text: '', ok: false };
+      if (p.blocked || p.failed) return { text: '', ok: false };
       if (!p.ffmpeg) return { text: t('player_no_ffmpeg'), ok: false, warn: true };
       if (!p.audio) return { text: exportNoAudio(), ok: false };
       const size = exportSize(p.bytes + 4096 + s.cards.length * 600);
-      return { text: s.one ? t('export_audio_info_one', { size }) : t('export_audio_info', { n: fmt(p.audio), total: fmt(s.cards.length), size }), ok: true };
+      // How many of those take the same sentence's audio from an audiobook, said once beside the count
+      const matched = p.matched || 0;
+      const text = s.one ? t(matched ? 'export_audio_info_one_matched' : 'export_audio_info_one', { size })
+        : t(matched ? 'export_audio_info_matched' : 'export_audio_info', { n: fmt(p.audio), total: fmt(s.cards.length), m: fmt(matched), size });
+      return { text, ok: true };
+    }
+
+    // An on/off switch of the window, its words and its press
+    function exportSwitchHTML(label, on, press) {
+      return `<div class="export-choice">
+          <div class="export-choice-head">
+            <h4>${esc(t(label))}</h4>
+            <div class="seg seg-fit export-format">
+              <button type="button" class="seg-btn ${on ? 'active' : ''}" aria-pressed="${on}" onclick="${press}(true)">${esc(t('lib_cache_on'))}</button>
+              <button type="button" class="seg-btn ${on ? '' : 'active'}" aria-pressed="${!on}" onclick="${press}(false)">${esc(t('lib_cache_off'))}</button>
+            </div>
+          </div>
+        </div>`;
     }
 
     function exportRender(status = null) {
@@ -238,20 +360,15 @@
         : t(savedNotesKind === 'quotes' ? 'saved_quotes_count' : 'saved_notes_count', { n: fmt(s.cards.length) });
       // One work's list names the work before its count
       const lead = s.one ? s.what : (s.scope ? `${s.scope} · ${count}` : count);
-      const off = s.busy || !!blocked;
-      const source = exportWithSource();
+      // Text is written at once from what the window has: with the context on, once it is read
+      const off = s.busy || !!blocked || (exportWithContext() && (!s.plan || s.plan.failed));
       m.querySelector('#export-body').innerHTML = `
         ${lead ? `<p class="export-what">${esc(lead.length > 80 ? lead.slice(0, 80) + '…' : lead)}</p>` : ''}
         ${blocked ? `<p class="export-msg warn">${esc(t('export_err_media', { folder: blocked }))}</p>` : ''}
-        ${s.kind === 'favorites' ? `<div class="export-choice">
-          <div class="export-choice-head">
-            <h4>${esc(t('export_source'))}</h4>
-            <div class="seg seg-fit export-format">
-              <button type="button" class="seg-btn ${source ? 'active' : ''}" aria-pressed="${source}" onclick="exportSetSource(true)">${esc(t('lib_cache_on'))}</button>
-              <button type="button" class="seg-btn ${source ? '' : 'active'}" aria-pressed="${!source}" onclick="exportSetSource(false)">${esc(t('lib_cache_off'))}</button>
-            </div>
-          </div>
-        </div>` : ''}
+        ${s.plan && s.plan.failed ? `<p class="export-msg warn">${esc(t('load_failed'))}</p>` : ''}
+        ${s.kind === 'favorites' ? exportSwitchHTML('export_source', exportWithSource(), 'exportSetSource') : ''}
+        ${exportSwitchHTML('export_context', exportWithContext(), 'exportSetContext')}
+        ${exportWithContext() ? exportSwitchHTML('export_context_sound', exportWithContextAudio(), 'exportSetContextAudio') : ''}
         <div class="export-choice">
           <div class="export-choice-head">
             <h4>${esc(t('export_text_head'))}</h4>
@@ -279,12 +396,62 @@
       exportRender();
     }
 
+    // The context's lines are read with the plan, and its audio counted in the size: asked again
+    function exportSetContext(on) {
+      if (exportState.busy || on === exportWithContext()) return;
+      store.set(EXPORT_CONTEXT_KEY, on ? 'on' : 'off');
+      exportState.plan = null;
+      exportState.seq += 1;
+      exportRender();
+      exportPlan(exportState.seq);
+    }
+
+    // The context's audio is found with the plan (an audiobook's, or the work's audiobook's for a
+    // line with none of its own) and counted in the size: asked again
+    function exportSetContextAudio(on) {
+      if (exportState.busy || on === exportWithContextAudio()) return;
+      store.set(EXPORT_CONTEXT_AUDIO_KEY, on ? 'on' : 'off');
+      exportState.plan = null;
+      exportState.seq += 1;
+      exportRender();
+      exportPlan(exportState.seq);
+    }
+
     // A favorite without where it is from is named by its first words, not its title
     function exportFileName() {
       const s = exportState, c = s.cards[0];
       if (!s.one || exportWithSource() || !c) return s.name;
       const words = String(c.sentence || c.note || '').replace(/\s+/g, ' ').trim();
       return words.length > 30 ? words.slice(0, 30) : words || s.name;
+    }
+
+    // One card as the page gets it: with the context on, the lines around it and their audio; a note's
+    // quote shows in the whole line it is on, a memo with no quote the line it is on. Its audio is
+    // where the plan found it (found, null for none), with the audiobook's name where the page says
+    // it (voice); without a plan, the server looks for it
+    function exportPageCard(c, i, withSource, withAudio) {
+      const s = exportState;
+      const out = { sentence: c.sentence, source: withSource || s.kind === 'notes' ? c.source : '', note: c.note };
+      const found = s.plan && Array.isArray(s.plan.found) && s.plan.found.length === s.cards.length ? s.plan.found : null;
+      if (withAudio && found) {
+        out.found = found[i] || null;
+        const name = Array.isArray(s.plan.names) ? s.plan.names[i] : null;
+        if (out.found && typeof name === 'string' && name) out.voice = name;
+      } else if (withAudio) Object.assign(out, { audio: c.audio, match: c.match });
+      const cx = exportWithContext() ? exportContextOf(i) : null;
+      if (cx) {
+        // A note's quote inside the line it is on: the whole line, the quote marked (parts)
+        const at = s.kind === 'notes' && out.sentence ? exportQuoteIn(cx, out.sentence) : null;
+        if (at && (at.pre || at.post)) Object.assign(out, { sentence: at.pre + at.q + at.post, parts: [at.pre, at.q, at.post] });
+        if (!out.sentence) out.sentence = cx.at.join('\n');
+        const lines = [...cx.before, out.sentence, ...cx.after];
+        // Its lines' audio a line each, the item's own lines one line here as in `lines`
+        const refs = cx.audio && Array.isArray(cx.audio.lines) ? cx.audio.lines : null;
+        const audio = refs && refs.length === cx.before.length + cx.at.length + cx.after.length
+          ? { lines: [...refs.slice(0, cx.before.length), null, ...refs.slice(refs.length - cx.after.length)] } : null;
+        out.context = { lines, at: [cx.before.length, cx.before.length], audio: withAudio && exportWithContextAudio() ? audio : null };
+      }
+      return out;
     }
 
     // format: txt, md or html; withAudio: the page with each line's audio, else html is the text page
@@ -295,15 +462,18 @@
       exportRender({ text: t('export_working') });
       const withSource = exportWithSource();
       const body = { kind: s.kind, format, name: exportFileName(), stamp: !s.one };
+      const [titleKey, metaKey] = { favorites: ['export_name_favorites', 'export_meta_favorites'], notes: ['export_name_notes', 'export_meta_notes'] }[s.kind];
       if (format === 'html') {
         body.audio = !!withAudio;
         body.page = {
           lang: LANG,
-          title: t(s.kind === 'favorites' ? 'export_name_favorites' : 'export_name_notes'),
-          meta: t(s.kind === 'favorites' ? 'export_meta_favorites' : 'export_meta_notes', { n: fmt(s.cards.length), date: exportToday() }),
+          title: t(titleKey),
+          meta: t(metaKey, { n: fmt(s.cards.length), date: exportToday() }),
           play_all: t('export_play_all'),
           note_label: t('export_note_label'),
-          cards: s.cards.map(({ sentence, source, note, audio }) => ({ sentence, source: withSource ? source : '', note, audio: withAudio ? audio : null })),
+          line_label: t('player_play'),
+          voice_label: t('export_voice_label'),
+          cards: s.cards.map((c, i) => exportPageCard(c, i, withSource, withAudio)),
         };
       } else {
         body.text = s.texts(format === 'md', withSource);
@@ -318,9 +488,38 @@
       if (res && res.path) {
         exportClose();
         exportNotice(res);
+        exportMarkDone(s.kind, s.cards);
         return;
       }
       exportFailed(res);
+    }
+
+    // Once a file is written, each item in it is marked 「書き出し済み」 with the day, again at
+    // each export: a favorite in the stored list (exported_at, in ms, as note_at), a note in the
+    // notes file (/api/export/marked, in seconds, as the notes' own times)
+    async function exportMarkDone(kind, cards) {
+      if (kind === 'favorites') {
+        const ids = new Set(cards.map(c => c.id).filter(Boolean));
+        if (!ids.size) return;
+        savedSentences = loadSavedSentences();
+        const now = Date.now();
+        let hit = false;
+        savedSentences.forEach(x => { if (ids.has(x.id)) { x.exported_at = now; hit = true; } });
+        if (!hit) return;
+        store.set('savedSentences', JSON.stringify(savedSentences));
+        if (typeof favNoteRefresh === 'function') ids.forEach(favNoteRefresh);
+        if (typeof savedSelBar === 'function') savedSelBar();
+        return;
+      }
+      const notes = cards.filter(c => c.n && c.g).map(c => ({ media: c.g.media, folder: c.g.folder, id: c.n.id }));
+      if (!notes.length) return;
+      const res = await apiPost('/api/export/marked', { notes }).catch(() => null);
+      if (!res || !res.works || typeof savedNotes === 'undefined' || !savedNotes) return;
+      for (const [wkey, list] of Object.entries(res.works)) {
+        if (Array.isArray(list) && savedNotes[wkey]) savedNotes[wkey] = savedKeepPartTitles(list, savedNotes[wkey]);
+      }
+      if (TAB === 'saved' && savedPaneOpen === 'notes') renderSavedNotes();
+      if (typeof savedSelBar === 'function') savedSelBar();
     }
 
     async function exportFollow(job) {

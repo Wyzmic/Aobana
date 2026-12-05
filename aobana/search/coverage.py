@@ -9,6 +9,7 @@ import threading
 import time
 
 from aobana import paths
+from aobana.utils import read_only_uri
 from aobana.search import iplusone
 
 # 1: the first form. Bump it when what a sentence counts changes (iplusone.row_units, analyze).
@@ -202,7 +203,7 @@ def _open(media_on):
     for media, _, kind in CORPORA:
         path = _db_path(media)
         if media_on.get(kind) and paths.is_database(path):
-            conns[media] = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
+            conns[media] = sqlite3.connect(read_only_uri(path), uri=True, check_same_thread=False)
     return conns
 
 
@@ -280,7 +281,7 @@ def _count_chunk(media, table, db_path, items):
     vocab = _WORKER["vocab"]
     conn = _WORKER["conns"].get(db_path)
     if conn is None:
-        conn = _WORKER["conns"][db_path] = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = _WORKER["conns"][db_path] = sqlite3.connect(read_only_uri(db_path), uri=True)
     out = []
     for sid, key, spans in items:
         c = [0, 0, 0, 0, 0, 0]

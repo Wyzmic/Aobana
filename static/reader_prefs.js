@@ -22,6 +22,8 @@
       pad_x_px: 32,
       pad_y_px: 12,
       image_scale: 80,
+      page_image: 'default',
+      page_image_scale: 80,
       furigana: 'on',
       writing_mode: 'auto',
       layout: 'paginated',
@@ -92,6 +94,29 @@
       return `<div class="rm-set-row rm-line-pause">
             <span class="rm-set-label">${esc(t(label))}</span>
             <div class="seg seg-fit">${btns}</div>${range}${lock ? `<div class="seg-why">${esc(t('line_pause_what'))} ${t('line_pause_locked_' + lock)}</div>` : ''}
+          </div>`;
+    }
+    // The size of a book's images in page view: 既定 draws each as the book sets it, never past the
+    // page; 指定 fits each in that share of the page, as 画像の大きさ does in scroll view
+    // (reader_layout.js rmResizeEpubImages), and starts where scroll view's does, at 80%
+    const RM_PAGE_IMAGE = { min: 25, max: 100, step: 5, start: 80 };
+    function rmPageImageScale(p) {
+      const v = Number(p && p.page_image_scale);
+      return Number.isFinite(v) && v >= RM_PAGE_IMAGE.min && v <= RM_PAGE_IMAGE.max ? Math.round(v) : RM_PAGE_IMAGE.start;
+    }
+    // One row for Reading mode's panel and Settings: 既定 / 指定, and with 指定 its slider under them
+    function rmPageImageHtml(p, setJs, rangeEvents, label = 'rm_image_scale') {
+      const custom = p.page_image === 'custom';
+      const s = rmPageImageScale(p);
+      const btns = [['default', 'rm_image_default'], ['custom', 'rm_image_custom']].map(([v, key]) =>
+        `<button type="button" class="seg-btn ${(custom ? 'custom' : 'default') === v ? 'active' : ''}" onclick="${setJs(v)}">${esc(t(key))}</button>`).join('');
+      const range = custom ? `<div class="rm-range-row">
+              <input type="range" min="${RM_PAGE_IMAGE.min}" max="${RM_PAGE_IMAGE.max}" step="${RM_PAGE_IMAGE.step}" value="${s}" aria-label="${esc(t(label))}" ${rangeEvents}>
+              <span class="rm-range-val">${s}%</span>
+            </div>` : '';
+      return `<div class="rm-set-row rm-page-image">
+            <span class="rm-set-label">${esc(t(label))}</span>
+            <div class="seg seg-fit">${btns}</div>${range}
           </div>`;
     }
     // Why an audiobook's 指定 cannot be chosen anywhere, for Settings: no book's silence is found and

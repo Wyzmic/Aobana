@@ -344,3 +344,33 @@ def api_index_stop():
 def api_index_status():
     since = request.args.get("since", "")
     return jsonify(library.index_status(int(since) if since.isdigit() else None, request.args.get("run")))
+
+
+# Which audiobook reads which book (search/pairing.py): the Overview's 書籍の音声 card
+def _pair_dbs():
+    return server.get_audio_db(), server.get_db()[1]
+
+
+@app.route("/api/library/pairs", methods=["GET"])
+def api_library_pairs():
+    from aobana.search import pairing
+    audio, epub = _pair_dbs()
+    return jsonify(pairing.summary(audio, epub, library.busy_reason))
+
+
+@app.route("/api/library/pairs/run", methods=["POST"])
+def api_library_pairs_run():
+    from aobana.search import pairing
+    server._require_page()
+    reason = pairing.start(library.busy_reason)
+    if reason:
+        return jsonify({"error": reason, **pairing.status()}), 409
+    return jsonify({"started": True, **pairing.status()})
+
+
+@app.route("/api/library/pairs/stop", methods=["POST"])
+def api_library_pairs_stop():
+    from aobana.search import pairing
+    server._require_page()
+    pairing.stop()
+    return jsonify(pairing.status())

@@ -78,6 +78,11 @@ def _shared(a, b):
     return total
 
 
+def _scope_job_at(item):
+    at, job = item
+    return at, _scope_job(job)
+
+
 def _scope_job(job):
     names, rows, disk, exact_of, reserved, loose_keys, unpack = job
     order = lambda n: (n in exact_of, rank(n, rows[n], disk))
@@ -119,7 +124,7 @@ def _scope_job(job):
 
 
 def recommend(rows, disk, unpack, subplz_sets, progress=None, workers=1):
-    pulse = progress or (lambda: None)
+    pulse = progress or (lambda **_: None)
     readable = {n: r for n, r in rows.items() if not r.get('error') and r['n'] > 0}
     out, dropped, reserved = [], set(), set()
     for keep, copies in subplz_sets(list(readable)):
@@ -151,8 +156,9 @@ def recommend(rows, disk, unpack, subplz_sets, progress=None, workers=1):
         elif not copy:
             loose.append(name)
     loose_keys = {n: unpack(readable[n]['keys']) for n in loose}
+    shows = sorted(by_scope)
     def jobs():
-        for scope in sorted(by_scope):
+        for at, scope in enumerate(shows):
             pulse()
             names = sorted(by_scope[scope], key=lambda n: (n not in exact_of, n not in reserved, rank(n, readable[n], disk)))
             near = {}
@@ -161,13 +167,21 @@ def recommend(rows, disk, unpack, subplz_sets, progress=None, workers=1):
                 for n in names:
                     lines.update(unpack(readable[n]['keys']))
                 near = {n: own for n, own in loose_keys.items() if not lines.isdisjoint(own)}
-            yield (names, {n: readable[n] for n in names}, {n: disk[n] for n in names if n in disk} if disk else disk,
-                   {n: exact_of[n] for n in names if n in exact_of}, reserved.intersection(names), near, unpack)
+            yield at, (names, {n: readable[n] for n in names}, {n: disk[n] for n in names if n in disk} if disk else disk,
+                       {n: exact_of[n] for n in names if n in exact_of}, reserved.intersection(names), near, unpack)
     from aobana.utils import parallel_map, stop_requested
     loose_best, final = {}, {}
-    for scope_out, scope_final, scope_twins, loose_hits in parallel_map(
-            _scope_job, jobs(), max(1, min(workers, len(by_scope))), stop=stop_requested):
-        pulse()
+    # Each show counted by its files as it ends, so the step shows a time left (7.6-8.1 s on the dev
+    # library with none before; counted in order, one large show held the count for 6 s as the time rose).
+    # Its lists are read now: a long one comes in a spool file, removed after this step (preparation.dispose).
+    parts, counted, files = {}, 0, sum(len(by_scope[s]) for s in shows)
+    for at, (scope_out, scope_final, scope_twins, loose_hits) in parallel_map(
+            _scope_job_at, jobs(), max(1, min(workers, len(by_scope))), ordered=False, stop=stop_requested):
+        parts[at] = (list(scope_out), scope_final, list(scope_twins), loose_hits)
+        counted += len(by_scope[shows[at]])
+        pulse(done=counted, total=files)
+    for at in sorted(parts):
+        scope_out, scope_final, scope_twins, loose_hits = parts[at]
         out.extend(scope_out)
         final.update(scope_final)
         twins.extend(scope_twins)
