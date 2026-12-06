@@ -15,7 +15,7 @@
       if (!saved) try { saved = JSON.parse(sessionStorage.getItem(key) || '{}'); } catch (e) {}
       if (!saved || typeof saved !== 'object') saved = {};
       // Opened at a line: the file as it reads, no search or folds from an earlier visit
-      if (at) saved = {};
+      if (at || mediaFresh) saved = {};
       // Opened by a click (a part of the path, a row, a tab), not ←, → or Back: the page without its search, at the top
       else if (saved.q && !keepsSearch()) saved = { ...saved, q: '', y: 0, top: null, loaded: 0 };
       const parts = path.split('/').filter(Boolean);
@@ -91,7 +91,9 @@
       } else {
         document.documentElement.classList.remove('rm-booting');
       }
-      // 「読書モード」 for a folder of .txt and .md files, or one such file, as on a book's page.
+      // 「読書モード」 for a folder of .txt and .md files, or one such file, as on a book's page. A folder's place
+      // is asked for at once, so the button is drawn with its label (続きから読む) rather than changed after.
+      const rmEntryReq = !file && typeof rmLoadEntryState === 'function' ? rmLoadEntryState('custom', path) : null;
       const showReaderButton = (on, extra) => {
         const allow = on || (typeof rmExtraCustomReadable === 'function' && rmExtraCustomReadable(path, file, extra));
         const row = head.querySelector('.custom-rm-row');
@@ -100,7 +102,7 @@
         head.querySelector('h1').insertAdjacentHTML('afterend', `<div class="media-detail-meta-row custom-rm-row">${rmEntryButtonHTML('custom', path)}</div>`);
         const btn = document.getElementById('rm-entry-btn');
         if (file) btn.dataset.file = file;
-        else rmRefreshEntryButton('custom', path);
+        else if (rmEntryReq) rmEntryReq.then(d => rmApplyEntryState(path, d));
       };
       window.addEventListener('pagehide', save);
       document.addEventListener('click', e => { if (e.target.closest('a')) save(); }, true);
@@ -172,6 +174,9 @@
         if (mode === 'content' && document.getElementById('custom-exact')?.checked) p.set('exact', 'on');
         if (mode === 'content' && document.getElementById('custom-ruby-only')?.checked) p.set('ruby_only', 'on');
         const done = reset && mode === 'content' && p.get('q') ? searching(gen) : () => {};
+        // Until the first answer (about 1 s on a phone for a big folder), the loading line, not 「これ以上ありません」 over an empty page
+        if (reset && !results.firstElementChild && loading.style.display !== 'flex')
+          results.innerHTML = `<div class="status-line" style="padding:2em;text-align:center;">${esc(t('loading'))}</div>`;
         try {
           const r = await fetch('/api/custom/folder?' + p, { signal: controller.signal });
           if (r.status === 499) return;
@@ -360,7 +365,7 @@
       const back = !at && saved.top && results.querySelector(`.custom-line[data-rowid="${CSS.escape(saved.top.rowid)}"]`);
       if (target) goToTargetLine(target);
       else if (back) window.scrollBy(0, back.getBoundingClientRect().top - saved.top.dy);
-      else requestAnimationFrame(() => window.scrollTo(0, saved.y || 0));
+      else await new Promise(done => requestAnimationFrame(() => { window.scrollTo(0, saved.y || 0); done(); }));
       if (file) watchPages();
       setTitle(file ? (fileTitle || fileName) : (path || category));
     }

@@ -27,6 +27,7 @@ html:not(.rm-open) .audio-bar.topbar:has(.audio-speed.open) { z-index: 905; }
 .card .context .audio-context-line > .audio-play { font-size: inherit; line-height: inherit; height: 1lh; margin: 0; justify-content: flex-start; }
 .card .context .audio-context-line > span { grid-column: 2; min-width: 0; }
 .card .context .audio-context-line.audio-playing { box-shadow: none; }
+.rm-note-item-quote.audio-playing { box-shadow: none; border-left: 3px solid var(--accent); padding-left: calc(0.55em - 1px); }
 :is(.episode-line.audiobook-line, .episode-line.book-voice-line) { --ink-drop: 0.02em; align-items: flex-start; }
 :is(.episode-line.audiobook-line, .episode-line.book-voice-line) > .main-sentence { flex: 1 1 auto; min-width: 0; }
 :is(.episode-line.audiobook-line, .episode-line.book-voice-line) > .actions-box { align-self: flex-start; height: 1.372em; position: relative; top: var(--ink-drop); }
@@ -311,63 +312,66 @@ html.rm-open .audio-speed-panel { z-index: 970; }
 .rm-topbar .sq-btn.rm-topbar-play.lit { color: var(--accent-text); }
 .rm-topbar .rm-topbar-play svg { width: 17px; height: 17px; }
 
-#reading-mode .rm-audio-section .audiobook-line {
+#reading-mode .rm-epub-root .audiobook-line {
   display: flex; align-items: baseline; gap: 0.4em; line-height: inherit;
-  padding: 0 0.35em; margin: 0 -0.35em; border: none; border-radius: 5px; background: transparent;
+  padding-block: 0; padding-inline: 0.35em; margin-block: 0; margin-inline: -0.35em; border: none; border-radius: 5px; background: transparent;
 }
-#reading-mode .rm-audio-section .audiobook-line + .audiobook-line { margin-top: var(--rm-para-gap, 0.55em); }
-#reading-mode .rm-audio-section .audiobook-line > .main-sentence { flex: 1; min-width: 0; font-size: inherit; line-height: inherit; padding-right: 0; }
-#reading-mode .rm-audio-section .audiobook-line > .icon-btn.audio-play {
+#reading-mode .rm-epub-root .audiobook-line + .audiobook-line { margin-block-start: var(--rm-para-gap, 0.55em); }
+#reading-mode .rm-epub-root .audiobook-line > .main-sentence { flex: 1; min-width: 0; font-size: inherit; line-height: inherit; padding-right: 0; }
+#reading-mode .rm-epub-root .audiobook-line > .icon-btn.audio-play {
   display: inline-flex; align-items: center; justify-content: flex-start; flex: none;
-  font-size: inherit; line-height: inherit; width: max(0.85rem, 0.92em); height: 1lh;
+  font-size: inherit; line-height: inherit; inline-size: max(0.85rem, 0.92em); block-size: 1lh;
   padding: 0; margin: 0; border: 0; border-radius: 0; background: none; align-self: baseline;
   color: var(--rm-muted, var(--text-muted)); position: relative; top: calc(max(0.425rem, 0.46em) - 0.371em);
   opacity: 0.55; transition: opacity 0.15s, color 0.15s;
 }
-#reading-mode .rm-audio-section .audiobook-line > .rm-sub-ts {
+#reading-mode .rm-epub-root .audiobook-line > .rm-sub-ts {
   block-size: auto; justify-content: flex-end; position: relative; top: calc(0.364em - 0.371 * var(--rm-font-size, 20px));
 }
-#reading-mode .rm-audio-section .audiobook-line > .icon-btn.audio-play svg { width: max(0.85rem, 0.92em); height: max(0.85rem, 0.92em); }
-#reading-mode .rm-audio-section .audiobook-line > .icon-btn.audio-play:focus-visible,
-#reading-mode .rm-audio-section .audiobook-line.audio-playing > .icon-btn.audio-play { color: var(--accent-text); background: none; }
+#reading-mode .rm-epub-root .audiobook-line > .icon-btn.audio-play svg { width: max(0.85rem, 0.92em); height: max(0.85rem, 0.92em); }
+#reading-mode .rm-epub-root .audiobook-line > .icon-btn.audio-play:focus-visible,
+#reading-mode .rm-epub-root .audiobook-line.audio-playing > .icon-btn.audio-play { color: var(--accent-text); background: none; }
 @media (hover: hover) {
-  #reading-mode .rm-audio-section .audiobook-line > .icon-btn.audio-play:hover { color: var(--accent-text); background: none; }
+  #reading-mode .rm-epub-root .audiobook-line > .icon-btn.audio-play:hover { color: var(--accent-text); background: none; }
 }
-#reading-mode .rm-audio-section .audiobook-line > .actions-box {
-  display: inline-flex; align-items: center; flex-shrink: 0; height: 1lh; margin: 0; align-self: baseline;
+#reading-mode .rm-epub-root .audiobook-line > .actions-box {
+  display: inline-flex; align-items: center; flex-shrink: 0; block-size: 1lh; margin: 0; align-self: baseline;
   position: relative; top: calc(max(0.425rem, 0.46em) - 0.371em); opacity: 0.55; transition: opacity 0.15s;
 }
-#reading-mode .rm-audio-section .audiobook-line > .actions-box > .icon-btn.audio-copy {
+#reading-mode .rm-epub-root .audiobook-line > .actions-box > .icon-btn.audio-copy {
   display: inline-flex; align-items: center; justify-content: center; flex: none;
   width: 1.45em; height: 1.45em; padding: 0; margin: 0; font-size: max(0.85rem, 0.92em);
   background: none; border: 0; border-radius: 0.3em; color: var(--rm-muted, var(--text-muted));
 }
-#reading-mode .rm-audio-section .audiobook-line > .actions-box > .icon-btn.audio-copy:focus-visible {
+#reading-mode .rm-epub-root .audiobook-line > .actions-box > .icon-btn.audio-copy:focus-visible {
   color: var(--accent-text); background: color-mix(in srgb, currentColor 12%, transparent);
 }
 @media (hover: hover) {
-  #reading-mode .rm-audio-section .audiobook-line > .actions-box > .icon-btn.audio-copy:hover {
+  #reading-mode .rm-epub-root .audiobook-line > .actions-box > .icon-btn.audio-copy:hover {
     color: var(--accent-text); background: color-mix(in srgb, currentColor 12%, transparent);
   }
 }
-#reading-mode .rm-audio-section .audiobook-line > .actions-box > .icon-btn.audio-copy svg { width: 1em; height: 1em; }
-#reading-mode .rm-audio-section .audiobook-line:is(:focus-within, .audio-playing) > :is(.actions-box, .audio-play) { opacity: 1; }
+#reading-mode .rm-epub-root .audiobook-line > .actions-box > .icon-btn.audio-copy svg { width: 1em; height: 1em; }
+#reading-mode .rm-epub-root .audiobook-line:is(:focus-within, .audio-playing) > :is(.actions-box, .audio-play) { opacity: 1; }
 @media (hover: hover) {
-  #reading-mode .rm-audio-section .audiobook-line:hover > :is(.actions-box, .audio-play) { opacity: 1; }
+  #reading-mode .rm-epub-root .audiobook-line:hover > :is(.actions-box, .audio-play) { opacity: 1; }
 }
-#reading-mode .rm-audio-section .own-mark { color: var(--accent-text); }
-#reading-mode .rm-audio-section .own-mark:focus-visible { color: var(--accent-text); }
+#reading-mode .rm-epub-root .own-mark { color: var(--accent-text); }
+#reading-mode .rm-epub-root .own-mark:focus-visible { color: var(--accent-text); }
 @media (hover: hover) {
-  #reading-mode .rm-audio-section .own-mark:hover { color: var(--accent-text); }
+  #reading-mode .rm-epub-root .own-mark:hover { color: var(--accent-text); }
 }
-#reading-mode .rm-audio-section .audiobook-line.audio-playing { background: transparent; box-shadow: none; position: relative; isolation: isolate; }
-#reading-mode .rm-audio-section .audiobook-line.audio-playing::before {
+#reading-mode .rm-epub-root .audiobook-line.audio-playing { background: transparent; box-shadow: none; position: relative; isolation: isolate; }
+#reading-mode .rm-epub-root .audiobook-line.audio-playing::before {
   content: ''; position: absolute; inset-inline: 0; inset-block: calc((1lh - 1em) / 2 - 0.2em); z-index: -1;
   background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); border-radius: 5px; pointer-events: none;
 }
-#reading-mode .rm-stage:not(.rm-furi-off) .rm-audio-section .audiobook-line.audio-playing:has(rt)::before {
+#reading-mode .rm-stage:not(.rm-furi-off) .rm-epub-root .audiobook-line.audio-playing:has(rt)::before {
   inset-block-start: calc((1lh - 1em) / 2 - 0.9em);
 }
+#reading-mode .rm-stage.rm-vertical .rm-epub-root .audiobook-line > :is(.icon-btn.audio-play, .actions-box, .rm-sub-ts) { top: 0; }
+#reading-mode .rm-stage.rm-vertical .rm-epub-root .audiobook-line.audio-playing::before { box-shadow: inset 0 3px var(--accent); }
+#reading-mode .rm-stage.rm-paginated .rm-page-content .audiobook-line { break-inside: avoid; -webkit-column-break-inside: avoid; }
 
 .rm-toc-sub { padding: 6px 8px; border-bottom: 1px solid var(--rm-border, var(--border-color)); }
 .rm-toc-filter-wrap { padding: 6px 8px; border-bottom: 1px solid var(--rm-border, var(--border-color)); }

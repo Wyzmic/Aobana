@@ -14,6 +14,7 @@ from aobana.indexing.process_tree import OwnedProcess
 
 from aobana import paths
 from aobana.search import coverage
+from aobana.server import keep_awake
 from aobana.utils import media_walk, read_only_uri, FILTER_COLUMNS, count_rows, filtered_rows, outdated_sources, missing_tables, ALLOW_REMOVAL_FLAG, JSONL_FLAG, name_key, trim_outdated, ruby_outdated, MEDIA_TABLES
 
 _LOCK = threading.Lock()
@@ -402,6 +403,7 @@ def settings_view_data():
             "search_workers": search_workers_facts(),
             "subtitle_tags": paths.subtitle_tags(), "search_own_words": paths.search_own_words(),
             "line_pause": paths.line_pause(), "silence_scan": silence_scan_facts(),
+            "keep_awake": keep_awake.facts(),
             "custom_trim": paths.custom_trim(), "custom_trim_pending": _custom_trim_pending(),
             "custom_ruby": paths.custom_ruby(), "custom_ruby_pending": _custom_ruby_pending(),
             "console_shown": paths.console_shown(), "console_kind": console_kind(),
@@ -1060,6 +1062,21 @@ def set_silence_scan(value):
         else:
             cfg["silence_scan"] = False
     return paths.update_config(change)
+
+
+def set_keep_awake(value):
+    if not isinstance(value, bool):
+        return "bad_keep_awake"
+
+    def change(cfg):
+        if value:
+            cfg["keep_awake"] = True
+        else:
+            cfg.pop("keep_awake", None)
+    error = paths.update_config(change)
+    if not error:
+        keep_awake.refresh()
+    return error
 
 
 def silence_scan_facts():
@@ -1833,6 +1850,11 @@ def _search_index_run(running):
 
 
 def _run(stages, outdated=False, tables=False, allow_removal=False):
+    with keep_awake.held():
+        _run_stages(stages, outdated, tables, allow_removal)
+
+
+def _run_stages(stages, outdated=False, tables=False, allow_removal=False):
     _release_handles()
     if not _STATE.get('run_id'):
         _set(run_id=uuid.uuid4().hex)
@@ -2051,6 +2073,11 @@ def _read_analysis_line(line):
 
 
 def _run_analysis(only, keep_running=False):
+    with keep_awake.held():
+        return _run_analysis_steps(only, keep_running)
+
+
+def _run_analysis_steps(only, keep_running=False):
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1",
                AOBANA_STOP_FILE=_stop_file("check"))
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0

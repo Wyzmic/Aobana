@@ -35,9 +35,26 @@
           <button class="btn" type="button" onclick="dismissNotice(${Number(n.id)}, this)">${esc(t('close'))}</button>
         </div>`).join('');
       if (box.dataset.html === html) return;
+      const ids = list.map(n => String(n.id));
+      const known = (box.dataset.ids || '').split(',');
+      if (ids.some(id => !known.includes(id))) taskStackNewest(box);
+      box.dataset.ids = ids.join(',');
       box.dataset.html = html;
       box.innerHTML = html;
     }
+    // The notices at the bottom right stand in the order they came, as in a notification centre: the
+    // newest lowest, pushing the older ones up; the difficulty count under them all (app.css #task-stack).
+    // A box joining the stack is the newest, and so are the index and check notices when one more comes
+    let taskStackTurn = 0;
+    function taskStackNewest(el) {
+      if (el && el.id !== 'coverage-notice') el.style.order = String(++taskStackTurn);
+    }
+    document.addEventListener('DOMContentLoaded', () => {
+      const stack = document.getElementById('task-stack');
+      if (stack) new MutationObserver(changes => changes.forEach(m => m.addedNodes.forEach(n => {
+        if (n.nodeType === 1) taskStackNewest(n);
+      }))).observe(stack, { childList: true });
+    });
     function renderCoverageNotice(cov) {
       cov = cov || {};
       const counting = !!cov.running;

@@ -66,12 +66,28 @@
     // Where Back, Forward, a reload or the path bar's ← and → put this page back, for its first frame
     // (app.js#goToKeptPlace); a Custom file and a page reopening Reading mode keep their own boot
     function mediaKeptY() {
-      if (PARAMS.get('folder') && PARAMS.get('media') === 'custom') return 0;
+      if (mediaFresh) return 0;
+      // A Custom page's own place (custom.js), unless it opens at a line, or opens Reading mode again
+      if (PARAMS.get('folder') && PARAMS.get('media') === 'custom') {
+        if (PARAMS.get('at') || PARAMS.get('at_note')) return 0;
+        let c = readMediaEntry();
+        if (!c) try { c = JSON.parse(sessionStorage.getItem('aobana_custom:' + mediaUrl()) || 'null'); } catch (e) {}
+        if (!c || (c.q && !keepsSearch())) return 0;
+        let reading = false;
+        try { reading = sessionStorage.getItem('aobana_rm_open') === '1'; } catch (e) {}
+        return c.reader && reading ? 0 : c.y > 0 ? c.y : 0;
+      }
       let kept = readMediaEntry();
       // The list opened from the bar comes back where it was left too, unless it held a search (initMediaTab)
       if (!kept && !PARAMS.get('folder')) {
         try { kept = JSON.parse(sessionStorage.getItem(MEDIA_LIST_STATE) || 'null'); } catch (e) {}
         if (kept && !keepsSearch() && (kept.q || kept.hits)) kept = null;
+      }
+      // A work page come back to from the bar, as initMediaDetail puts it back: the first frame stands there,
+      // the bar stuck (it showed at the top, floating, then jumped)
+      if (!kept && PARAMS.get('folder')) {
+        const st = readMediaState();
+        if (st && st.url === mediaUrl()) kept = st;
       }
       return kept && !kept.reader && kept.y > 0 ? kept.y : 0;
     }
@@ -83,7 +99,7 @@
     }
     function findMediaEntry() {
       const s = (history.state && typeof history.state === 'object') ? history.state : {};
-      if (!keepsSearch()) return null;
+      if (mediaFresh || !keepsSearch()) return null;
       const url = mediaUrl(), page = mediaPageKey();
       const mine = v => v && (v.page ? v.page === page : v.url === url) ? { ...v, url } : null;
       try {
@@ -112,6 +128,22 @@
       try { to = sessionStorage.getItem(MEDIA_RETURN); sessionStorage.removeItem(MEDIA_RETURN); } catch (e) {}
       return !!to && to === location.pathname + location.search;
     })();
+    // The page's own name in the path, tapped: the page opened again as new, with nothing kept from before
+    // (no search, no open chapter, no place), at its top
+    const MEDIA_FRESH = 'aobana_media_fresh';
+    const mediaFresh = (() => {
+      let to = null;
+      try { to = sessionStorage.getItem(MEDIA_FRESH); sessionStorage.removeItem(MEDIA_FRESH); } catch (e) {}
+      return !!to && to === location.pathname + location.search;
+    })();
+    document.addEventListener('click', e => {
+      const a = e.target.closest && e.target.closest('.path-bar a.path-here');
+      if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      const here = location.pathname + location.search;
+      try { sessionStorage.setItem(MEDIA_FRESH, here); } catch (err) {}
+      location.assign(here);
+    });
     document.addEventListener('click', e => {
       const a = e.target.closest && e.target.closest('.path-bar a.path-back');
       if (!a || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -864,7 +896,7 @@
     function mediaPathBar(crumbs, backHref, reveal = '') {
       const parts = crumbs.map((c, i) => i < crumbs.length - 1
         ? `<a class="path-part" href="${esc(c.href)}" draggable="false">${esc(c.label)}</a>`
-        : `<span class="path-current"><span class="path-part path-here" aria-current="page">${esc(c.label)}</span><span class="path-reveal">${reveal}</span></span>`);
+        : `<span class="path-current"><a class="path-part path-here" href="${esc(mediaUrl())}" draggable="false" aria-current="page">${esc(c.label)}</a><span class="path-reveal">${reveal}</span></span>`);
       const next = pathTrail(crumbs);
       const forward = next
         ? `<a class="path-back" href="${esc(next)}" draggable="false" aria-label="${esc(t('path_forward'))}" title="${esc(t('path_forward'))}">→</a>`
@@ -1072,16 +1104,21 @@
         document.getElementById('media-detail-meta').innerHTML =
           `${it.author ? `<div class="muted">${esc(it.author)}</div>` : ''}<div class="media-detail-meta-row"><div class="media-stats">${statPills(it)}</div>${rmEntryButtonHTML(it.media, folder)}</div>`;
         pathBar.querySelector('.path-reveal').innerHTML = revealIconHTML(it.media, '', folder);
-        rmRefreshEntryButton(it.media, folder);
       };
+      // The Reading mode button's label (読書モード or 続きから読む) comes with the chapters, before the page shows
+      const rmReq = typeof rmLoadEntryState === 'function'
+        ? (media === 'all' ? libReq.then(lib => rmLoadEntryState((((lib && lib.items) || [])[0] || {}).media, folder)) : rmLoadEntryState(media, folder))
+        : null;
       try {
-        const [ep, lib] = await Promise.all([
+        const [ep, lib, rmData] = await Promise.all([
           fetch(`/api/episodes?folder=${encodeURIComponent(folder)}&media=${encodeURIComponent(media)}`)
             .then(async r => (await busyAnswer(r)) ? { busy: true } : r.json()),
           media === 'all' ? libReq : null,
+          rmReq,
         ]);
+        if (rmData && mediaDetailFolder === folder) rmApplyEntryState(folder, rmData);
         if (media === 'all') showLib(lib);
-        else libReq.then(showLib);
+        const libShown = media === 'all' ? null : libReq.then(showLib);
         // An index run holding the database: the busy line, never an empty list
         if (ep.busy) { document.getElementById('results').innerHTML = busyLine('2em'); return; }
         mediaDetailFiles = ep.files || [];
@@ -1094,7 +1131,7 @@
         }
         renderEpisodesList(mediaDetailFiles);
         const entry = readMediaEntry();
-        const state = entry ? { ...entry, url: mediaUrl() } : readMediaState();
+        const state = mediaFresh ? null : entry ? { ...entry, url: mediaUrl() } : readMediaState();
         if (rmJump) {
           document.getElementById('main-loading').style.display = 'none';
           await openReadingMode(rmJump);
@@ -1105,6 +1142,9 @@
           document.getElementById('main-loading').style.display = 'none';
           await restoreMediaState(clean ? withoutSearch(state) : state);
         }
+        // The counts beside the Reading mode button come before the page shows, when quick: drawn after, they
+        // pushed the button sideways. A slow count (the Media list still counting) does not hold the page.
+        if (libShown) await Promise.race([libShown, new Promise(done => setTimeout(done, 300))]);
         saveMediaState();
       } catch (e) {
         if (!isCancel(e)) document.getElementById('results').innerHTML = `<div class="error-text">${esc(t('load_failed'))}</div>`;
@@ -1501,6 +1541,42 @@
            }
            saveMediaState();
        } catch(e) {}
+    }
+
+    // Media's tab tapped while open: to the page's real top. An episode or file opened at a line has lines above
+    // it not loaded yet; each load puts them above without moving the screen, and the scroll goes on to the top
+    // after each, until none is left. Each frame takes a share of the way left: a smooth scroll the browser runs
+    // stopped at the first load (a new one to the same top was taken as the one already ended). A touch, the
+    // wheel or a key stops it.
+    let mediaTopRun = 0;
+    function mediaToTop() {
+      const run = ++mediaTopRun;
+      const UP = '#results .ep-sentinel-up, #results .custom-sentinel-up';
+      const events = ['wheel', 'touchstart', 'keydown', 'pointerdown'];
+      const stop = () => { if (run === mediaTopRun) mediaTopRun++; };
+      const end = () => events.forEach(ev => window.removeEventListener(ev, stop, { capture: true }));
+      events.forEach(ev => window.addEventListener(ev, stop, { passive: true, capture: true }));
+      let waiting = performance.now();
+      const step = () => {
+        if (run !== mediaTopRun) return end();
+        const y = window.scrollY;
+        // The next mark met going up (a closed episode keeps its mark, hidden): the scroll waits with it a third of
+        // the way down the screen until its lines come, as a frame's step could pass over it unseen
+        let floor = 0, marks = 0;
+        for (const el of document.querySelectorAll(UP)) {
+          if (el.offsetParent === null) continue;
+          const top = el.getBoundingClientRect().top + y;
+          if (top < y + window.innerHeight) { marks++; floor = Math.max(floor, Math.floor(top - window.innerHeight / 3)); }
+        }
+        if (y > floor + 1) {
+          waiting = performance.now();
+          window.scrollTo({ top: Math.max(floor, Math.floor(y - Math.max(40, y * 0.16))), behavior: 'instant' });
+        } else if (!marks) return end();
+        // A load that never comes (an index run holding the database, an error) leaves the page there
+        else if (performance.now() - waiting > 10000) return end();
+        requestAnimationFrame(step);
+      };
+      requestAnimationFrame(step);
     }
 
     async function loadEarlierLines(sentinel) {

@@ -203,13 +203,19 @@ def api_quit():
                 pass
         else:
             _sync_kept_tab()
-    stopping = bool(library.stop_indexing()) | bool(library.stop_analysis())
+    from aobana.search import pairing
+    matching = bool(pairing.status()["running"])
+    if matching:
+        pairing.stop()
+    stopping = bool(library.stop_indexing()) | bool(library.stop_analysis()) | matching
 
     def leave():
         end = time.monotonic() + (QUIT_WAIT if stopping else 0)
-        while time.monotonic() < end and library.busy_reason():
+        while time.monotonic() < end and (library.busy_reason() or pairing.status()["running"]):
             time.sleep(0.2)
         time.sleep(1.0)
+        from aobana.server import keep_awake
+        keep_awake.release_all()
         os._exit(0)
     threading.Thread(target=leave, daemon=True).start()
     return jsonify({"ok": True, "stopping": stopping})

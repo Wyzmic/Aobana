@@ -31,11 +31,11 @@
       return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
     }
 
-    // A line as text: its words without the furigana, a speaker's name only where the card shows it in the line
+    // A line as text: its words without the furigana, and without what the page says to leave out (exportOmits)
     function exportPlainLine(html) {
       const doc = new DOMParser().parseFromString(`<!doctype html><body>${html || ''}`, 'text/html');
       doc.body.querySelectorAll('rt, rp').forEach(el => el.remove());
-      if (typeof copyOmits === 'function') doc.body.querySelectorAll('*').forEach(el => { if (el.isConnected && copyOmits(el)) el.remove(); });
+      if (typeof exportOmits === 'function') doc.body.querySelectorAll('*').forEach(el => { if (el.isConnected && exportOmits(el)) el.remove(); });
       doc.body.querySelectorAll('br').forEach(el => el.replaceWith('\n'));
       return doc.body.textContent.replace(/[ \t]+\n/g, '\n').trim();
     }
@@ -85,6 +85,9 @@
         audio,
         match: g.media !== 'audio' && quote ? { text: quote, work: g.folder, media: g.media, place: { media: g.media, note: at } } : null,
         ctx: { media: g.media, note: at },
+        // How its lines join into one: a book's and an audiobook's are sentences of a paragraph, a
+        // subtitle's cues, a manga page's blocks and a Custom file's lines a line each
+        join: g.media === 'epub' || g.media === 'audio' ? '' : '\n',
         n,
         g,
         name: [g.folder, savedShortPart(n.part_title || n.file, g.folder)].filter(Boolean).join(' '),
@@ -119,12 +122,41 @@
       return md ? [...out.map(l => l.replace(/\s*\n\s*/g, ' ')), ''] : out;
     }
 
-    // A note's quote in the lines it stands on: {pre, q, post}, those lines whole with the quote
-    // among them; null where the quote is not in them as shown (with its furigana, say)
-    function exportQuoteIn(cx, q) {
-      const text = cx.at.join('');
-      const k = q ? text.indexOf(q) : -1;
-      return k < 0 ? null : { pre: text.slice(0, k), q, post: text.slice(k + q.length) };
+    // A quote in bold inside its line, as a Markdown reader shows it: ** beside a mark (「 。 、) counts
+    // only with a space or another mark on its far side (CommonMark), so a mark at the quote's edge goes
+    // outside the bold where a letter stands beyond it: 彼は「**行く**」と, not 彼は**「行く」**と
+    function exportMdBold(pre, q, post) {
+      const mark = c => !!c && /[\p{P}\p{S}]/u.test(c), space = c => !c || /\s/.test(c);
+      const loose = c => space(c) || mark(c);
+      let a = 0, b = q.length;
+      while (a < b && (space(q[a]) || (mark(q[a]) && !loose(a ? q[a - 1] : pre.slice(-1))))) a++;
+      while (b > a && (space(q[b - 1]) || (mark(q[b - 1]) && !loose(b < q.length ? q[b] : post[0])))) b--;
+      if (a >= b) return exportMdText(pre + q + post);
+      return `${exportMdText(pre + q.slice(0, a))}**${exportMdText(q.slice(a, b))}**${exportMdText(q.slice(b) + post)}`;
+    }
+
+    // A note's quote in the lines it stands on: {pre, q, post}, those lines whole (joined by `join`)
+    // with the quote among them, a quote over two lines found across their break (a saved quote
+    // has one space where the text had a break); null where the quote is not in them as shown
+    // (with its furigana, say)
+    function exportQuoteIn(cx, q, join = '') {
+      const text = cx.at.join(join);
+      if (!q) return null;
+      const k = text.indexOf(q);
+      if (k >= 0) return { pre: text.slice(0, k), q, post: text.slice(k + q.length) };
+      const kept = [];
+      for (let i = 0; i < text.length; i++) if (!/\s/.test(text[i])) kept.push(i);
+      const bare = kept.map(i => text[i]).join(''), want = q.replace(/\s+/g, '');
+      const at = want ? bare.indexOf(want) : -1;
+      if (at < 0) return null;
+      const from = kept[at], to = kept[at + want.length - 1] + 1;
+      return { pre: text.slice(0, from), q: text.slice(from, to), post: text.slice(to) };
+    }
+
+    // A note's own lines, read with the plan whether or not the export takes the lines around, its
+    // quote marked in them as it was selected
+    function exportNoteLines(i) {
+      return exportState.kind === 'notes' ? exportContextOf(i) : null;
     }
 
     // The sentence first: in Markdown its heading, where it is from under it in smaller italics, a
@@ -155,20 +187,25 @@
       return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
     }
 
-    // A note's context in place of its quote line (rmFormatNotes' around): the line its quote is on
-    // marked, the quote in 「」 (bold in Markdown) inside it; for a memo with none, the line it is on.
-    // A quote not found in its line as shown keeps its own line after the context
+    // A note's lines in place of its quote line (rmFormatNotes' around): the whole line or lines its
+    // quote is on, the quote in 「」 (bold in Markdown) inside them; for a memo with no quote, the
+    // line it is on. With the context, the lines around too, its own marked ▶ (bold in Markdown). A
+    // quote not found in its line as shown keeps its own line after them
     function exportNoteAround(n, q, md) {
-      if (!exportWithContext()) return null;
       const i = exportState.cards.findIndex(c => c.n === n);
-      const cx = i >= 0 ? exportContextOf(i) : null;
-      if (!cx) return null;
-      if (!q) return exportAroundLines(cx, cx.at.join(' '), md);
+      const got = i >= 0 ? exportNoteLines(i) : null;
+      if (!got) return null;
+      const around = exportWithContext();
+      const cx = around ? got : { ...got, before: [], after: [] };
+      const join = exportState.cards[i].join;
+      const whole = cx.at.join(join);
+      const plain = md ? `${exportMdText(whole)}  ` : whole;
       const [open, close] = LANG === 'ja' ? ['「', '」'] : ['"', '"'];
-      const at = exportQuoteIn(cx, q);
-      if (at) return exportAroundLines(cx, md ? `${exportMdText(at.pre)}**${exportMdText(at.q)}**${exportMdText(at.post)}  `
-        : `▶ ${at.pre}${open}${at.q}${close}${at.post}`, md, true);
-      return [...exportAroundLines(cx, cx.at.join(' '), md), md ? `> ${q}` : `${open}${q}${close}`];
+      const at = q ? exportQuoteIn(cx, q, join) : null;
+      if (at) return exportAroundLines(cx, md ? `${exportMdBold(at.pre, at.q, at.post)}  `
+        : `${around ? '▶ ' : ''}${at.pre}${open}${at.q}${close}${at.post}`, md, true);
+      const lines = around ? exportAroundLines(cx, whole, md) : exportAroundLines(cx, plain, md, true);
+      return q ? [...lines, md ? `> ${q}` : `${open}${q}${close}`] : lines;
     }
 
     // Each work's notes as the Notes drawer copies them (rmFormatNotes), under the export's title. In
@@ -242,13 +279,15 @@
     let exportPlanAbort = null;
     async function exportPlan(seq) {
       const context = exportWithContext();
-      const items = exportState.cards.map(c => ({ audio: c.audio, match: c.match, ...(context ? { context: c.ctx } : {}) }));
+      // A note's own lines are read with or without the lines around (exportNoteLines)
+      const lines = context || exportState.kind === 'notes';
+      const items = exportState.cards.map(c => ({ audio: c.audio, match: c.match, ...(lines ? { context: c.ctx } : {}) }));
       let plan = { ffmpeg: !(typeof MEDIA_BOOT !== 'undefined' && MEDIA_BOOT.ffmpeg === false), audio: 0, matched: 0, bytes: 0, blocked: null }, failed = false;
       exportPlanAbort?.abort();
       const abort = exportPlanAbort = new AbortController();
       try {
         const res = await fetch('/api/export/plan', { method: 'POST', headers: { 'Content-Type': 'application/json', ...API_HEADERS }, signal: abort.signal,
-          body: JSON.stringify({ items, context, context_audio: context && exportWithContextAudio(), client: clientToken }) }).then(okJson);
+          body: JSON.stringify({ items, context: lines, context_audio: context && exportWithContextAudio(), client: clientToken }) }).then(okJson);
         if (res && !res.error) plan = res; else failed = true;
       } catch (e) {
         // A look stopped by a newer one, or by the window closing, draws nothing
@@ -341,8 +380,8 @@
           <div class="export-choice-head">
             <h4>${esc(t(label))}</h4>
             <div class="seg seg-fit export-format">
-              <button type="button" class="seg-btn ${on ? 'active' : ''}" aria-pressed="${on}" onclick="${press}(true)">${esc(t('lib_cache_on'))}</button>
               <button type="button" class="seg-btn ${on ? '' : 'active'}" aria-pressed="${!on}" onclick="${press}(false)">${esc(t('lib_cache_off'))}</button>
+              <button type="button" class="seg-btn ${on ? 'active' : ''}" aria-pressed="${on}" onclick="${press}(true)">${esc(t('lib_cache_on'))}</button>
             </div>
           </div>
         </div>`;
@@ -360,8 +399,9 @@
         : t(savedNotesKind === 'quotes' ? 'saved_quotes_count' : 'saved_notes_count', { n: fmt(s.cards.length) });
       // One work's list names the work before its count
       const lead = s.one ? s.what : (s.scope ? `${s.scope} · ${count}` : count);
-      // Text is written at once from what the window has: with the context on, once it is read
-      const off = s.busy || !!blocked || (exportWithContext() && (!s.plan || s.plan.failed));
+      // Text is written at once from what the window has: with the context on, once it is read; notes
+      // once their own lines are, or their read failed (the quotes alone then)
+      const off = s.busy || !!blocked || (exportWithContext() && (!s.plan || s.plan.failed)) || (s.kind === 'notes' && !s.plan);
       m.querySelector('#export-body').innerHTML = `
         ${lead ? `<p class="export-what">${esc(lead.length > 80 ? lead.slice(0, 80) + '…' : lead)}</p>` : ''}
         ${blocked ? `<p class="export-msg warn">${esc(t('export_err_media', { folder: blocked }))}</p>` : ''}
@@ -438,12 +478,16 @@
         const name = Array.isArray(s.plan.names) ? s.plan.names[i] : null;
         if (out.found && typeof name === 'string' && name) out.voice = name;
       } else if (withAudio) Object.assign(out, { audio: c.audio, match: c.match });
+      const own = exportNoteLines(i);
+      if (own) {
+        // A note's quote inside the line or lines it is on: the whole of them, the quote marked
+        // (parts); a memo with no quote, the line it is on
+        const at = out.sentence ? exportQuoteIn(own, out.sentence, c.join) : null;
+        if (at) Object.assign(out, { sentence: at.pre + at.q + at.post }, at.pre || at.post ? { parts: [at.pre, at.q, at.post] } : {});
+        if (!out.sentence) out.sentence = own.at.join(c.join);
+      }
       const cx = exportWithContext() ? exportContextOf(i) : null;
       if (cx) {
-        // A note's quote inside the line it is on: the whole line, the quote marked (parts)
-        const at = s.kind === 'notes' && out.sentence ? exportQuoteIn(cx, out.sentence) : null;
-        if (at && (at.pre || at.post)) Object.assign(out, { sentence: at.pre + at.q + at.post, parts: [at.pre, at.q, at.post] });
-        if (!out.sentence) out.sentence = cx.at.join('\n');
         const lines = [...cx.before, out.sentence, ...cx.after];
         // Its lines' audio a line each, the item's own lines one line here as in `lines`
         const refs = cx.audio && Array.isArray(cx.audio.lines) ? cx.audio.lines : null;
@@ -465,14 +509,18 @@
       const [titleKey, metaKey] = { favorites: ['export_name_favorites', 'export_meta_favorites'], notes: ['export_name_notes', 'export_meta_notes'] }[s.kind];
       if (format === 'html') {
         body.audio = !!withAudio;
+        const words = Object.fromEntries(['ja', 'en'].map(lang => [lang, {
+          ...exportPageLabels(lang),
+          title: exportSay(lang, titleKey),
+          meta: exportSay(lang, metaKey, { n: s.cards.length, date: exportToday() }),
+        }]));
         body.page = {
           lang: LANG,
           title: t(titleKey),
           meta: t(metaKey, { n: fmt(s.cards.length), date: exportToday() }),
-          play_all: t('export_play_all'),
-          note_label: t('export_note_label'),
-          line_label: t('player_play'),
-          voice_label: t('export_voice_label'),
+          ...exportPageLabels(LANG),
+          theme: themeChoice(),
+          words,
           cards: s.cards.map((c, i) => exportPageCard(c, i, withSource, withAudio)),
         };
       } else {
@@ -489,6 +537,9 @@
         exportClose();
         exportNotice(res);
         exportMarkDone(s.kind, s.cards);
+        // An export made from Select mode ends it, its file written: the bar and the ticks go, the items
+        // now marked 書き出し済み
+        if (typeof favPicking !== 'undefined' && favPicking && typeof savedSelToggle === 'function') savedSelToggle(false);
         return;
       }
       exportFailed(res);
@@ -575,7 +626,7 @@
       const box = btn.closest('.export-notice');
       const res = await apiPost('/api/export/open-folder', { file: box?.dataset.file || '' }).catch(() => null);
       if (res && res.ok) return;
-      box.querySelector('.export-notice-text').textContent = res && res.error === 'missing' ? t('reveal_err_gone') : t('reveal_err', { e: (res && res.error) || '' });
+      box.querySelector('.export-notice-text').textContent = res && res.error === 'missing' ? t('reveal_err_gone') : revealErrText(res);
       box.classList.add('warn');
     }
 
@@ -588,6 +639,93 @@
       e.stopPropagation();
       exportClose();
     }, true);
+
+    // A word of i18n.js in one language, whichever the app shows: t() with that language's words and numbers
+    function exportSay(lang, key, vars = {}) {
+      const template = (I18N[lang] && I18N[lang][key]) || I18N.ja[key] || key;
+      const n = vars.n;
+      return template.replace(/\{n\|([^|}]*)\|([^}]*)\}/g, (_, one, many) => (n === 1 ? one : many))
+        .replace(/\{(\w+)\}/g, (m, k) => (k in vars ? (k === 'n' ? Number(n).toLocaleString(lang === 'ja' ? 'ja-JP' : 'en-US') : String(vars[k])) : m));
+    }
+    // What the page's buttons say (routes_export PAGE_LABELS), in one language
+    function exportPageLabels(lang) {
+      const say = key => exportSay(lang, key);
+      return {
+        play_all: say('export_play_all'), note_label: say('export_note_label'), line_label: say('player_play'),
+        voice_label: say('export_voice_label'), pause_label: say('player_pause'), with_context: say('export_context'),
+        play_card: say('export_play_context'), speed_label: say('player_speed'), volume_label: say('player_volume'),
+        slower_label: say('player_slower'), faster_label: say('player_faster'), theme_label: say('theme_label'),
+        theme_paper: say('theme_paper'), theme_haze: say('theme_haze'), theme_night: say('theme_night'),
+        theme_midnight: say('theme_midnight'),
+      };
+    }
+    // The same, with the title and count line of each kind, for a page the update rewrites
+    function exportUpgradeWords(lang) {
+      return { ...exportPageLabels(lang), name_favorites: exportSay(lang, 'export_name_favorites'), name_notes: exportSay(lang, 'export_name_notes'),
+        meta_favorites: exportSay(lang, 'export_meta_favorites'), meta_notes: exportSay(lang, 'export_meta_notes') };
+    }
+
+    // The pages that Aobana 3.2 and 3.3 wrote are rewritten in today's format, once a run of the server,
+    // each in the language it was written in; a notice at the bottom right shows how far it is, as the
+    // difficulty count's does, and what it did once it ends, until closed
+    // What the update did, a sentence a count, none for a count of 0; a file left is said once, for
+    // every cause, the names in the log
+    function exportUpgradeSaid(st) {
+      const out = [];
+      if (st.upgraded) out.push(t('export_upgraded', { n: fmt(st.upgraded) }));
+      if (st.left) out.push(t(st.upgraded ? 'export_upgrade_left' : 'export_upgrade_left_only', { n: fmt(st.left) }));
+      if (st.readonly) out.push(t('export_upgrade_readonly', { n: fmt(st.readonly) }));
+      return out.join(' ');
+    }
+    function exportUpgradeNotice(st) {
+      let box = document.getElementById('export-upgrade-notice');
+      if (!st || st.dismissed || !(st.finished ? exportUpgradeSaid(st) : st.total)) { if (box) box.remove(); return; }
+      const state = st.finished ? 'finished' : 'running';
+      if (!box || box.dataset.state !== state) {
+        if (!box) {
+          box = document.createElement('div');
+          box.id = 'export-upgrade-notice';
+          box.setAttribute('role', 'status');
+          document.getElementById('task-stack').insertBefore(box, document.getElementById('coverage-notice'));
+        }
+        box.dataset.state = state;
+        box.className = 'task-notice' + (st.finished && st.left ? ' warn' : '');
+        box.innerHTML = st.finished
+          ? `<span>${esc(exportUpgradeSaid(st))}</span>
+             <button class="btn" type="button">${esc(t('close'))}</button>`
+          : `<div><div>${esc(t('export_upgrading'))}</div><div class="progress"><div></div></div><div class="progress-text"></div></div>`;
+        box.querySelector('button')?.addEventListener('click', () => {
+          box.remove();
+          exportUpgradeCall({ dismiss: true }).catch(() => {});
+        });
+      }
+      if (!st.finished) {
+        box.querySelector('.progress > div').style.width = (100 * st.done / st.total).toFixed(1) + '%';
+        box.querySelector('.progress-text').textContent = t('export_upgrade_count', { done: fmt(st.done), total: fmt(st.total) });
+      }
+    }
+    function exportUpgradeCall(body) {
+      return fetch('/api/export/upgrade-pages', body ? { method: 'POST', headers: { 'Content-Type': 'application/json', ...API_HEADERS },
+        body: JSON.stringify(body) } : {}).then(okJson);
+    }
+    // The first page of a run starts it 3 s after it loads, out of the way of the page's own loading;
+    // every page after (another tab) shows the notice as it stands at once, until it is closed
+    async function exportUpgradePages() {
+      let st = await exportUpgradeCall().catch(() => null);
+      if (st && !st.started) {
+        await new Promise(r => setTimeout(r, 3000));
+        st = await exportUpgradeCall({ labels: { ja: exportUpgradeWords('ja'), en: exportUpgradeWords('en') }, theme: themeChoice() }).catch(() => null);
+      }
+      while (st && !st.finished && !st.dismissed) {
+        exportUpgradeNotice(st);
+        await new Promise(r => setTimeout(r, 700));
+        st = await exportUpgradeCall().catch(() => null);
+      }
+      exportUpgradeNotice(st);
+    }
+    document.addEventListener('DOMContentLoaded', () => {
+      if (window.top === window) exportUpgradePages();
+    });
 
     // A favorite's own export button beside ★ on お気に入り (cards.js puts it in each card)
     function exportOneButtonHTML(id) {

@@ -45,7 +45,7 @@
         </ul>
 
         <h2>2. インデックスを作成する</h2>
-        <p><a href="/?tab=library">ライブラリ</a>タブで「インデックス作成」を押すと、すべての文を解析して検索用のデータベースを作ります。大きなライブラリでは数分以上かかることがあります。進行状況には処理段階と保存済みのファイル数が表示されます。「中止」しても保存済みの結果は残り、同じ操作を実行すると続きから処理できます。2回目以降は追加・変更・削除されたファイルだけを処理します。ファイルを入れ替えたら、もう一度押してください。</p>
+        <p><a href="/?tab=library">ライブラリ</a>タブで「インデックス作成」を押すと、すべての文を解析して検索用のデータベースを作ります。大きなライブラリでは数分以上かかることがあります。進行状況には処理段階と保存済みのファイル数が表示されます。「中止」しても保存済みの結果は残り、同じ操作を実行すると続きから処理できます。2回目以降は追加・変更・削除されたファイルだけを処理します。ファイルを入れ替えたら、もう一度押してください。設定タブの「詳細」で「インデックス作成中はスリープさせない」をオンにすると、「点検する」「インデックス作成」「照合する」が終わるまで端末がスリープしません（画面は消えることがあります）。</p>
         <p>1つのメディアだけをインデックスするには、ほかのメディアを設定タブでオフにします。字幕・書籍・オーディオブック・カスタムのファイルが増えるときは、作成前にデータベースの大きさと所要時間の見積もりが出ます（漫画だけのときは見積もりなしですぐに始まります）。データベースの合計が 10 GB を超えそうなときは、検索が遅くなるため、始める前に確認が表示されます。「ライブラリの点検」タブの「点検する」では、字幕・書籍・カスタムから日本語以外のファイルや重複ファイルを探し、選んだものをインデックスから外せます（ファイルは移動も削除もしません）。二か国語の字幕は日本語の部分だけがインデックスされます。</p>
 
         <p>字幕は UTF-8、BOM 付き UTF-16、Shift-JIS、EUC-JP、ISO-2022-JP に対応し、時刻の小数点はカンマとピリオドの両方を読めます。拡張子が .srt でも ASS の内容を認識します。「点検する」で、一部を読めなかったファイル、読めないファイル、日本語の行がないファイルを確認できます。「次回の対象にする」は一覧の字幕を次の「インデックス作成」で読み直す対象として保存します。押しただけではインデックスは始まりません。「UTF-8 に変換」は元のファイルをバックアップしてから変換し、もう一度点検します。検索への反映には「インデックス作成」が必要です。「最適化する」は、ファイルを読み直さずに検索用の表を準備します。</p>
@@ -85,12 +85,13 @@
 
         <h2>読書モード</h2>
         <p>字幕・書籍・漫画の作品ページでは「読書モード」で元のファイル（字幕・EPUB・mokuro）をそのまま読めます（元のファイルが読めないときはインデックス済みのテキストを案内付きで表示します）。カスタムでは .txt と .md のフォルダとファイルのページに「読書モード」があり、インデックス済みのテキストを読みます。オーディオブックでは作品ページの「読書モード」で章ごとに読め、文の前の ▶ でその文から章の終わりまで、上のバーの「ここから最後まで再生」で次の章や巻へ続けて再生できます。検索結果の「読書モードで開く」でも、その文から開けます。「この作品を検索」（Q キー、Ctrl+F、Mac では ⌘F）は、作品の中でその語を含む文を順に一覧し、押した文へ移動します。「完全一致」と「ルビのみ」は検索タブと同じです。表示形式（ページ送り・スクロール）は文字方向とは別の設定で、字幕は「スクロール」、書籍・漫画・カスタムは「ページ送り」が既定です（オーディオブックは横書き・スクロール専用）。読み進めた位置は作品ごとに自動で保存されます。しおりは100件まで挟めます（B キーで今の位置に挟む・外す）。しおりは「目次」の「しおり」タブと保存タブに並びます。「メモ」（N キー）で今の位置にメモを残せ、先に文を選ぶとその文を引用にします（引用だけでも保存できます）。メモや本文をコピーでき、ふりがなを含めるかやメモを Markdown でコピーするかも選べます。読んだ作品とメモは<a href="/?tab=saved">保存</a>タブの「続きから読む」と「読書メモ」にまとまります。位置・しおり・メモは<a href="/?tab=settings#lib-reader-backup">設定</a>タブの「データ」で書き出し・読み込みできます。表示設定は字幕・書籍・漫画・オーディオブック・カスタムで別々で、読書モード内と<a href="/?tab=settings#set-reader">設定</a>タブの「読書モード」の両方から変えられます。</p>
-        <p>ページは ← と →（A と D）で文字方向に合わせて送り、Space と PageDown でも進みます。画面の端のクリック、マウスホイール、タッチ画面のスワイプでも送れ、表示設定で端のクリックとホイールをそれぞれオフにできます。表示設定では本文の幅と高さに加えて、左右と上下の余白（画面の端から本文までの最小の間隔）も決められます。字幕、カスタムのファイル、文字で表示する漫画の縦書きでは、1〜2桁の数字と「!」「?」を1文字分に横に並べ、3桁以上の数字と大文字の略語（NHK など）は1文字ずつ縦向きに組みます。小文字を含む英単語、URL、コードは横倒しのままです。元のファイルから開いた書籍は、そのファイルの組み方のままです。</p>
+        <p>ページは ← と →（A と D）で文字方向に合わせて送り、Space と PageDown でも進みます。オーディオブックと、それと照合した本では、Space で再生・一時停止し、プレーヤーを開いている間は ← と → で前・次の文に移ります。画面の端のクリック、マウスホイール、タッチ画面のスワイプでも送れ、表示設定で端のクリックとホイールをそれぞれオフにできます。表示設定では本文の幅と高さに加えて、左右と上下の余白（画面の端から本文までの最小の間隔）も決められます。字幕、カスタムのファイル、文字で表示する漫画の縦書きでは、1〜2桁の数字と「!」「?」を1文字分に横に並べ、3桁以上の数字と大文字の略語（NHK など）は1文字ずつ縦向きに組みます。小文字を含む英単語、URL、コードは横倒しのままです。元のファイルから開いた書籍は、そのファイルの組み方のままです。</p>
         <p>オーディオブックの「文の間の休止」を「指定」にすると、文ごとに設定した時間だけ止まってから次の文を再生します。文ごとに聞き返したり、声に出してまねたりする間が取れます。メディアと検索の分は<a href="/?tab=settings#set-line-pause-audio">設定</a>タブの「メディア」で、読書モードの分は表示設定で決めます。「指定」は本の無音の所で止まるため、<a href="/?tab=library#lib-silence-scan">ライブラリ</a>タブの「音声の無音を調べる」をオンにしてインデックスを作成した本で使えます（音声 100 時間につき約 1〜4 分かかります）。</p>
 
         <h2>保存と書き出し</h2>
         <p><a href="/?tab=saved">保存</a>タブの「お気に入り」には ★ を付けた文が並び、メモはその文の下に表示されます。メモは「編集」で直せ、メモのない文には「メモを追加」があります。並び順（新しい順・古い順・作品順・メモ付きを先に）を選べ、2つ以上の作品の文があるときは作品で絞り込めます。</p>
         <p>「お気に入り」と「読書メモ」の「書き出す」で、一覧全体または1件をファイルに保存します。「選択」で選んだものだけを書き出すこともでき、「未書き出しを選択」はまだ書き出していないものを選びます。書き出したものには「書き出し済み」と日付が付きます。「テキストで書き出す」は .txt・.md・.html（音声なし）、「音声付きで書き出す」は音声の入った1つの HTML ページで、インターネットなしでも再生できます（音声があるのはオーディオブックの文と、同じ作品のオーディオブックが読んでいる文です）。「前後の文を含める」（既定でオン）で、各項目の前後の文も入ります。お気に入りでは「出典を含める」をオフにすると、作品名と場所を省きます。ファイルはダウンロードされず、書き出しフォルダ（インストール版は <code>Documents/Aobana/Exports</code>、スマートフォンは Aobana フォルダの <code>exports</code>）に保存されます。通知の「開く」で開けます。</p>
+        <p>見出しの横の「書き出しフォルダを開く」でその一覧の書き出しフォルダを開けます（スマートフォンを除く）。音声付きのページには専用のプレーヤーがあり、各行の ▶、「すべて再生」、速さと音量を使えます。Space で再生・一時停止、← と → で前・次の行に移ります（まだ何も再生していなければ、Space で画面にある最初のカードから再生します）。どのページも、上のボタンで Aobana の4種類のテーマを選べ、「あ」「A」のボタンでページの表示を日本語と英語で切り替えられます（カードの文はそのままです）。3.2 と 3.3 で書き出したページと以前の読書メモの書き出しは、3.4 を初めて起動したときに新しい形式に書き直され、元のファイルは Aobana のデータフォルダの <code>export-backup</code> に残ります。</p>
 
         <p><b>Q</b> で、検索・メディア・保存・ライブラリの表示中の検索欄や絞り込み欄に移り、入力内容を選択できます。</p>
         <h2>ショートカット</h2>
@@ -108,7 +109,7 @@
         <p>Anki の「ツール → アドオン」で「アドオンを入手...」を押し、上のコードを入力するとインストールできます。AnkiAutoImage のコードから作り始めました。</p>
 
         <h2>表示と設定</h2>
-        <p>言語、テーマ、アクセントは「設定 → 一般」で変えられます。ショートカット一覧は ? キー、右上のボタン（パソコン）、このガイドの上のボタンで開けます。</p>
+        <p>言語、テーマ、アクセント、アニメーションは「設定 → 一般」で変えられます。アニメーションをオフにすると、フェードやスライドがすぐに終わります。ショートカット一覧は ? キー、右上のボタン（パソコン）、このガイドの上のボタンで開けます。</p>
 
         <h2>アプリの終了</h2>
         <p>上部バーの右端にある ✕ を押して選びます。ブラウザのタブを閉じるだけでは止まりません。</p>
@@ -116,6 +117,7 @@
           <li><b>Aobana を終了</b> — Aobana を止め、そのウィンドウを閉じます。使ったタブは開いたまま「Aobana を終了しました」と表示され、次に起動したときに「検索」を開きます。ブラウザは、何も操作していないタブしかページから閉じられません。</li>
           <li><b>タブを残して終了</b> — タブはそのページのまま残り、次に起動すると、新しいタブを開かずにそのタブを使います。</li>
         </ul>
+        <p>インデックス作成、ライブラリの点検、照合の実行中は終了しません。先にそれを中止してください。</p>
         <p>Aobana は「露草 / Aobana」という名前のウィンドウ（macOS と Linux ではターミナル）で動いていて、最初は最小化されています。そのウィンドウを閉じても終了します。表示したいときは、「設定 → 一般」で「コンソールウィンドウ」（macOS と Linux では「ターミナル」）を「表示」にします。</p>
 
         <h2>スマートフォン（Android）</h2>
@@ -172,7 +174,7 @@ Custom folder/
         </ul>
 
         <h2>2. Build the index</h2>
-        <p>Press "Index library" in the <a href="/?tab=library">Library</a> tab. Every sentence is analyzed into a search database; a large library can take much longer than a few minutes. Progress shows the current phase and committed files. Stop keeps completed work; run the same operation again to continue. Later runs only process files that were added, changed or removed, so run it again whenever your files change.</p>
+        <p>Press "Index library" in the <a href="/?tab=library">Library</a> tab. Every sentence is analyzed into a search database; a large library can take much longer than a few minutes. Progress shows the current phase and committed files. Stop keeps completed work; run the same operation again to continue. Later runs only process files that were added, changed or removed, so run it again whenever your files change. With "Stay awake while indexing" on, in Settings → Advanced, the device does not go to sleep until "Check", "Index library" or "Match" finishes (the screen may still turn off).</p>
         <p>To index one media only, turn the others off in the Settings tab. When subtitles, books, audiobooks or Custom files were added, you first see how large the databases will get and how long it will take (manga alone starts at once, with no estimate); past 10 GB in total, Aobana asks before it starts, as searches get slower. "Check" on the "Library Check" tab finds subtitles, books and Custom files that are not Japanese, and duplicates, and leaves the ones you tick out of the index (nothing is moved or deleted). Bilingual subtitles are indexed with their Japanese part only.</p>
 
         <p>Subtitles can be UTF-8, UTF-16 with a BOM, Shift-JIS, EUC-JP or ISO-2022-JP. Times with a comma or a dot are both read, and an ASS file named .srt is still read as ASS. Check library lists files it could not read fully, files it cannot read, and files with no Japanese lines. "Add to next index" marks the listed subtitles to be read again at the next "Index library"; it does not start indexing. "Convert to UTF-8" keeps a copy of each original file, converts it, and checks the library again. Run "Index library" afterwards to update search. "Optimize tables" prepares the search tables without reading your files again.</p>
@@ -212,12 +214,13 @@ Custom folder/
 
         <h2>Reading mode</h2>
         <p>On subtitle, book and manga pages, press "Reading mode" to read from the original file (subtitle, EPUB or mokuro); if the file cannot be read, indexed text is shown with a notice. In Custom, folders and files of .txt and .md have "Reading mode" too, and it reads their indexed text. In Audiobooks, "Reading mode" on a book's page reads it chapter by chapter: ▶ before a sentence plays from it to the chapter's end, and "Play from here to the end" in the top bar plays on through the next chapters and volumes. "Open in Reading mode" on a search result opens it at that sentence. "Search this work" (Q, Ctrl+F, or ⌘F on a Mac) lists, in order, the work's sentences that have a word, and goes to the one you press. "Exact" and "Ruby only" work as in Search. The layout (Paginated or Scroll) is its own setting, apart from the writing direction: subtitles default to "Scroll", books, manga and Custom to "Paginated" (audiobooks are horizontal and scroll-only). Your reading progress is saved automatically for each work. A work holds up to 100 bookmarks (B adds one at your place, or removes it). They are listed in the "Bookmarks" tab of Contents and in the Saved tab. "Notes" (the N key) keeps a note at your place, with the text you selected first as its quote (a quote can also be saved on its own). Notes and the text can be copied with or without furigana, and notes can be copied as plain text or Markdown. The works you read and their notes are listed under "Continue reading" and "Reading notes" in the <a href="/?tab=saved">Saved</a> tab. Places, bookmarks and notes can be exported and imported under "Data" in <a href="/?tab=settings#lib-reader-backup">Settings</a>. Display options are kept separately for subtitles, books, manga, audiobooks and Custom, and can be changed inside Reading mode or under "Reading mode" in <a href="/?tab=settings#set-reader">Settings</a>.</p>
-        <p>← and → (or A and D) turn the page in the direction the text runs, and Space and Page Down go forward. Clicking the screen's edges, the mouse wheel and swiping on a touch screen turn pages too; Display turns the edge clicks and the wheel off separately. Besides the text's width and height, Display sets the side and top-and-bottom margins: the least space between the screen's edge and the text. In vertical subtitles, Custom files and manga shown as text, 1–2 digits and ! or ? sit side by side in one character's space; longer numbers and abbreviations in capitals (NHK) stand upright one character at a time. Words with small letters, URLs and code stay sideways. A book shown from its own file keeps that file's layout.</p>
+        <p>← and → (or A and D) turn the page in the direction the text runs, and Space and Page Down go forward. In an audiobook or a book matched with one, Space plays and pauses, and while its player is open ← and → go to the sentence before or after. Clicking the screen's edges, the mouse wheel and swiping on a touch screen turn pages too; Display turns the edge clicks and the wheel off separately. Besides the text's width and height, Display sets the side and top-and-bottom margins: the least space between the screen's edge and the text. In vertical subtitles, Custom files and manga shown as text, 1–2 digits and ! or ? sit side by side in one character's space; longer numbers and abbreviations in capitals (NHK) stand upright one character at a time. Words with small letters, URLs and code stay sideways. A book shown from its own file keeps that file's layout.</p>
         <p>With an audiobook's "Pause between sentences" set to "Custom", the audio stops for the time you set after each sentence, then plays the next: time to repeat each sentence, or to say it aloud. Media and Search take theirs from "Media" in the <a href="/?tab=settings#set-line-pause-audio">Settings</a> tab, and Reading mode from Display. "Custom" stops where the book is silent, so it works for books indexed with "Find silences in the audio" on, in the <a href="/?tab=library#lib-silence-scan">Library</a> tab (about 1 to 4 minutes per 100 hours of audio).</p>
 
         <h2>Saved and exports</h2>
         <p>In the <a href="/?tab=saved">Saved</a> tab, "Favorites" lists the sentences you starred, each note under its sentence. "Edit" changes a note, and a sentence without one has "Add a note". You can choose the order (Newest first, Oldest first, By work, With notes first), and pick one work when your favorites come from two or more.</p>
         <p>"Export" in Favorites and Reading notes saves the whole list, or one item, as a file. "Select" lets you tick items and export only those, and "Tick not exported" ticks the ones not exported yet. What an export wrote shows "Exported" and the day. "Export as text" writes .txt, .md or .html (no audio); "Export with audio" writes one HTML page with the audio inside, which plays without the internet (audiobook sentences have audio, and so does any line its work's audiobook also reads). "Include the context", on by default, adds the lines around each item. For favorites, turning "Include where it's from" off leaves out each sentence's title and place. Nothing is downloaded: the file goes to the export folder (<code>Documents/Aobana/Exports</code> for the installed app, <code>exports</code> in the Aobana folder on a phone). "Open" in the notice opens it.</p>
+        <p>"Open exports folder", beside the heading, opens that list's folder (not on a phone). A page with audio has its own player: ▶ on each line, "Play all", a speed and a volume. Space plays and pauses, ← and → go a line back or on; with nothing played yet, Space starts the first card on the screen. On every page, a button at the top picks one of Aobana's four themes, and the あ / A button puts the page's own words in Japanese or English (the cards stay as written). Pages exported by 3.2 and 3.3, and earlier reading notes exports, are rewritten in the new format the first time 3.4 starts; the originals stay in <code>export-backup</code> in Aobana's data folder.</p>
 
         <p><b>Q</b> focuses and selects the visible search or filter field on Search, Media, Saved and Library. It is a quick way to start again.</p>
         <h2>Keyboard shortcuts</h2>
@@ -235,7 +238,7 @@ Custom folder/
         <p>To install it, open "Tools → Add-ons" in Anki, press "Get Add-ons..." and enter the code above. It started from AnkiAutoImage's code.</p>
 
         <h2>Appearance and settings</h2>
-        <p>Language, theme and accent are in Settings → General. The keyboard shortcuts open with the ? key, the button at the top right (on a computer) or the button at the top of this guide.</p>
+        <p>Language, theme, accent and Animations are in Settings → General; with Animations off, fades and slides end at once. The keyboard shortcuts open with the ? key, the button at the top right (on a computer) or the button at the top of this guide.</p>
 
         <h2>Quitting</h2>
         <p>Press the ✕ at the right of the top bar and choose. Closing the browser tab does not stop Aobana.</p>
@@ -243,6 +246,7 @@ Custom folder/
           <li><b>Quit Aobana</b>: stops Aobana and closes its window. A tab you have used stays open and says Aobana has quit; the next time you start Aobana, it opens Search. Browsers let a page close only a tab nothing was done in.</li>
           <li><b>Quit and keep tabs</b>: the tabs stay on their page, and the next start uses them instead of opening a new tab.</li>
         </ul>
+        <p>While an index, a library check or a match is running, Aobana does not quit: stop it first.</p>
         <p>Aobana runs in a window titled "露草 / Aobana" (a Terminal window on macOS and Linux), minimized at first. Closing that window quits too. To see it, set "Console window" ("Terminal window" on macOS and Linux) to "Shown" in Settings → General.</p>
 
         <h2>On a phone (Android)</h2>

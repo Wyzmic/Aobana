@@ -1,3 +1,9 @@
+    // The page's own search (not a title picked in it) while its answer is awaited, by its generation
+    let pageSearchGen = 0;
+    // A search put back where it was left (Back, a reload: app.js#goToKeptPlace, index.html) holds that place while
+    // its answer is awaited and its card is put back, however long, its loading line in view (app.css). An answer
+    // past 4 s let it go: the top, the bar floating, then a jump back with the answer
+    function searchHoldsPlace() { return pageSearchGen > 0 || searchReturnRunning; }
     async function initFetch(inPage) {
       const q = PARAMS.get('q');
       setTitle(q ? t('title_results', { q }) : t('tab_search'));
@@ -36,6 +42,7 @@
         }
       }
       const gen = searchGen;
+      if (!inPage) pageSearchGen = gen;
       const clearResults = () => {
         if (gen !== searchGen) return;
         updateCountNote(null);
@@ -121,11 +128,14 @@
             if (gen === searchGen) {
               clearResults();
               document.documentElement.classList.remove('search-return');
+              // The error line in view, not under a place held for results that will not come
+              releaseKeptPlace();
               document.getElementById('results').innerHTML = `<div class="status-line error-text" style="padding:2em;">${esc(t('error'))}</div>`;
             }
         }
       } finally {
         serverSearchInFlight = Math.max(0, serverSearchInFlight - 1);
+        if (pageSearchGen === gen) pageSearchGen = 0;
         // The page being left keeps its spinner until the next page shows (core.js pageLeaving)
         if (gen === searchGen && !pageLeaving()) {
           clearTimeout(holdTimer);
@@ -133,7 +143,9 @@
           document.getElementById('results').style.minHeight = '';
         }
         if (currentSearchController && !currentSearchController.signal.aborted && !pageLeaving()) {
-            document.getElementById('main-loading').style.display = 'none';
+            // The page's search leaves it, if shown, while its card is put back, until the cards show
+            // (cards.js#restoreSearchReturn): the page went blank between the two, 0.6 s on a phone
+            if (inPage || !searchReturnRunning) document.getElementById('main-loading').style.display = 'none';
         }
       }
     }
@@ -271,6 +283,10 @@
         try {
           const p = await fetch(`/api/search/progress?${qs}&seed=${searchSeed}&client=${encodeURIComponent(clientToken)}&status=1`).then(r => r.json());
           if (gen !== live() || epoch !== searchEtaGeneration) return;
+          // The 3 s are the search's own, by the server's clock: a reload or a return joins the search it ran
+          // (core.js searchSeed), whose share then shows at once. It showed nothing for 3 s, after 18% before the
+          // reload
+          if (p.running && p.elapsed >= 3 && searchWorkerTimer !== null) { clearTimeout(searchEtaTimer); poll(); return; }
           const active = document.getElementById('search-workers-active');
           const key = p.delay > 0 ? 'search_workers_active' : 'search_workers_active_now';
           if (active) active.textContent = p.running && p.workers > 1
@@ -795,6 +811,15 @@
       const results = document.getElementById('results');
       const pieces = () => [...form.querySelectorAll(':scope > .search-input-wrap, .search-options > :not(input[type=hidden])')];
       let lastY = window.scrollY;
+      // Until the reader first touches, scrolls the wheel, clicks or presses a key, a scroll is the page putting
+      // itself back (a reload, Back: cards.js#holdCardAt), not the reader's: the row neither shows nor hides on it,
+      // and comes in hidden. A card put back a few pixels higher read as a scroll up, the row shown under the bar
+      let readerMoved = false;
+      const moved = () => {
+        readerMoved = true;
+        ['wheel', 'touchstart', 'pointerdown', 'keydown'].forEach(ev => window.removeEventListener(ev, moved, true));
+      };
+      ['wheel', 'touchstart', 'pointerdown', 'keydown'].forEach(ev => window.addEventListener(ev, moved, { capture: true, passive: true }));
       let fullH = form.offsetHeight;
       let baseMB = parseFloat(getComputedStyle(form).marginBottom) || 0;
       const update = () => {
@@ -821,7 +846,7 @@
         form.style.setProperty('--stick-top', barRect.height + 'px');
         form.style.setProperty('--stick-gap', Math.max(0, gap) + 'px');
         if (pin && !pinned) {
-          if (phone.matches && window.scrollY >= lastY) {
+          if (phone.matches && (window.scrollY >= lastY || !readerMoved)) {
             form.style.transition = 'none';
             form.classList.add('pin-away');
             requestAnimationFrame(() => requestAnimationFrame(() => { form.style.transition = ''; }));
@@ -851,6 +876,8 @@
         const typing = window.visualViewport && visualViewport.height < window.innerHeight * 0.8;
         if (!pin || !phone.matches || typing) {
           form.classList.remove('pin-away');
+          lastY = y;
+        } else if (!readerMoved) {
           lastY = y;
         } else if (Math.abs(y - lastY) > 4) {
           form.classList.toggle('pin-away', y > lastY);

@@ -1,5 +1,73 @@
 # Changelog
 
+## 3.4: Audiobooks in vertical text and page view, exported pages with their own player, and staying awake while indexing
+
+### Enhancements
+
+- **Audiobooks in vertical text and page view**, set in Reading mode's **Display** as for a book. The sentence playing stays on screen, and in page view the page turns with it.
+- **Exported pages have their own player.** A page exported with audio has a **▶** before each line, **Play all**, **Play with context** on each card, a speed from 0.25× to 3× and a volume. Space plays and pauses, and ← and → go to the line before or after; with nothing played yet, Space starts the first card on the screen.
+- **Stay awake while indexing.** A switch under **Settings → Advanced**, off by default. On, the computer or phone does not go to sleep until **Check**, **Index library** or **Match** finishes. The screen may still turn off, and closing a laptop's lid still puts it to sleep. On a phone, the end of a run lets go of Termux's wake lock, even one you took yourself. Where the system offers no way to do this, the switch is greyed out.
+
+**Reading mode**
+
+- In an audiobook or a book matched with one, Space plays and pauses, and while the player is open ← and → (A and D) go to the sentence before or after, following the text direction, also after a click on a button of the player bar. With the player closed, ← and → turn pages, and Space plays from the last sentence played if it is on screen, or else from the first sentence on screen.
+- **Jump** on a reading note, in Reading mode's notes or in **Saved**, lights what the note holds, as a search result's jump lights its sentence: the text you selected, or the sentence where a note without a selection was written. In scroll view it sits in the middle of the screen; a passage taller than the screen shows from its start.
+- **Continue reading** lights the saved place in scroll view: the first character at the top of the screen, to the end of its sentence.
+- A new **Writing direction** or **Layout** lights the sentence you were on, since a page of the other kind holds more or less text and starts elsewhere.
+- A book matched with its audiobook follows the sentence playing as an audiobook does, scrolling a little before the sentence nears the edge of the screen, in vertical text too. With **Follow text** off, the page moves or turns only when the sentence runs off it.
+
+**Saved and exports**
+
+- A reading note's export keeps the sentence or line it was written on, in every media, with or without **Include the context**. The text you selected is marked in it: in the page's text color with the rest of the line dimmed, between 「」 in `.txt`, and in bold in `.md`.
+- An exported page has a theme button with Aobana's four themes, and opens in the theme the app had when you exported it, following your device's light or dark mode if the app did. A small square button, **あ** or **A**, switches the page's own words between Japanese and English; the cards stay as written. Neither choice is kept: the page opens as before the next time.
+- **Open exports folder**, beside the heading of **Favorites** and **Reading notes**, opens the folder that list's exports go to (not on a phone). Where that folder would overlap a media folder, it is not made, and a line under the button says so.
+- Pages exported by 3.2 and 3.3, and reading notes exported before as a page, `.txt` or `.md`, are rewritten once in the new format, so they get the player, the theme and language buttons, and the notes' whole lines. Each file keeps its date and is copied first to `export-backup` in Aobana's data folder; a notice at the bottom right shows the progress. A file that cannot be rewritten, or one made read-only, stays as it was, and the notice says how many.
+
+**Settings and the app**
+
+- **Animations**, under **Settings → General → Appearance**, on by default. Off, every fade and slide ends at once; scrolling stays smooth.
+- **Quit** no longer stops a running index, library check or **Match**: Aobana stays open and says to stop it first.
+- **Audio for books** shows how much of a book each matched audiobook reads as a percentage, such as **80.00% of sentences found**.
+- The databases folder in **Settings → Advanced** lists the database sizes on one line.
+- On a title's page in **Media**, its name in the path at the top opens the page again as new: at the top, every chapter closed, with no search.
+- Notices at the bottom right stack in the order they came: the newest at the bottom, pushing the older ones up.
+
+### Bug Fixes
+
+- In an EPUB whose title page also names the next chapter, a chapter could end at its first file, leaving the rest of its text out of Reading mode. The chapter now runs to its last line.
+- **Repeat**, in a book matched with its audiobook, repeated only part of a sentence that the audiobook reads in several. It now repeats the whole sentence that is lit.
+- With **Repeat** on, ← or → onto a sentence shorter than the one repeating played it once, then repeated the sentence after it. It now repeats the sentence you moved to.
+- Pressing **▶** on a sentence in a book could move the page. The sentence now stays where it is.
+- In a book matched with its audiobook, in page view, a page the audio turned left the footer's page and percentage where you had last turned by hand, and saved that place. They now follow the page the audio is on.
+- Pausing just as a line started, such as ← then Space at once, paused it, and then the line played anyway. The pause now holds.
+- Dragging the bar in the Mac's **Now Playing** jumped back to where it was. The audio now goes to where you drag it.
+- The sentence playing lost its mark when a display setting changed. It now stays marked.
+- Audio playing in the **Media** tab kept playing when Reading mode opened. It now stops, and a book's audio stops when Reading mode closes.
+- The saved place in scroll view showed a sliver of the line above it at the top of the screen. The screen now starts with the saved line, whole.
+- Reading mode's short messages appeared over the **▶** of the player bar. They now appear above it.
+- In horizontal text, labels that a book sets out to the left, such as those of a colophon, could be cut off at the edge of the page. They now show whole.
+- A long run of text with no place to break, such as a URL, ran past the edge of Reading mode's page. It now wraps.
+- On a Mac or Linux, a file or folder with a `\` in its name opened in Reading mode, the export and the Library as its indexed text, with a notice that the file was missing. It now opens the file itself.
+- After an export from **Select**, the selection bar stayed open. **Select** now ends once the export is written.
+- A reading note's quote playing in **Saved** drew its blue bar beside the grey edge. The edge itself now turns blue.
+- When a file or folder could not be opened, the message could read "Cannot open it:" with nothing after it, or a code such as `network`. It now gives the reason in words, or says that Aobana cannot be reached.
+- In **Library Check**, a change made while Aobana could not be reached failed with "Error: network", or said the files might have changed. It now says that Aobana cannot be reached, and no other refusal shows a code.
+- **Quit Aobana** after Aobana had already quit said it could not quit. It now says Aobana has already quit.
+- The note under the quit menu was cut to the menu's width and broke inside words. It now lines up with the menu and breaks between words.
+- In Japanese, the page shown after quitting could start a line with を on a phone. Its text now breaks only after 、 and 。 and before 「.
+- "Another program is using the file" appeared at the foot of the page, over the player bar's buttons. It now appears with the other notices at the bottom right.
+- A search for a common word such as する, sorted by **Recommended**, **Shortest** or **Longest**, showed only "Searching..." for its first seconds, with no percentage or time left. It now shows how much it has searched, then "Sorting the results...", then the time left.
+- **Match**'s progress line sat right under its buttons. It now has the same space around it as **Index library**'s.
+- Tapping **Media** at the top of a title's page opened far down stopped at the top of the lines loaded, which then loaded more above. It now goes all the way to the first line, loading the lines above on the way; a touch, the wheel or a key stops it.
+- On a reload, or coming back from another tab, a page in **Media** could show in steps: in **Custom**, the Media list's buttons, then half the page; **Reading mode** changing to **Continue reading**, or pushed aside by the counts; **No more results** near the top; the top bar at the top before jumping to where you were; on a phone, a large folder in **Custom** showed its top and **No more results** before its list came. A page now shows once, drawn and in place.
+- On a reload of a search scrolled down, the sidebar could show above the window, then move down into place, and its title filter could move down as the media buttons appeared above it. The sidebar now stays in place from the start.
+- On a reload of a search scrolled down, or coming back to one, results that took more than 4 seconds showed the top of the page, then jumped back to where you were. The page now stays where you were, with the search's progress shown there, until the results come.
+- A search reloaded while it was still running showed no percentage or time left for its first 3 seconds, though it showed one before the reload. It now shows it at once.
+- On a phone, on a reload of a search scrolled down, or coming back to one, the search box showed under the top bar as if you had scrolled up. It now shows only when you scroll up.
+- On a phone, scrolling back up to the top of a title's page, the path docked under the top bar showed for a moment under the bar as it let go. It now goes back into the page at once.
+- In Chrome and Edge, on a busy computer, the top bar could show for a moment with every tab's name and none selected. The page now appears once the bar is ready.
+- Some on/off switches, in **Settings**, Reading mode's **Display**, the export window and the notes' copy settings, put **On** first. Every switch now reads **Off**, then **On**.
+
 ## 3.3: Audio for books, exports with their context, and the Library tab in three parts
 
 ### Enhancements

@@ -2371,6 +2371,17 @@ def _load_epub_chapter(db_epub, folder, file_key):
                     if hi is not None and fits(cand, hi, other=True):
                         lo_idx, hi_idx = cand, hi
                         break
+            # The next chapter's first line can be a short title that a title page before this
+            # chapter's text says too (a novel's title, alone on its page): taken as the next chapter's start, it ended
+            # the chapter on its first file, a notice of 81 characters, with its 2,766 lines unshown.
+            # Last, the first file from the start holding the chapter's last line ends it, when the
+            # span fits.
+            if lo_idx is None and end_needles:
+                for idx in range(first_start, len(spine)):
+                    if _plain_has(get_plain(idx), end_needles):
+                        if fits(first_start, idx):
+                            lo_idx, hi_idx = first_start, idx
+                        break
             if lo_idx is None:
                 if near_hi is None:
                     return _epub_db_fallback(db_epub, file_key, folder, "end_unmatched", ch_title)

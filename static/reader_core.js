@@ -476,8 +476,11 @@
       return dlg;
     }
 
-    async function openReadingMode({ media, folder, file, page = 0, explicitStart = false, fromRestore = false, target = null, toast = '', back = '', backSeq = 0 }) {
+    async function openReadingMode({ media, folder, file, page = 0, explicitStart = false, fromRestore = false, resume = false, target = null, toast = '', back = '', backSeq = 0 }) {
       if (!rmSupportsMedia(media)) return;
+      // Opened from Media or Search, Reading mode stops what plays there, as leaving a page does: its
+      // lines are no longer on the screen, and the reader's own ▶ plays the work's audio
+      if (!isReadingModeOpen() && typeof pagePlayer !== 'undefined' && pagePlayer && pagePlayer.state !== 'closed') pagePlayer.navigation();
       const dlg = rmEnsureDialogShell();
       const openGen = (rmState.openGen = (rmState.openGen || 0) + 1);
       rmState.open = true;
@@ -541,6 +544,8 @@
         if (typeof rmLoadWorkNotes === 'function') rmLoadWorkNotes();
         // A place from the 保存 tab (a bookmark, a note) opens there, as the reader's own jumps do
         const placed = target && rmState.files[idx].file === target.file;
+        // Only 続きから読む lights the saved place: a reload or Back reopens the reader unlit
+        const resumed = resume && !placed && rmState.work && rmState.work.anchor_v && rmState.work.file === rmState.files[idx].file ? rmState.work : null;
         await rmLoadPart(idx, placed
           ? { targetAnchor: target.anchor_v ? target : null, targetRatio: target.scroll_ratio, targetPage: target.page || 1, targetText: target.text || '', targetNth: target.nth || 0 }
           : {
@@ -553,6 +558,10 @@
           else if (toast) rmToast(toast);
           // A card's sentence is lit where it opened, as a jump from the reader's search is
           if (placed && target.text && !target.anchor_v && !rmState.textMissed && media !== 'manga') rmMarkLanded(target.text, target.nth || 0);
+          // 保存's 移動 to a reading note: what the note holds lit (reader_ui.js rmMarkNote)
+          else if (placed && target.anchor_v && target.lit === 'note' && media !== 'manga' && typeof rmMarkNote === 'function') rmMarkNote(target);
+          // 続きから読む: the saved place lit (reader_ui.js rmMarkSavedPlace)
+          else if (resumed && media !== 'manga' && rmState.layout !== 'paginated' && typeof rmMarkSavedPlace === 'function') rmMarkSavedPlace(resumed);
         }
         try {
           const base = (history.state && typeof history.state === 'object') ? history.state : {};
@@ -637,9 +646,10 @@
       rmState.chunkGen++;
       const extraAct = document.getElementById('rm-extra-actions');
       if (extraAct) extraAct.innerHTML = '';
-      // The audio of what was read stops with the reader: it does not play on behind the page
-      if (typeof pagePlayer !== 'undefined' && pagePlayer && pagePlayer.state !== 'closed'
-          && (rmState.files || []).some(f => f.file === pagePlayer.file?.file || f.book === pagePlayer.file?.file)) pagePlayer.close();
+      // The audio of what was read stops with the reader: it does not play on behind the page. Opening
+      // the reader stopped what played before it, so all that plays now was started here, a paired
+      // book's audiobook too, which is none of the book's parts and played on behind Media
+      if (typeof pagePlayer !== 'undefined' && pagePlayer && pagePlayer.state !== 'closed') pagePlayer.close();
       if (typeof rmOnCloseHook === 'function') rmOnCloseHook();
       clearTimeout(rmState.saveTimer);
       // Nothing of this visit's place carries into the next opening
@@ -865,6 +875,7 @@
           if (prevAnchor) rmRestoreAnchor(prevAnchor);
           rmUpdateProgressUI();
         }
+        if (rmState.media !== 'manga') requestAnimationFrame(rmRemarkPlaying);
       }
       const setp = document.getElementById('rm-settings-panel');
       if (rebuildSettings && setp && !setp.hidden) rmRenderSettingsPanel();
@@ -1575,9 +1586,26 @@
       if (typeof CSS !== 'undefined' && CSS.highlights) CSS.highlights.delete('rm-voice-line');
     }
     globalThis.rmVoiceUnmark = rmVoiceUnmark;
+    // The audio rows of the book sentence lit for `row` (the first sentence that holds it, as
+    // rmVoiceFollowRow lights it), while `player` plays this chapter's audiobook; else null
+    function rmVoiceLoopRows(player, row) {
+      if (!rmState.open || player !== pagePlayer || !rmVoiceOpen(rmState.part)) return null;
+      const line = rmVoice.lines.find(l => l.voice.rows.includes(Number(row.rowid)));
+      return line ? line.voice.rows : null;
+    }
+    globalThis.rmVoiceLoopRows = rmVoiceLoopRows;
+    // A page the audio turns to in page view is a page turned: the footer and the saved place follow
+    // it, as they follow the audio's scroll in scroll view
+    function rmFollowTurn(anchor) {
+      const was = rmPositionKey();
+      rmRestoreAnchor(anchor);
+      if (rmState.layout !== 'paginated' || rmPositionKey() === was) return;
+      rmUpdateProgressUI();
+      rmScheduleSaveProgress();
+    }
     // The audiobook sentence playing: its book sentence lit, and brought on the screen while the
     // player follows (the page turned in paged view, as a jump to a sentence does)
-    function rmVoiceFollowRow(rowid, shouldFollow) {
+    function rmVoiceFollowRow(rowid, shouldFollow, setScrollGuard) {
       const i = (rmVoice.lines || []).findIndex(l => l.voice.rows.includes(Number(rowid)));
       const o = i < 0 ? null : rmVoiceOffsets()[i];
       if (!o) { rmVoiceUnmark(); return null; }
@@ -1588,21 +1616,89 @@
         const box = r && r.getBoundingClientRect();
         return !!box && !!vr && rmRectInViewport(box, vr, rmState.dir === 'vertical', rmState.layout === 'paginated', rmState.layout === 'paginated' || rmState.dir === 'vertical' ? 2 : rmAnchorTopPad());
       };
-      if (shouldFollow && !shown(range)) {
-        rmRestoreAnchor({ ...rmAnchorAtOffset(o.at, o.all), center: true });
+      // The player's 追従 in horizontal scroll, as for an audiobook: on, the sentence playing is kept in
+      // the screen's middle band, so it is not left cut off at its foot; off, nothing moves but a
+      // sentence that runs off the screen while the one before it was on it, in every layout (a page
+      // turns to it). Vertical text scrolled across keeps its band on its side (rmVerticalFollowShift);
+      // pages turn to a sentence not on the screen.
+      const prev = rmVoice.lastShown;
+      const across = rmState.layout !== 'paginated' && rmState.dir !== 'vertical';
+      const smooth = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
+      const stay = !!shouldFollow && !!range && rmFollowFresh(rowid) && shown(range);
+      if (stay) shouldFollow = false;
+      if (shouldFollow && across && range && sc) {
+        if (audioFollowNeeds(range, sc) !== null) {
+          if (typeof setScrollGuard === 'function') setScrollGuard();
+          audioFollowScroll(range, sc, smooth);
+          range = rmVoiceRange(o);
+        }
+      } else if (shouldFollow && rmState.layout !== 'paginated' && rmState.dir === 'vertical' && range && sc) {
+        const shift = rmVerticalFollowShift(range.getBoundingClientRect(), sc);
+        if (shift !== null) {
+          if (typeof setScrollGuard === 'function') setScrollGuard();
+          rmSetRtlDist(sc, rmGetRtlDist(sc) + shift, smooth === 'smooth');
+          range = rmVoiceRange(o);
+        }
+      } else if (!stay && (shouldFollow || (prev != null && prev !== i && rmVoice.prevOn)) && !shown(range)) {
+        if (typeof setScrollGuard === 'function') setScrollGuard();
+        rmFollowTurn({ ...rmAnchorAtOffset(o.at, o.all), center: !!shouldFollow });
         range = rmVoiceRange(o);
       }
+      rmVoice.lastShown = i;
+      rmVoice.prevOn = shown(range);
       if (!range || typeof CSS === 'undefined' || !CSS.highlights || typeof Highlight === 'undefined') { rmVoiceUnmark(); return null; }
       CSS.highlights.set('rm-voice-line', new Highlight(range));
       return null;
     }
-    // The first line on the screen with its own ▶, where the top ▶ starts while the player is elsewhere
+    // The line last played in each audiobook file, kept in this browser so a reload keeps it too
+    // the 200 files played last
+    const RM_AUDIO_LAST_KEY = 'aobana_audio_last';
+    const rmAudioLastPlayed = {
+      read() { try { return new Map(Object.entries(JSON.parse(store.get(RM_AUDIO_LAST_KEY, '{}')) || {})); } catch (e) { return new Map(); } },
+      get(file) { const v = this.read().get(file); return v == null || !Number.isFinite(Number(v)) ? null : Number(v); },
+      set(file, rowid) {
+        const map = this.read();
+        if (map.get(file) === rowid) return;
+        map.delete(file);
+        map.set(file, rowid);
+        while (map.size > 200) map.delete(map.keys().next().value);
+        store.set(RM_AUDIO_LAST_KEY, JSON.stringify(Object.fromEntries(map)));
+      },
+    };
+    // The sentence a ▶ started on (each ▶ fetches its file anew; a pause and its resume keep it): the
+    // page does not move for it while it is on the screen, the bands take over from the next one
+    let rmFollowStart = { file: null, rowid: null };
+    function rmFollowFresh(rowid) {
+      const start = rmFollowStart.rowid;
+      if (start == null || typeof pagePlayer === 'undefined' || !pagePlayer || pagePlayer.file !== rmFollowStart.file) return false;
+      if (start === Number(rowid)) return true;
+      const lines = rmState.part && rmState.part.media === 'epub' ? rmVoice.lines || [] : [];
+      const line = lines.find(l => l.voice.rows.includes(start));
+      return !!line && line.voice.rows.includes(Number(rowid));
+    }
+    // Where the top ▶ (and Space) starts while the player is closed or elsewhere: the line last played
+    // while it is on the screen, else the first line on the screen with its own ▶. A line played
+    // before the reader was moved away from it is not gone back to.
     function rmFirstPlayableOnScreen() {
-      if (rmState.part && rmState.part.media === 'epub') return rmVoiceFirstOnScreen();
-      const sc = rmScrollerEl(), root = document.getElementById('rm-epub-root');
-      if (!sc || !root) return null;
+      const part = rmState.part;
+      const sc = rmScrollerEl();
+      if (!sc) return null;
       const vr = sc.getBoundingClientRect(), vertical = rmState.dir === 'vertical', paginated = rmState.layout === 'paginated';
       const topPad = (!paginated && !vertical) ? rmAnchorTopPad() : 2;
+      const onScreen = box => rmRectInViewport(box, vr, vertical, paginated, topPad);
+      if (part && part.media === 'epub') {
+        const last = rmVoice.lines?.length ? rmAudioLastPlayed.get(rmVoiceRun().file) : null;
+        const i = last == null ? -1 : rmVoiceRun().lines.findIndex(l => l.voice.rows.includes(last));
+        const line = i < 0 ? null : rmVoiceRun().lines[i];
+        const o = line ? rmVoiceOffsets()[rmVoice.lines.indexOf(line)] : null;
+        const range = o ? rmVoiceRange(o) : null;
+        return range && onScreen(range.getBoundingClientRect()) ? last : rmVoiceFirstOnScreen();
+      }
+      const root = document.getElementById('rm-epub-root');
+      if (!root) return null;
+      const last = part && part.book ? rmAudioLastPlayed.get(part.book) : null;
+      const lastLine = last == null ? null : root.querySelector(`.audiobook-line[data-rowid="${CSS.escape(String(last))}"]`);
+      if (lastLine && lastLine.querySelector('.audio-play[data-audio-row]') && onScreen(lastLine.getBoundingClientRect())) return String(last);
       for (const btn of root.querySelectorAll('.audiobook-line .audio-play[data-audio-row], .custom-line .audio-play[data-audio-row]')) {
         const line = btn.closest('.audiobook-line, .custom-line');
         if (rmRectInViewport(line.getBoundingClientRect(), vr, vertical, paginated, topPad)) return btn.dataset.audioRow;
@@ -1659,10 +1755,77 @@
       const r = el.getBoundingClientRect();
       return r.height > 0 && r.top >= area.top - 2 && r.bottom <= area.bottom + 2;
     }
+    // Where each sentence of an audiobook's chapter starts in its text, as anchors count it: page view
+    // and vertical text bring a sentence on by its place, as a paired book's are (rmVoiceFollowRow)
+    function rmAudioLineOffsets() {
+      const part = rmState.part, paged = rmState.layout === 'paginated' && rmState.sections.length;
+      const key = (paged ? 'p' : 's') + rmState.sections.length;
+      if (part.audioOffsets && part.audioOffsets.key === key) return part.audioOffsets.map;
+      const map = new Map();
+      const bodies = paged ? rmState.sections.map(html => rmParseSafeDoc(html || '').body) : [document.getElementById('rm-epub-root')];
+      let base = 0;
+      for (const body of bodies) {
+        if (!body) continue;
+        const { nodes, total } = rmCollectAnchorNodes(body);
+        let k = 0;
+        for (const el of body.querySelectorAll('.audiobook-line[data-rowid]')) {
+          while (k < nodes.length && !el.contains(nodes[k].node) && (el.compareDocumentPosition(nodes[k].node) & Node.DOCUMENT_POSITION_PRECEDING)) k++;
+          if (k < nodes.length && el.contains(nodes[k].node)) map.set(Number(el.dataset.rowid), base + nodes[k].cumStart);
+        }
+        base += total;
+      }
+      part.audioOffsets = { key, map };
+      return map;
+    }
+    // Vertical text scrolled across: audioFollowNeeds's band on its side, from a fifth to two thirds of
+    // the width from the right edge; a sentence outside it has its start put a third of the way in
+    function rmVerticalFollowShift(r, sc) {
+      const vr = sc.getBoundingClientRect(), w = vr.width;
+      if (!r || !(r.width > 0) || w <= 0) return null;
+      if (vr.right - r.right >= w * 0.2 && vr.right - r.left <= w * 0.66) return null;
+      const shift = (vr.right - w / 3) - r.right;
+      return Math.abs(shift) < 2 ? null : shift;
+    }
+    // Page view and vertical text: the sentence playing marked; while the player follows, a sentence
+    // not wholly on the screen is brought on (mid-screen in vertical text, its page in page view); with
+    // follow off, one that runs off the screen while the one before it was on turns the page
+    let rmAudioPrevOn = false;
+    function rmAudioFollowAt(dlg, rowid, at, shouldFollow, setScrollGuard) {
+      const sc = rmScrollerEl();
+      const find = () => dlg.querySelector(`.audiobook-line[data-rowid="${CSS.escape(String(rowid))}"]`);
+      // As a paired book's sentence: its middle on the page in page view, any of it in vertical text
+      // (its mark reaches past the column's edge, so it never lies wholly inside)
+      const shown = el => !!el && !!sc && rmRectInViewport(el.getBoundingClientRect(), sc.getBoundingClientRect(), rmState.dir === 'vertical', rmState.layout === 'paginated', 2);
+      let line = find();
+      const prev = rmAudioLastLine;
+      if (shouldFollow && line && rmFollowFresh(rowid) && shown(line)) shouldFollow = false;
+      if (shouldFollow && line && sc && rmState.layout !== 'paginated' && rmState.dir === 'vertical') {
+        const shift = rmVerticalFollowShift(line.getBoundingClientRect(), sc);
+        if (shift !== null) {
+          if (typeof setScrollGuard === 'function') setScrollGuard();
+          rmSetRtlDist(sc, rmGetRtlDist(sc) + shift, !motionOff());
+        }
+      } else if (!shown(line) && (shouldFollow || (prev && prev.isConnected && prev !== line && rmAudioPrevOn))) {
+        if (typeof setScrollGuard === 'function') setScrollGuard();
+        rmFollowTurn({ ...rmAnchorAtOffset(at, rmPartPlainText()), center: !!shouldFollow });
+        line = find();
+      }
+      rmAudioLastLine = line;
+      rmAudioPrevOn = shown(line);
+      if (line) line.classList.add('audio-playing');
+      return line;
+    }
     function rmAudioFollowRow(rowid, shouldFollow, setScrollGuard) {
       const dlg = document.getElementById('reading-mode');
       if (!dlg || dlg.hidden) return null;
-      if (rmState.part && rmState.part.media === 'epub') return rmVoiceFollowRow(rowid, shouldFollow);
+      const heard = typeof pagePlayer !== 'undefined' && pagePlayer ? pagePlayer.file?.file : '';
+      if (heard && rowid != null) rmAudioLastPlayed.set(heard, Number(rowid));
+      if (heard && pagePlayer.file !== rmFollowStart.file) rmFollowStart = { file: pagePlayer.file, rowid: Number(rowid) };
+      if (rmState.part && rmState.part.media === 'epub') return rmVoiceFollowRow(rowid, shouldFollow, setScrollGuard);
+      if (rmState.part && rmState.part.media === 'audio' && (rmState.layout === 'paginated' || rmState.dir === 'vertical')) {
+        const at = rmAudioLineOffsets().get(Number(rowid));
+        if (at != null) return rmAudioFollowAt(dlg, rowid, at, shouldFollow, setScrollGuard);
+      }
       const line = dlg.querySelector(`.audiobook-line[data-rowid="${CSS.escape(String(rowid))}"]`);
       const prev = rmAudioLastLine;
       const sc = rmScrollerEl();
@@ -1676,6 +1839,7 @@
       const turn = !shouldFollow && prev && prev !== line && rmAudioLineShown(prev, area);
       if (!shouldFollow && !turn) return line;
       if (turn && rmAudioLineShown(line, area)) return line;
+      if (shouldFollow && rmFollowFresh(rowid) && rmAudioLineShown(line, area)) return line;
       const smooth = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
       // Across the page in horizontal text, by bands (core.js audioFollowScroll); vertical text keeps the middle
       if (shouldFollow && sc && rmState.dir !== 'vertical') {
@@ -1695,32 +1859,70 @@
     // ← and → step the audio a sentence back or on, Space plays and pauses; with
     // nothing of this book playing, → starts at the first sentence from the top of the screen down.
     // A book without its audio keeps the reader's own keys.
+    // A paired book's audio while the player is open on it, playing or paused, whichever ▶ started it
+    function rmVoiceOpen(part) {
+      return !!part && part.media === 'epub' && !!rmVoice.lines?.length && typeof pagePlayer !== 'undefined' && !!pagePlayer
+        && ['playing', 'loading', 'paused'].includes(pagePlayer.state) && pagePlayer.file?.file === rmVoiceRun().file;
+    }
+    // The audio a ▶ started is followed where it plays after the page is laid out again: the place
+    // kept when the player's bar docked was from before the ▶, and put back it turned a paged book
+    // back from the sentence playing
+    // The sentence playing, or paused on, marked again once a setting has laid the page out anew: the
+    // new page's text carries no mark until the next sentence sets one. The page moves to it only
+    // while the player follows and plays.
+    function rmRemarkPlaying() {
+      if (typeof pagePlayer === 'undefined' || !pagePlayer || !pagePlayer.row || pagePlayer.file?.media !== 'audio') return;
+      if (!['playing', 'loading', 'paused'].includes(pagePlayer.state) || !isReadingModeOpen()) return;
+      rmAudioFollowRow(pagePlayer.row.rowid, pagePlayer.follow && !pagePlayer.fullscreen && pagePlayer.state !== 'paused');
+    }
+    // While the player plays and follows a sentence of the chapter shown, a page laid out again (its
+    // bar docking as a ▶ starts) is put at that sentence, not first at the place kept before: page
+    // view at the sentence's page, a scroll left where it is for the follow. Else null.
+    function rmFollowPlace() {
+      if (typeof pagePlayer === 'undefined' || !pagePlayer || !pagePlayer.row || !pagePlayer.follow || pagePlayer.fullscreen) return null;
+      if (!['playing', 'loading'].includes(pagePlayer.state) || pagePlayer.file?.media !== 'audio') return null;
+      const part = rmState.part, rowid = Number(pagePlayer.row.rowid), paged = rmState.layout === 'paginated';
+      if (part && part.media === 'epub') {
+        if (!rmVoice.lines?.length || pagePlayer.file.file !== rmVoiceRun().file) return null;
+        const i = rmVoice.lines.findIndex(l => l.voice.rows.includes(rowid));
+        const o = i < 0 ? null : rmVoiceOffsets()[i];
+        return o ? { anchor: paged ? rmAnchorAtOffset(o.at, o.all) : null } : null;
+      }
+      if (!part || part.media !== 'audio') return null;
+      if (!paged && rmState.dir !== 'vertical') return document.querySelector(`#rm-epub-root .audiobook-line[data-rowid="${rowid}"]`) ? { anchor: null } : null;
+      const at = rmAudioLineOffsets().get(rowid);
+      return at == null ? null : { anchor: paged ? rmAnchorAtOffset(at, rmPartPlainText()) : null };
+    }
+    function rmFollowPlaying() {
+      if (typeof pagePlayer === 'undefined' || !pagePlayer || !pagePlayer.row || !pagePlayer.follow || pagePlayer.fullscreen) return;
+      if (['playing', 'loading'].includes(pagePlayer.state) && pagePlayer.file?.media === 'audio') rmAudioFollowRow(pagePlayer.row.rowid, true);
+    }
     function rmAudioKey(e) {
       const part = rmState.part;
-      if (!rmAudioHeard(part) || typeof pagePlayer === 'undefined' || !pagePlayer) return false;
+      const paired = !!part && part.media === 'epub' && !!rmVoice.lines?.length;
+      if ((!paired && !rmAudioHeard(part)) || typeof pagePlayer === 'undefined' || !pagePlayer) return false;
       // A and D are ← and → here too, as they are for the pages
       const key = { a: 'ArrowLeft', A: 'ArrowLeft', d: 'ArrowRight', D: 'ArrowRight' }[e.key] || e.key;
       if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== ' ') return false;
       if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
-      const onThis = rmAudioPlayingBook(part);
-      if (e.key === ' ') {
-        if (!onThis || !['playing', 'loading', 'paused'].includes(pagePlayer.state)) return false;
-        if (!e.repeat) pagePlayer.toggle();
+      // The player open on this book: Space, ← and → are the audio's, and the page follows the sentence
+      const open = paired ? rmVoiceOpen(part)
+        : rmAudioPlayingBook(part) && ['playing', 'loading', 'paused'].includes(pagePlayer.state);
+      if (open) {
+        if (e.repeat) return true;
+        if (key === ' ') pagePlayer.toggle();
+        else {
+          if (typeof audioFollowOn === 'function') audioFollowOn();
+          // On the way the page turns on: → in horizontal text, ← in vertical
+          if (key === (rmState.dir === 'vertical' ? 'ArrowLeft' : 'ArrowRight')) pagePlayer.next(undefined, true, true);
+          else pagePlayer.previous();
+        }
         return true;
       }
-      if (e.repeat) return true;
-      const forward = key === 'ArrowRight';
-      if (onThis) {
-        if (typeof audioFollowOn === 'function') audioFollowOn();
-        if (forward) pagePlayer.next(undefined, true, true);
-        else pagePlayer.previous();
-        return true;
-      }
-      if (!forward) return true;
-      const sc = rmScrollerEl();
-      const area = sc && sc.getBoundingClientRect();
-      const btns = [...document.querySelectorAll('#rm-epub-root .audiobook-line .audio-play[data-audio-row]')];
-      const btn = btns.find(b => { const r = b.getBoundingClientRect(); return area && r.height > 0 && r.top >= area.top; });
-      if (btn) btn.click();
+      // Closed (its ✕): ← and → turn pages as in any book, and Space starts the audio where the top
+      // bar's ▶ does: the line last played while it is on the screen, else the screen's first sentence
+      const top = key === ' ' && document.querySelector('#rm-extra-actions .rm-topbar-play');
+      if (!top) return false;
+      if (!e.repeat) top.click();
       return true;
     }

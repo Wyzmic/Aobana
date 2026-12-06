@@ -1407,6 +1407,7 @@ def _matched_chunks(conn, table, sql, params, abort_flag, lengths=False, spans=N
             return
         lens = _chunk_lengths(a, lens, lmap, joined)
         _lazy_tick(abort_flag, len(a))
+        _lazy_at(abort_flag, table, a[-1], conn)
         yield a, lens
         if len(a) < _CHUNK:
             return
@@ -1458,6 +1459,7 @@ def _span_chunks(conn, table, sql, params, abort_flag, lengths, spans, lmap):
             continue
         a = _unpack_rowids(b)
         _lazy_tick(abort_flag, len(a))
+        _lazy_at(abort_flag, table, a[-1], conn)
         yield a, _chunk_lengths(a, lens, lmap, joined)
 
 
@@ -1585,6 +1587,7 @@ def folder_match_counts(db_subs, q, exact=False, db_epub=None, media='all', db_m
                                  keep=keep, tally=tally)
         if got is None:
             return None
+        _lazy_at(abort_flag, table, None)
         for f, n in got.items():
             k = format_folder_key(m_type, f, colliding)
             counts[k] = counts.get(k, 0) + n
@@ -1676,6 +1679,7 @@ def _count_by_runs(conn, table, m_type, sql, params, fold, abort_flag, also_by_l
                 continue
             else:
                 per_run[i] += 1
+        _lazy_at(abort_flag, table, batch[-1][0], conn)
     counts = {}
     for name, n in zip(names, per_run):
         if n:
@@ -1799,6 +1803,7 @@ def _parallel_count_remainder(conn, table, sql, params, lo, base_counts, workers
                     break
             for title, n in part_counts.items():
                 counts[title] = counts.get(title, 0) + n
+            _lazy_at(abort_flag, table, b, conn)
         return counts
     finally:
         try:
@@ -1880,6 +1885,7 @@ def _count_by_chapters(conn, table, sql, params, abort_flag, search_workers=1, s
                     continue
             if marks is None or not ((rowid >> 3) < len(marks) and marks[rowid >> 3] >> (rowid & 7) & 1):
                 per_chapter[i] += 1
+        _lazy_at(abort_flag, table, batch[-1][0], conn)
         if parallel_ok and time.monotonic() >= deadline:
             base_counts = _finish_chapter_counts(conn, table, names, per_chapter, stray, marks is not None)
             merged = _parallel_count_remainder(conn, table, sql, params, batch[-1][0] + 1,
@@ -1960,6 +1966,39 @@ def _lazy_tick(abort_flag, rows):
     entry = _lazy_entry(abort_flag)
     if entry is not None:
         entry["lazy_done"] += rows
+
+
+def _lazy_at(abort_flag, table, rowid, conn=None):
+    entry = _lazy_entry(abort_flag)
+    if entry is None or entry.get("lazy_counted") is not None:
+        return
+    at = entry.setdefault("count_at", {})
+    if rowid is None:
+        at[table] = 1.0
+        return
+    spans = entry.setdefault("count_span", {})
+    span = spans.get(table)
+    if span is None and conn is not None:
+        # From the table's first rowid: a table whose rows start high read 0.89 at its first chunk
+        lo = conn.execute(f"SELECT MIN(rowid) FROM {table}").fetchone()[0] or 0
+        hi = conn.execute(f"SELECT MAX(rowid) FROM {table}").fetchone()[0] or 0
+        span = spans[table] = (lo, hi)
+    if span is not None and span[1] > span[0]:
+        at[table] = max(at.get(table, 0.0), min(max((rowid - span[0]) / (span[1] - span[0]), 0.0), 1.0))
+
+
+def _lazy_share(p, rows):
+    if p.get("lazy_counted") is None:
+        weights = {t: n for t, (kind, n) in rows.items() if kind in ("match", "reading")}
+        total = sum(weights.values())
+        if total <= 0 or len(weights) != len(rows):
+            return {}
+        at = p.get("count_at", {})
+        read = sum(round(n * at.get(t, 0.0)) for t, n in weights.items())
+        return {"read": min(read, total), "rows": total}
+    if (p.get("lazy_step") or {}).get("name") != "end":
+        return {"sorting": True}
+    return {}
 
 
 def _lazy_counted(abort_flag, reused=False):
@@ -2488,9 +2527,15 @@ def search_progress(db_subs, db_epub, q, sort="recommended", seed=None, media="a
 
     if p["phase"] == "lazy":
         left = _lazy_left(p, now)
-        return {"running": True, "elapsed": round(now - p["start"], 1),
-                "remaining": None if left is None else round(left + _render_left(p, now, matched), 1),
-                "workers": p.get("workers", 1), "delay": p.get("delay", 10)}
+        out = {"running": True, "elapsed": round(now - p["start"], 1),
+               "remaining": None if left is None else round(left + _render_left(p, now, matched), 1),
+               "workers": p.get("workers", 1), "delay": p.get("delay", 10)}
+        # No time to tell: the count's share read, then that the results are put in order, as a whole scan
+        if left is None:
+            out.update(_lazy_share(p, rows))
+            if out.get("rows"):
+                p["shown_share"] = out["read"] / out["rows"]
+        return out
     if p["phase"] == "query":
         in_table = now - p["table_start"]
         cur = rows.get(p["table"])
@@ -2596,6 +2641,9 @@ def search_progress(db_subs, db_epub, q, sort="recommended", seed=None, media="a
             read = sum(n for t, (_, n) in rows.items() if t in p["sql_seconds"] and t != p["table"])
             read += min(p["pass_done"], cur[1]) if cur else 0
             if total > 0:
+                floor = p.get("share_floor") or 0.0
+                if floor:
+                    read = round(total * floor + min(read, total) * (1 - floor))
                 out["read"], out["rows"] = min(read, total), total
         elif p["phase"] == "finalize" and (p.get("lazy_step") or {}).get("name") != "end":
             out["sorting"] = True
@@ -3292,8 +3340,10 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
                 if abort_flag is not None and _LAZY_READS.get(id(abort_flag)) is entry:
                     _LAZY_READS.pop(id(abort_flag), None)
                 if entry is not None and lazy_out is None:
-                    # Not one the bands answer: the whole scan below, timed as before
+                    # Not one the bands answer: the whole scan below, timed as before. Its share read goes on
+                    # from the count's last shown, over what is left: it went back to 0% as the scan began
                     entry["phase"] = "query"
+                    entry["share_floor"] = entry.get("shown_share", 0.0)
         if lazy_out is not None:
             cached = {"lazy": True}
             cached_page = lazy_out[0]

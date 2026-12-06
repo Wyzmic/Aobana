@@ -716,6 +716,33 @@
       return made;
     }
 
+    // A line hung out by a negative text-indent needs room on its start side, padding or margin on it
+    // or on a block it is in: a book's CSS gives that room for the direction it was written in
+    // (padding-top, written for vertical text, is no room when it is shown across), and the line ran
+    // past the column's edge, cut off (発行者 and 発行所 of a colophon). Each block whose own first line
+    // hangs further than its room is given the room it lacks; nothing else moves. Worked out again at
+    // each layout, as a direction or text size changes the room.
+    function rmRoomForHangs(root, vertical) {
+      root.querySelectorAll('[data-rm-hang]').forEach(el => { el.style.removeProperty('padding-inline-start'); el.removeAttribute('data-rm-hang'); });
+      const side = vertical ? 'Top' : 'Left';
+      const ownsLine = el => [...el.childNodes].some(n => n.nodeType === 3 ? /\S/.test(n.textContent)
+        : n.nodeType === 1 && /^(inline|ruby)/.test(getComputedStyle(n).display));
+      for (const el of root.querySelectorAll('*')) {
+        const cs = getComputedStyle(el);
+        if (!cs.textIndent.endsWith('px')) continue;
+        const hang = -parseFloat(cs.textIndent);
+        if (!(hang > 0.5) || cs.display.startsWith('inline') || !ownsLine(el)) continue;
+        let room = 0;
+        for (let a = el; a && a !== root; a = a.parentElement) {
+          const s = a === el ? cs : getComputedStyle(a);
+          room += (parseFloat(s['padding' + side]) || 0) + (parseFloat(s['margin' + side]) || 0) + (parseFloat(s['border' + side + 'Width']) || 0);
+        }
+        if (hang - room <= 0.5) continue;
+        el.style.setProperty('padding-inline-start', ((parseFloat(cs['padding' + side]) || 0) + hang - room) + 'px');
+        el.dataset.rmHang = '1';
+      }
+    }
+
     function rmMeasurePagination(anchor = null) {
       const stage = document.getElementById('rm-stage');
       const scroller = rmScrollerEl();
@@ -723,6 +750,7 @@
       if (!stage || !scroller || !root) return;
       const p = rmGetPrefs();
       const box = rmSyncBoxVars(stage, p);
+      if (rmHtmlPart(rmState.part) && rmState.part.media === 'epub') rmRoomForHangs(root, rmState.dir === 'vertical');
 
       if (rmState.layout === 'paginated') {
         const pageW = box.pageW;

@@ -153,13 +153,21 @@
       clearTimeout(this.loopTimer);
       if (!this.audio || this.state !== 'playing' || !this.sentenceLoop()) return;
       if (on && this.holding && this.heldRow) {
-        this.loopRow = this.heldRow; this.audio.currentTime = this.gapFrom = Number(this.heldRow.clip.start);
+        this.loopRow = this.heldRow; this.audio.currentTime = this.gapFrom = this.loopRange(this.heldRow).start;
         this.unhold(); this.movieSync(); return;
       }
       this.loopRow = on ? this.row : null;
       this.scheduleLoop(); this.scheduleGap();
     }
     sentenceLoop() { return !!this.movie && this.file?.media === 'audio'; }
+    // What Repeat plays again: the sentence's row, or in a book paired with its audiobook every row of
+    // the book's sentence lit (reader_core.js rmVoiceLoopRows), so the whole sentence on the page repeats
+    loopRange(row) {
+      const group = row && typeof rmVoiceLoopRows === 'function' ? rmVoiceLoopRows(this, row) : null;
+      const rows = group ? (this.movie?.rows || []).filter(r => group.includes(Number(r.rowid))) : [];
+      const first = rows[0] || row, last = rows[rows.length - 1] || row;
+      return { first, last, start: Number(first?.clip?.start), end: Number(last?.clip?.end) };
+    }
     scheduleLoop() {
       clearTimeout(this.loopTimer);
       const audio = this.audio;
@@ -167,7 +175,7 @@
       if (!this.loopRow || !this.movie.rows.includes(this.loopRow)) this.loopRow = this.row;
       const token = this.intent;
       const arm = () => {
-        const row = this.loopRow, start = Number(row?.clip?.start), end = Math.min(Number(row?.clip?.end), this.bounds()?.end ?? Infinity);
+        const row = this.loopRow, span = this.loopRange(row), start = span.start, end = Math.min(span.end, this.bounds()?.end ?? Infinity);
         if (!(end > start)) return;
         this.loopTimer = setTimeout(() => {
           if (token !== this.intent || this.audio !== audio || this.state !== 'playing' || this.holding || !this.repeat) return;
@@ -216,9 +224,18 @@
       ms.playbackState = !on ? 'none' : this.state === 'playing' || this.state === 'loading' ? 'playing' : 'paused';
       if (typeof ms.setPositionState !== 'function') return;
       const bounds = on && this.audio ? this.bounds() : null;
+      // The system moves its bar on by itself from the last position, so it is told again only when that
+      // guess goes wrong (a seek, ▶ or ⏸, the speed, another span): a position sent on every time update
+      // reset the bar under a drag in the Mac's Now Playing, which then jumped back
+      const now = Date.now(), last = this.sessionPosition;
+      const position = bounds ? Math.max(0, Math.min(bounds.duration, this.audio.currentTime - bounds.start)) : null;
+      const moving = !!bounds && !this.audio.paused;
+      if (bounds && last && last.duration === bounds.duration && last.rate === this.rate && last.moving === moving
+        && Math.abs(last.position + (moving ? (now - last.at) / 1000 * this.rate : 0) - position) < .75) return;
+      if (!bounds && last === null) return;
+      this.sessionPosition = bounds ? {at: now, position, duration: bounds.duration, rate: this.rate, moving} : null;
       try {
-        if (bounds) ms.setPositionState({duration: bounds.duration, playbackRate: this.rate,
-          position: Math.max(0, Math.min(bounds.duration, this.audio.currentTime - bounds.start))});
+        if (bounds) ms.setPositionState({duration: bounds.duration, playbackRate: this.rate, position});
         else ms.setPositionState();
       } catch (_) { return; }
     }
@@ -275,8 +292,10 @@
       // During the pause between sentences the one just heard stays marked
       // With Repeat the sentence repeated stays marked to its end; a seek away from it repeats the one there
       const time = this.audio.currentTime, loop = this.repeat && this.sentenceLoop() ? this.loopRow : null;
-      const inLoop = !!loop && time >= Number(loop.clip.start) - .05 && time <= Number(loop.clip.end) + .35;
-      const row = this.holding && this.heldRow ? this.heldRow : inLoop ? loop : this.movieRow(time);
+      const span = loop ? this.loopRange(loop) : null;
+      const inLoop = !!loop && time >= span.start - .05 && time <= span.end + .35;
+      const inner = inLoop && span.first !== span.last ? this.movieRow(Math.min(Math.max(time, span.start), span.end - .001)) : loop;
+      const row = this.holding && this.heldRow ? this.heldRow : inLoop ? inner : this.movieRow(time);
       if (loop && !inLoop && !this.holding) this.loopRow = row;
       if (row !== this.row) { this.history = this.movie.rows.slice(0, this.movie.rows.indexOf(row)); this.row = row; }
     }
@@ -293,9 +312,10 @@
       }
       if (!row || !this.audio) return;
       this.audio.currentTime = row.clip.start; this.gapFrom = Number(row.clip.start); this.loopRow = row;
-      // A step during the pause between sentences plays the sentence stepped to at once
+      // A step during the pause between sentences plays the sentence stepped to at once. Repeat
+      // repeats the sentence stepped to: its end is timed now, not the one stepped from
       if (this.holding) this.unhold(); else this.scheduleGap();
-      this.movieSync(); this.emit();
+      this.movieSync(); this.scheduleLoop(); this.emit();
     }
     // `place`: where in the file to begin instead of `rowid`'s start, {rowid, offset} mid-line or
     // {rowid, after: true} once that line has ended, so play goes on from where the player was
@@ -399,6 +419,9 @@
       audio.onpause = () => { if (valid() && !finished && !audio.ended && this.state === 'playing' && !this.holding && audio.paused) this.pause(); };
       audio.onplay = () => {
         if (this.audio !== audio) { audio.pause(); return; }
+        // A play the element has undone by now is no play from outside: ⏸ as a line starts pauses the
+        // element before the play event its own start queued
+        if (audio.paused) return;
         if (this.holding) { this.unhold(); return; }
         if (this.state !== 'playing' && this.state !== 'loading') { audio.pause(); this.resume(); }
       };
@@ -476,7 +499,7 @@
     // What follows a line's end: the line again with repeat, a movie page's next track, the next
     // result, the next line, or a stop
     async onward(failed, row) {
-      if (!failed && this.repeat) { await this.start(this.sentenceLoop() ? this.loopRow || this.row : this.movie ? this.useReel(0) : row); return; }
+      if (!failed && this.repeat) { await this.start(this.sentenceLoop() ? this.loopRange(this.loopRow || this.row).first : this.movie ? this.useReel(0) : row); return; }
       if (!failed && this.movie && this.movie.index < this.movie.reels.length - 1) { await this.start(this.useReel(this.movie.index + 1)); return; }
       if (!failed && this.movie && this.playOn && await this.leaveMovie()) return;
       if (this.autoplay && this.playlist && await this.playlist.next()) return;

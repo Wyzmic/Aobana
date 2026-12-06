@@ -468,14 +468,14 @@ function rmSetCopyPref(key, on) {
   if (typeof renderNotesCopySettings === 'function') renderNotesCopySettings();
 }
 
-// The On / Off rows for the copy settings; withFuri is false where the text has no furigana to copy
+// The Off / On rows for the copy settings; withFuri is false where the text has no furigana to copy
 function rmNotesCopyRowsHtml(withFuri = true) {
   const row = (label, key, on) => `
       <div class="rm-notes-furi-row">
         <span class="rm-set-label">${esc(t(label))}</span>
         <div class="seg seg-fit">
-          <button type="button" class="seg-btn ${on ? 'active' : ''}" onclick="rmSetCopyPref('${key}', true)">${esc(t('lib_cache_on'))}</button>
           <button type="button" class="seg-btn ${on ? '' : 'active'}" onclick="rmSetCopyPref('${key}', false)">${esc(t('lib_cache_off'))}</button>
+          <button type="button" class="seg-btn ${on ? 'active' : ''}" onclick="rmSetCopyPref('${key}', true)">${esc(t('lib_cache_on'))}</button>
         </div>
       </div>`;
   return `<div class="rm-notes-copy-prefs">${withFuri ? row('rm_notes_copy_furi', 'furigana', rmNotesState.copyFuri) : ''}${row('rm_notes_copy_md', 'markdown', rmNotesState.copyMarkdown)}</div>`;
@@ -743,6 +743,8 @@ async function rmJumpToNote(id) {
   saveMediaState();
   rmSaveProgressNow(false);
   rmToast(t('rm_notes_jumped'));
+  // What the note holds lit, as a search's jump lights its line (reader_ui.js rmMarkNote)
+  if (rmState.media !== 'manga' && typeof rmMarkNote === 'function') rmMarkNote(note);
 }
 
 async function rmCopyTextToClipboard(text) {

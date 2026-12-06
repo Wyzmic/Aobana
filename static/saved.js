@@ -443,6 +443,43 @@
       else if (savedPaneOpen === 'notes') meta.textContent = savedNotes ? t('saved_notes_count', { n: fmt(Object.values(savedNotes).reduce((a, l) => a + l.length, 0)) }) : '';
       else meta.textContent = t('saved_count', { n: fmt(favWorkChosen() ? favOrdered().length : savedSentences.length) });
       savedSyncExportBar();
+      savedSyncOpenExports();
+    }
+    // 書き出しフォルダを開く beside the heading, on the two lists that export: お気に入り's or 読書メモ's
+    // folder in Exports. Not on a phone, whose file manager the server cannot open.
+    function savedSyncOpenExports() {
+      const row = document.querySelector('#saved-head .saved-head-row');
+      if (!row) return;
+      let btn = document.getElementById('saved-open-exports');
+      if (!btn) {
+        btn = document.createElement('button');
+        btn.type = 'button';
+        btn.id = 'saved-open-exports';
+        btn.className = 'btn saved-open-exports';
+        btn.addEventListener('click', savedOpenExports);
+        row.appendChild(btn);
+      }
+      // Below 640 px the folder alone, its name as its tooltip and label: the heading's line keeps it
+      const label = t('saved_open_exports');
+      if (btn.dataset.label !== label) {
+        btn.dataset.label = label;
+        btn.title = label;
+        btn.setAttribute('aria-label', label);
+        btn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="saved-open-text">${esc(label)}</span>`;
+      }
+      btn.hidden = (typeof ON_PHONE !== 'undefined' && ON_PHONE) || !['favorites', 'notes'].includes(savedPaneOpen);
+    }
+    async function savedOpenExports() {
+      const btn = document.getElementById('saved-open-exports');
+      btn.nextElementSibling?.classList.contains('saved-open-err') && btn.nextElementSibling.remove();
+      const res = await apiPost('/api/export/open-folder', { kind: savedPaneOpen }).catch(() => null);
+      if (res && res.ok) return;
+      const msg = document.createElement('span');
+      msg.className = 'muted saved-open-err';
+      msg.setAttribute('role', 'status');
+      msg.textContent = res && res.error === 'inside_media' ? t('saved_open_err_media', { folder: res.folder || '' })
+        : revealErrText(res);
+      btn.after(msg);
     }
 
     // The note with Edit, or Add a note; Edit opens the field in its place. An empty note is no note.
@@ -859,7 +896,7 @@
     function savedJumpNote(gi, ni) {
       const { g, n } = savedNoteAt(gi, ni);
       if (!n) return;
-      jumpToReadingMode({ media: g.media, folder: g.folder, file: n.file, target: n, explicitStart: true, toast: t('rm_notes_jumped') });
+      jumpToReadingMode({ media: g.media, folder: g.folder, file: n.file, target: { ...n, lit: 'note' }, explicitStart: true, toast: t('rm_notes_jumped') });
     }
 
     // One note (ni ≥ 0, with its quote) or the work's memos, quotes or both (kind 'all'), as the Notes drawer copies them

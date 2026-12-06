@@ -595,6 +595,13 @@ def resolve_media_path(media, relative, roots=None, file_only=True):
         target = _nfc_spelling(base, parts)
         if target and inside_root(target, base) and (os.path.isfile(target) if file_only else os.path.exists(target)):
             return target
+        # A `\` read as a separator above (an index carried from Windows) finds nothing: on a Mac or Linux it may
+        # be a letter of the name itself, so the name as written is tried last
+        if os.sep == '/' and '\\' in relative:
+            literal = relative.split('/')
+            for target in (os.path.realpath(os.path.join(base, *literal)), _nfc_spelling(base, literal)):
+                if target and inside_root(target, base) and (os.path.isfile(target) if file_only else os.path.exists(target)):
+                    return target
     return None
 
 

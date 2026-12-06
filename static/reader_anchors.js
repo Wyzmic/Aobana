@@ -34,6 +34,12 @@
     let rmIgnorePopCount = 0;
 
     const RM_ANCHOR_WS_RE = /[\s\u3000\u200b]/;
+    // A quote's text as the page holds it: a subtitle line's time, which a quote copied with the times shown
+    // keeps as [0:04:48] (reader_notes.js rmExtractNodeText), is drawn by CSS and is no letter of the page
+    const RM_QUOTE_TS_RE = /\[\d{1,3}:\d{2}:\d{2}\] ?/g;
+    function rmQuoteOnPage(quote) {
+      return rmState.media === 'subs' ? String(quote || '').replace(RM_QUOTE_TS_RE, '') : String(quote || '');
+    }
     const RM_ANCHOR_SKIP_TAGS = new Set(['RT', 'RP', 'SCRIPT', 'STYLE', 'SVG', 'NOSCRIPT']);
 
     function rmIsLowSurrogate(c) { return c >= 0xdc00 && c <= 0xdfff; }
@@ -631,6 +637,7 @@
         const pad = Math.min(Math.max(0, edge === null ? 20 : edge), vr.width * 0.5);
         const delta = anchor.center ? (vr.left + vr.right) / 2 - (cr.left + cr.right) / 2 : (vr.right - pad) - cr.right;
         rmSetRtlDist(sc, curDist + delta, false);
+        if (!anchor.center) rmClearEdgeCut(sc, root, range);
         rmBarLastPos = rmGetRtlDist(sc);
       } else {
         const top = rmAnchorTopPad();
@@ -639,9 +646,47 @@
           ? Math.max(0, sc.scrollTop + (cr.top + cr.bottom) / 2 - (vr.top + top + vr.bottom) / 2)
           : Math.max(0, sc.scrollTop + (cr.top - vr.top) - pad);
         sc.scrollTo({ top: targetTop, behavior: 'instant' });
+        if (!anchor.center) rmClearEdgeCut(sc, root, range);
         rmBarLastPos = sc.scrollTop;
       }
       return true;
+    }
+
+    // A place kept in scroll view starts the screen with its own line, whole: a line before it cut
+    // by the top edge (or the right edge in vertical text), a sliver of its glyphs or their ruby,
+    // is scrolled out of sight; the kept line's own ruby, if the edge cuts it, is brought in.
+    function rmClearEdgeCut(sc, root, range) {
+      const vertical = rmState.dir === 'vertical';
+      const vr = sc.getBoundingClientRect();
+      const edge = vertical ? vr.right : vr.top + rmAnchorTopPad() - 8;
+      const own = range.getBoundingClientRect();
+      if (!own || (own.width < 0.2 && own.height < 0.2)) return;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      walker.currentNode = range.startContainer;
+      const near = [range.startContainer];
+      for (let i = 0; i < 40 && walker.previousNode(); i++) near.push(walker.currentNode);
+      walker.currentNode = range.startContainer;
+      for (let i = 0; i < 12 && walker.nextNode(); i++) near.push(walker.currentNode);
+      const r = document.createRange();
+      let hide = 0, show = 0;
+      for (const node of near) {
+        if (!(node.nodeValue || '').trim()) continue;
+        r.selectNodeContents(node);
+        for (const c of r.getClientRects()) {
+          if (c.width < 0.5 || c.height < 0.5) continue;
+          const cut = vertical ? c.left < edge - 0.5 && c.right > edge + 0.5 : c.top < edge - 0.5 && c.bottom > edge + 0.5;
+          if (!cut) continue;
+          const before = vertical ? c.left > own.right - 1 : c.bottom < own.top + 1;
+          const out = vertical ? c.right - edge : c.bottom - edge;
+          if (before) hide = Math.max(hide, out);
+          else show = Math.max(show, vertical ? edge - c.left : edge - c.top);
+        }
+      }
+      const room = vertical ? edge - own.right : own.top - edge;
+      const move = show > 0 && show < vr[vertical ? 'width' : 'height'] / 3 ? -(show + 2) : hide > 0 && hide + 1 < room ? hide + 1 : 0;
+      if (!move) return;
+      if (vertical) rmSetRtlDist(sc, rmGetRtlDist(sc) + move, false);
+      else sc.scrollTo({ top: Math.max(0, sc.scrollTop + move), behavior: 'instant' });
     }
 
     function rmCapturePos() {
@@ -756,6 +801,17 @@
       }
       el.textContent = msg;
       el.hidden = false;
+      el.style.removeProperty('bottom');
+      // Above what stands at the reader's foot where it would be under the toast: the docked player
+      // bar, whose ▶ it covered, then the banner of a chapter read another way
+      const d = dlg.getBoundingClientRect();
+      const bar = dlg.classList.contains('rm-audio-docked') ? dlg.querySelector(':scope > .audio-bar') : null;
+      const banner = document.getElementById('rm-fallback-banner');
+      for (const under of [bar, banner]) {
+        if (!under || under.hidden || under.classList.contains('rm-fading') || !under.getClientRects().length) continue;
+        const a = el.getBoundingClientRect(), b = under.getBoundingClientRect();
+        if (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom) el.style.bottom = (d.bottom - b.top + 8) + 'px';
+      }
       clearTimeout(rmState.toastTimer);
       rmState.toastTimer = setTimeout(() => { el.hidden = true; }, busy ? 5000 : 1800);
     }

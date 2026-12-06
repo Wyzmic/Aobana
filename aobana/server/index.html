@@ -75,6 +75,7 @@
       if (lang !== 'ja' && lang !== 'en') lang = /^ja\b/i.test(navigator.language || '') ? 'ja' : 'en';
       document.documentElement.setAttribute('lang', lang);
       if (get('furigana') === 'off') document.documentElement.classList.add('no-furigana');
+      if (get('no_motion') === '1') document.documentElement.classList.add('no-motion');
       try {
         var nav = (performance.getEntriesByType('navigation')[0] || {}).type;
         var rmReopen = (nav === 'reload' || nav === 'back_forward') && sessionStorage.getItem('aobana_rm_open') === '1';
@@ -90,7 +91,10 @@
         if (back && back.index >= 0 && back.url === location.pathname + location.search
             && (!back.auto || how === 'back_forward' || how === 'reload')) {
           document.documentElement.classList.add('search-return');
-          setTimeout(function () { document.documentElement.classList.remove('search-return'); }, 4000);
+          setTimeout(function show() {
+            if (typeof searchHoldsPlace === 'function' && searchHoldsPlace()) return setTimeout(show, 250);
+            document.documentElement.classList.remove('search-return');
+          }, 4000);
         }
       } catch (e) {}
     })();
@@ -99,6 +103,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>露草</title>
+  <link rel="expect" href="#first-frame" blocking="render">
   <link rel="icon" type="image/svg+xml" href="/static/aobana.svg?v={{ asset_v }}">
   <style>
     @font-face {
@@ -188,11 +193,13 @@
     <div class="topbar-path" id="topbar-path"></div>
   </header>
   <script>try { bootFirstFrame(); } catch (e) {}</script>
+  <template id="first-frame"></template>
 
   <div class="flex-row" data-tab-panel="search">
     <div class="sidebar">
       <div class="side-controls">
         <div class="seg" id="media-seg-side"></div>
+        <script>try { renderSideSeg(); } catch (e) {}</script>
         <div class="side-row">
           <input id="folder-filter" class="folder-filter" type="text" data-i18n-placeholder="filter_folders" placeholder="作品を検索" spellcheck="false" autocomplete="off">
           <button type="button" class="sq-btn audio-only-btn" onclick="toggleAudioOnly()" data-i18n-title="audio_only" title="音声のある文のみ" data-i18n-aria="audio_only" aria-label="音声のある文のみ" aria-pressed="false">♪</button>
@@ -441,6 +448,7 @@
       </div>
       <div class="set-pane" data-set-pane="advanced" data-set-label="set_tab_advanced" hidden>
         <div class="lib-card" id="lib-data"></div>
+        <div class="lib-card" id="lib-awake"></div>
         <div class="lib-card" id="search-workers-card">
           <h3 data-i18n="search_workers_title">検索の並列処理</h3>
           <p class="muted" id="search-workers-lead" style="margin:0 0 0.8em; font-size:0.9em;"></p>
@@ -509,6 +517,8 @@
         <div class="shortcut-row"><span data-i18n="sc_rm_turn"></span><div class="shortcut-keys"><span class="kbd-key">←</span> / <span class="kbd-key">→</span> / <span class="kbd-key">A</span> / <span class="kbd-key">D</span></div></div>
         <div class="shortcut-row"><span data-i18n="sc_rm_next"></span><div class="shortcut-keys"><span class="kbd-key">Space</span> / <span class="kbd-key">PageDown</span></div></div>
         <div class="shortcut-row"><span data-i18n="sc_rm_prev"></span><div class="shortcut-keys"><span class="kbd-key">Shift+Space</span> / <span class="kbd-key">PageUp</span></div></div>
+        <div class="shortcut-row"><span data-i18n="sc_rm_audio_play"></span><div class="shortcut-keys"><span class="kbd-key">Space</span></div></div>
+        <div class="shortcut-row"><span data-i18n="sc_rm_audio_step"></span><div class="shortcut-keys"><span class="kbd-key">←</span> / <span class="kbd-key">→</span></div></div>
         <div class="shortcut-row"><span data-i18n="sc_rm_glide"></span><div class="shortcut-keys"><span data-i18n="sc_key_hold"></span></div></div>
         <div class="shortcut-row"><span data-i18n="sc_rm_part"></span><div class="shortcut-keys"><span class="kbd-key">[</span> / <span class="kbd-key">]</span></div></div>
         <div class="shortcut-row"><span data-i18n="sc_rm_part_vertical"></span><div class="shortcut-keys"><span class="kbd-key">↑</span> / <span class="kbd-key">↓</span></div></div>

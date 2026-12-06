@@ -74,8 +74,8 @@
       return `<div class="rm-set-row-inline">
             <span class="rm-set-label">${esc(t('rm_audio_times'))}</span>
             <div class="seg seg-fit">
-              <button type="button" class="seg-btn ${p.audio_times ? 'active' : ''}" onclick="rmUpdatePrefs({audio_times:true})">${esc(t('lib_cache_on'))}</button>
               <button type="button" class="seg-btn ${!p.audio_times ? 'active' : ''}" onclick="rmUpdatePrefs({audio_times:false})">${esc(t('lib_cache_off'))}</button>
+              <button type="button" class="seg-btn ${p.audio_times ? 'active' : ''}" onclick="rmUpdatePrefs({audio_times:true})">${esc(t('lib_cache_on'))}</button>
             </div>
           </div>`;
     }
@@ -126,11 +126,10 @@
       if (!scan || scan.found) return null;
       return !scan.on ? 'off' : scan.ffmpeg === false ? 'ffmpeg' : null;
     }
-    // An audiobook's chapter reads top to bottom with its player under it:
-    // horizontal and scrolled only; 文の間 spaces its sentences
+    // An audiobook's chapter, its player under it: scrolled and horizontal at first, vertical text and
+    // page view as a subtitle's; 文の間 spaces its sentences
     rmRegisterProfile('audio', {
       defaultLayout: 'continuous',
-      fixed: { writing_mode: 'horizontal', layout: 'continuous' },
       defaults: { line_pause: 'default', line_pause_s: RM_LINE_PAUSE.start, audio_times: false },
       linePauseLabel: 'rm_line_pause',
       paraSpaceLabel: 'rm_para_space_audio',
@@ -752,6 +751,11 @@
       if (isReadingModeOpen() && m === activeKey) {
         if (gen === rmPrefsGen && (!appliedEndDrag || serverDiff)) {
           rmApplyPrefsToDom(needsRelayout, opts.rebuildSettings !== false, anchor);
+          // A new direction or layout lays the text out anew around one place, the sentence lit, with
+          // the fade of a jump: a page of the other kind holds more or less text, so it starts elsewhere
+          if (layoutSwitch && anchor && anchor.anchor_v && rmState.media !== 'manga' && typeof rmMarkSavedPlace === 'function') {
+            setTimeout(() => { if (gen === rmPrefsGen && isReadingModeOpen()) rmMarkSavedPlace(anchor, 'place'); }, 0);
+          }
         }
         if (!saved && typeof rmToast === 'function') rmToast(t('error'));
       }
@@ -914,36 +918,50 @@
       rmBoundPreviewTimer = setTimeout(() => dlg.classList.remove('rm-bound-preview-x', 'rm-bound-preview-y'), 900);
     }
 
+    // The place each work was left, as /api/reading/state last said: the button is drawn with its label at
+    // once (読書モード, then 続きから読む a moment later: the text changed on every reload)
+    const rmEntryKnown = new Map();
+    const rmEntryKey = (media, folder) => media + '\n' + folder;
     function rmEntryButtonHTML(media, folder) {
       if (!rmSupportsMedia(media) || !folder) return '';
-      return `<button type="button" class="btn primary rm-entry-btn" id="rm-entry-btn" data-media="${esc(media)}" data-folder="${esc(folder)}" aria-label="${esc(t('rm_open'))}" onclick="rmOpenFromEntry(this)">${rmBookSvg()}<span>${esc(t('rm_open'))}</span></button>`;
+      const work = (rmEntryKnown.get(rmEntryKey(media, folder)) || {}).work;
+      const label = t(work && work.file ? 'rm_continue' : 'rm_open');
+      const saved = work && work.file ? ` data-saved-file="${esc(work.file)}"` : '';
+      return `<button type="button" class="btn primary rm-entry-btn" id="rm-entry-btn" data-media="${esc(media)}" data-folder="${esc(folder)}"${saved} aria-label="${esc(label)}" onclick="rmOpenFromEntry(this)">${rmBookSvg()}<span>${esc(label)}</span></button>`;
+    }
+
+    // Asks for the work's place and keeps it; null when it cannot say. A page waits for it before it shows.
+    async function rmLoadEntryState(media, folder) {
+      if (!rmSupportsMedia(media) || !folder) return null;
+      try {
+        const r = await fetch(`/api/reading/state?media=${encodeURIComponent(media)}&folder=${encodeURIComponent(folder)}`);
+        const data = await okJson(r);
+        if (data.prefs) rmSetPrefsCache(data.prefs_key || media, data.prefs);
+        rmEntryKnown.set(rmEntryKey(media, folder), data);
+        return data;
+      } catch (e) { return null; }
+    }
+
+    function rmApplyEntryState(folder, data) {
+      const btn = document.getElementById('rm-entry-btn');
+      if (!btn || btn.dataset.folder !== folder || !data || !data.work || !data.work.file) return;
+      btn.dataset.savedFile = data.work.file;
+      btn.setAttribute('aria-label', t('rm_continue'));
+      btn.innerHTML = `${rmBookSvg()}<span>${esc(t('rm_continue'))}</span>`;
     }
 
     async function rmRefreshEntryButton(media, folder) {
-      if (!rmSupportsMedia(media) || !folder) return;
-      try {
-        const r = await fetch(`/api/reading/state?media=${encodeURIComponent(media)}&folder=${encodeURIComponent(folder)}`);
-        if (!r.ok) return;
-        const data = await r.json();
-        if (data.prefs) rmSetPrefsCache(data.prefs_key || media, data.prefs);
-        const btn = document.getElementById('rm-entry-btn');
-        if (!btn || btn.dataset.folder !== folder) return;
-        if (data.work && data.work.file) {
-          btn.dataset.savedFile = data.work.file;
-          btn.setAttribute('aria-label', t('rm_continue'));
-          btn.innerHTML = `${rmBookSvg()}<span>${esc(t('rm_continue'))}</span>`;
-        }
-      } catch (e) {}
+      rmApplyEntryState(folder, await rmLoadEntryState(media, folder));
     }
 
     function rmOpenFromEntry(btn) {
       const media = btn.dataset.media;
       const folder = btn.dataset.folder;
       // Custom: a file page opens its own file, a folder page its place or first file.
-      if (media === 'custom') return openReadingMode({ media, folder, file: btn.dataset.file || '' });
+      if (media === 'custom') return openReadingMode({ media, folder, file: btn.dataset.file || '', resume: true });
       const file = btn.dataset.savedFile || (mediaDetailFiles[0] && mediaDetailFiles[0].file) || '';
       if (!file) return;
-      openReadingMode({ media, folder, file });
+      openReadingMode({ media, folder, file, resume: true });
     }
 
     function rmOpenFromRow(btn) {

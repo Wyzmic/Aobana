@@ -241,9 +241,11 @@ def run(stop=lambda: False, progress=lambda done, total: None):
 
 
 def _worker():
+    from aobana.server import keep_awake
     try:
-        run(stop=lambda: _STATE["stop"],
-            progress=lambda done, total: _STATE.update(done=done, total=total))
+        with keep_awake.held():
+            run(stop=lambda: _STATE["stop"],
+                progress=lambda done, total: _STATE.update(done=done, total=total))
     except Exception as error:
         _STATE["error"] = str(error) or type(error).__name__
     finally:

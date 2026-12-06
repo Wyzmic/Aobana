@@ -17,7 +17,8 @@ def api_library_figures():
 
 @app.route("/api/activity", methods=["GET"])
 def api_activity():
-    return jsonify(library.activity())
+    from aobana.search import pairing
+    return jsonify({**library.activity(), "match": bool(pairing.status()["running"])})
 
 
 @app.route("/api/activity/dismiss", methods=["POST"])

@@ -636,8 +636,8 @@
           <div class="rm-set-row-inline">
             <span class="rm-set-label">${esc(t('rm_sub_timestamps'))}</span>
             <div class="seg seg-fit">
-              <button type="button" class="seg-btn ${p.sub_timestamps ? 'active' : ''}" onclick="rmUpdatePrefs({sub_timestamps:true})">${esc(t('lib_cache_on'))}</button>
               <button type="button" class="seg-btn ${!p.sub_timestamps ? 'active' : ''}" onclick="rmUpdatePrefs({sub_timestamps:false})">${esc(t('lib_cache_off'))}</button>
+              <button type="button" class="seg-btn ${p.sub_timestamps ? 'active' : ''}" onclick="rmUpdatePrefs({sub_timestamps:true})">${esc(t('lib_cache_on'))}</button>
             </div>
           </div>` : ''}
           ${RM_EXTRA_PROFILES[rmPrefsMedia()]?.settingsHtml ? RM_EXTRA_PROFILES[rmPrefsMedia()].settingsHtml(p) : ''}
@@ -645,16 +645,16 @@
           <div class="rm-set-row-inline">
             <span class="rm-set-label">${esc(rmPageTurnLabel('rm_scroll_turn'))}</span>
             <div class="seg seg-fit">
-              <button type="button" class="seg-btn ${p.scroll_turn_page !== false ? 'active' : ''}" onclick="rmUpdatePrefs({scroll_turn_page:true})">${esc(t('lib_cache_on'))}</button>
               <button type="button" class="seg-btn ${p.scroll_turn_page === false ? 'active' : ''}" onclick="rmUpdatePrefs({scroll_turn_page:false})">${esc(t('lib_cache_off'))}</button>
+              <button type="button" class="seg-btn ${p.scroll_turn_page !== false ? 'active' : ''}" onclick="rmUpdatePrefs({scroll_turn_page:true})">${esc(t('lib_cache_on'))}</button>
             </div>
           </div>` : ''}
           ${pageTurns ? `
           <div class="rm-set-row-inline">
             <span class="rm-set-label">${esc(rmPageTurnLabel('rm_edge_click'))}</span>
             <div class="seg seg-fit">
-              <button type="button" class="seg-btn ${p.edge_click_nav !== false ? 'active' : ''}" onclick="rmUpdatePrefs({edge_click_nav:true})">${esc(t('lib_cache_on'))}</button>
               <button type="button" class="seg-btn ${p.edge_click_nav === false ? 'active' : ''}" onclick="rmUpdatePrefs({edge_click_nav:false})">${esc(t('lib_cache_off'))}</button>
+              <button type="button" class="seg-btn ${p.edge_click_nav !== false ? 'active' : ''}" onclick="rmUpdatePrefs({edge_click_nav:true})">${esc(t('lib_cache_on'))}</button>
             </div>
           </div>
           ${p.edge_click_nav !== false ? `
@@ -668,24 +668,24 @@
           <div class="rm-set-row-inline">
             <span class="rm-set-label">${esc(t('rm_progress_show'))}</span>
             <div class="seg seg-fit">
-              <button type="button" class="seg-btn ${p.show_progress ? 'active' : ''}" onclick="rmUpdatePrefs({show_progress:true})">${esc(t('lib_cache_on'))}</button>
               <button type="button" class="seg-btn ${!p.show_progress ? 'active' : ''}" onclick="rmUpdatePrefs({show_progress:false})">${esc(t('lib_cache_off'))}</button>
+              <button type="button" class="seg-btn ${p.show_progress ? 'active' : ''}" onclick="rmUpdatePrefs({show_progress:true})">${esc(t('lib_cache_on'))}</button>
             </div>
           </div>
           ${rmCanHoverTopbar() ? `
           <div class="rm-set-row-inline">
             <span class="rm-set-label">${esc(t('rm_auto_hide_bar'))}</span>
             <div class="seg seg-fit">
-              <button type="button" class="seg-btn ${p.auto_hide_bar ? 'active' : ''}" onclick="rmUpdatePrefs({auto_hide_bar:true})">${esc(t('lib_cache_on'))}</button>
               <button type="button" class="seg-btn ${!p.auto_hide_bar ? 'active' : ''}" onclick="rmUpdatePrefs({auto_hide_bar:false})">${esc(t('lib_cache_off'))}</button>
+              <button type="button" class="seg-btn ${p.auto_hide_bar ? 'active' : ''}" onclick="rmUpdatePrefs({auto_hide_bar:true})">${esc(t('lib_cache_on'))}</button>
             </div>
           </div>` : ''}
           ${rmIsScrollableBarMode() ? `
           <div class="rm-set-row-inline">
             <span class="rm-set-label">${esc(t('rm_hide_bar_scroll'))}</span>
             <div class="seg seg-fit">
-              <button type="button" class="seg-btn ${p.hide_bar_scroll ? 'active' : ''}" onclick="rmUpdatePrefs({hide_bar_scroll:true})">${esc(t('lib_cache_on'))}</button>
               <button type="button" class="seg-btn ${!p.hide_bar_scroll ? 'active' : ''}" onclick="rmUpdatePrefs({hide_bar_scroll:false})">${esc(t('lib_cache_off'))}</button>
+              <button type="button" class="seg-btn ${p.hide_bar_scroll ? 'active' : ''}" onclick="rmUpdatePrefs({hide_bar_scroll:true})">${esc(t('lib_cache_on'))}</button>
             </div>
           </div>` : ''}
           ${isManga && !mangaText && p.manga_layout !== 'strip' ? `
@@ -784,10 +784,13 @@
         return;
       }
       rmMeasurePagination();
-      if (anchor) {
-        rmRestoreAnchor(anchor);
-        rmNoteRest(rmLanded && rmLanded.key === rmPositionKey() ? rmLanded.anchor : anchor);
+      const playing = typeof rmFollowPlace === 'function' ? rmFollowPlace() : null;
+      const keep = playing ? playing.anchor : anchor;
+      if (keep) {
+        rmRestoreAnchor(keep);
+        rmNoteRest(rmLanded && rmLanded.key === rmPositionKey() ? rmLanded.anchor : keep);
       }
+      if (typeof rmFollowPlaying === 'function') rmFollowPlaying();
       rmUpdateProgressUI();
       if (typeof rmSyncEdgeZones === 'function') rmSyncEdgeZones();
     }
@@ -913,7 +916,13 @@
 
       const tag = document.activeElement ? document.activeElement.tagName : '';
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (e.target && e.target.closest && e.target.closest('[data-rm-overlay-bar]')) return;
+      // The player's bar keeps its keys, but a button of it that a click focused leaves Space, ← and → to
+      // the audio and lets that focus go, as on the page and after any other click; Tab's focus keeps them
+      if (e.target && e.target.closest && e.target.closest('[data-rm-overlay-bar]')) {
+        if ((e.key !== ' ' && e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') || typeof isClickFocus !== 'function' || !isClickFocus(e.target)) return;
+        if ((typeof rmExtraKey === 'function' && rmExtraKey(e)) || rmAudioKey(e)) rmKeyActs(e);
+        return;
+      }
       if (isHelpKey) { rmKeyActs(e); rmStopGlide(); toggleShortcutsModal(); return; }
 
       // A sub-profile may take keys of its own first.
@@ -1293,6 +1302,118 @@
       return true;
     }
 
+    // 続きから読む in scroll view: the saved place is the first character at the top of the screen,
+    // so it is lit from there to its sentence's end, with the fade of a jump, to show where reading
+    // resumes and what the place was saved by. A part drawn in chunks lights once its line is there.
+    // A new direction or layout lights its place the same way, in page view too (rmUpdatePrefs).
+    // A page laid out again just after (a new direction's page view) takes the lit text away: lit
+    // once more on the new text, up to three times
+    async function rmMarkSavedPlace(anchor, kind = 'search') {
+      for (let round = 0; round < 3; round++) {
+        let lit = false;
+        for (let k = 0; k < 15 && !(lit = rmSavedPlaceMark(anchor, kind)); k++) await new Promise(res => setTimeout(res, 150));
+        if (!(lit instanceof Range)) return;
+        let gone = false;
+        for (let k = 0; k < 10 && !gone; k++) {
+          await new Promise(res => setTimeout(res, 100));
+          gone = !lit.startContainer.isConnected || lit.collapsed;
+        }
+        if (!gone) return;
+      }
+    }
+    function rmSavedPlaceMark(anchor, kind = 'search') {
+      if (typeof CSS === 'undefined' || !CSS.highlights || typeof Highlight === 'undefined') return true;
+      const root = document.getElementById('rm-epub-root');
+      if (!root || !anchor) return true;
+      // Page view holds the section shown: the place counted from that section's start
+      const paged = rmState.layout === 'paginated' && rmState.secCharStarts && rmState.secCharStarts.length;
+      const base = paged ? (rmState.secCharStarts[rmState.secIndex] || 0) : 0;
+      const at = Math.max(0, anchor.char_offset || 0);
+      if (paged && rmState.secCharLens && (at < base || at >= base + (rmState.secCharLens[rmState.secIndex] || 0))) return true;
+      const loc = rmLocateAnchorOffset(root, at - base, anchor.quote || '');
+      if (!loc) return false;
+      const { nodes } = rmCollectAnchorNodes(root);
+      let k = nodes.findIndex(n => n.node === loc.node);
+      if (k < 0) return false;
+      const BLOCK = 'p, li, h1, h2, h3, h4, h5, h6, blockquote, dd, dt, td, th, figcaption, div';
+      const block = n => n.parentElement && n.parentElement.closest(BLOCK);
+      const own = block(loc.node);
+      const range = document.createRange();
+      range.setStart(loc.node, loc.rawIdx);
+      let idx = loc.rawIdx, seen = 0, end = null;
+      for (; k < nodes.length && seen < 300; k++, idx = 0) {
+        if (end && block(nodes[k].node) !== own) break;
+        const s = nodes[k].text;
+        for (; idx < s.length && seen < 300; idx++) {
+          if (RM_ANCHOR_WS_RE.test(s[idx])) continue;
+          seen++;
+          end = [nodes[k].node, idx + 1];
+          if ('。！？!?'.includes(s[idx])) {
+            while (idx + 1 < s.length && '」』）)”’'.includes(s[idx + 1])) end = [nodes[k].node, ++idx + 1];
+            seen = 300;
+          }
+        }
+      }
+      if (!end) return false;
+      range.setEnd(end[0], end[1]);
+      rmSearchUnmark();
+      rmSearchGlow(new Highlight(range), kind);
+      return range;
+    }
+
+    // 移動 to a reading note lights what the note holds as a search's jump lights its line: the quote
+    // the reader selected, exactly; a memo with none, its sentence (rmSavedPlaceMark). Laid out again
+    // just after, lit once more, as rmMarkSavedPlace does
+    async function rmMarkNote(note) {
+      for (let round = 0; round < 3; round++) {
+        let lit = false;
+        for (let k = 0; k < 15 && !(lit = rmNoteMark(note)); k++) await new Promise(res => setTimeout(res, 150));
+        if (!(lit instanceof Range)) return;
+        let gone = false;
+        for (let k = 0; k < 10 && !gone; k++) {
+          await new Promise(res => setTimeout(res, 100));
+          gone = !lit.startContainer.isConnected || lit.collapsed;
+        }
+        if (!gone) return;
+      }
+    }
+    function rmNoteMark(note) {
+      if (!note || !note.selected || !note.quote) {
+        const lit = rmSavedPlaceMark(note, 'search');
+        if (lit instanceof Range) rmCentreLanded(lit);
+        return lit;
+      }
+      if (typeof CSS === 'undefined' || !CSS.highlights || typeof Highlight === 'undefined') return true;
+      const root = document.getElementById('rm-epub-root');
+      if (!root) return true;
+      const paged = rmState.layout === 'paginated' && rmState.secCharStarts && rmState.secCharStarts.length;
+      const base = paged ? (rmState.secCharStarts[rmState.secIndex] || 0) : 0;
+      const at = Math.max(0, note.char_offset || 0);
+      if (paged && rmState.secCharLens && (at < base || at >= base + (rmState.secCharLens[rmState.secIndex] || 0))) return true;
+      const quote = rmQuoteOnPage(note.quote);
+      const loc = rmLocateAnchorOffset(root, at - base, quote);
+      if (!loc) return false;
+      const { nodes } = rmCollectAnchorNodes(root);
+      let k = nodes.findIndex(n => n.node === loc.node);
+      if (k < 0) return false;
+      const range = document.createRange();
+      range.setStart(loc.node, loc.rawIdx);
+      // The quote's own letters, its spaces left out as the page's are
+      let left = Math.min([...quote].filter(ch => !RM_ANCHOR_WS_RE.test(ch)).join('').length, 400), idx = loc.rawIdx;
+      for (; k < nodes.length && left > 0; k++, idx = 0) {
+        const s = nodes[k].text;
+        for (; idx < s.length && left > 0; idx++) {
+          if (RM_ANCHOR_WS_RE.test(s[idx])) continue;
+          if (--left === 0) range.setEnd(nodes[k].node, idx + 1);
+        }
+      }
+      if (left > 0) return false;
+      rmSearchUnmark();
+      rmCentreLanded(range);
+      rmSearchGlow(new Highlight(range));
+      return range;
+    }
+
     // In scroll view the sentence a jump lit sits mid-screen, the whole of it and not only its first
     // character, below the top bar; one longer than the screen shows its start. Near the part's
     // start or end the scroll stops where it can.
@@ -1315,8 +1436,9 @@
       }
     }
 
-    function rmSearchGlow(hl) {
-      const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    // kind 'place': the brighter tints of a new direction's or layout's place (app.css rm-place-hit)
+    function rmSearchGlow(hl, kind = 'search') {
+      const still = motionOff();
       const ease = x => 1 - (1 - x) * (1 - x);
       const end = RM_HIT_IN + RM_HIT_HOLD + RM_HIT_OUT;
       // A frame late by more than 50 ms (the page busy) moves the fade on by 50 ms, not to its end
@@ -1327,7 +1449,7 @@
         const a = still ? 1 : t < RM_HIT_IN ? ease(t / RM_HIT_IN)
           : t < RM_HIT_IN + RM_HIT_HOLD ? 1 : 1 - ease(Math.min(1, (t - RM_HIT_IN - RM_HIT_HOLD) / RM_HIT_OUT));
         const step = t >= end ? 0 : Math.max(1, Math.round(a * RM_HIT_STEPS));
-        const name = step ? `rm-search-hit-${step}` : '';
+        const name = step ? `rm-${kind === 'place' ? 'place' : 'search'}-hit-${step}` : '';
         if (name !== rmSearchMarkName) {
           if (rmSearchMarkName) CSS.highlights.delete(rmSearchMarkName);
           if (name) CSS.highlights.set(name, hl);

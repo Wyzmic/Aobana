@@ -475,6 +475,16 @@
       if (name !== currentTheme()) applyTheme(name);
       if (store.get('accent') === 'device') applyAccent();
     }
+    // Settings, General: アニメーション off (no_motion, this browser's), or the device asks for less
+    // motion. Fades and slides only: a smooth scroll stays smooth, it shows where the page went.
+    function motionOff() {
+      return document.documentElement.classList.contains('no-motion')
+        || !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
+    }
+    function setNoMotion(off) {
+      if (off) store.set('no_motion', '1'); else store.del('no_motion');
+      document.documentElement.classList.toggle('no-motion', off);
+    }
     // key: theme_mode (device, light or dark), theme_light or theme_dark.
     function setThemeChoice(key, value) {
       store.set(key, value);
@@ -883,6 +893,13 @@
       return `/api/search?${qs}&seed=${searchSeed}&client=${encodeURIComponent(clientToken)}`;
     }
     const API_HEADERS = { 'X-Aobana': '1' };
+    // Why a file or folder did not open, in words: the system's own reason where it gave one, else a plain
+    // sentence, never a code of the server's ('outside', 'unknown') nor a blank after the colon
+    function revealErrText(res) {
+      const e = res && typeof res.error === 'string' ? res.error : '';
+      if (!res) return t('reveal_err_offline');
+      return e.startsWith('failed:') && e.length > 7 ? t('reveal_err', { e: e.slice(7) }) : t('reveal_err_plain');
+    }
     function apiPost(url, body) {
       return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...API_HEADERS }, body: JSON.stringify(body || {}) })
         .then(r => r.json()).then(res => { if (res && res.error === 'file_busy') showFileBusy(); return res; });
@@ -892,17 +909,18 @@
     function showFileBusy() {
       showFileBusy.at = Date.now();
       if (typeof isReadingModeOpen === 'function' && isReadingModeOpen() && typeof rmToast === 'function') { rmToast(t('file_busy')); return; }
-      let el = document.querySelector('.app-toast');
-      if (!el) {
-        el = document.createElement('div');
-        el.className = 'rm-toast app-toast';
-        el.setAttribute('role', 'alert');
-        document.body.appendChild(el);
-      }
-      el.textContent = t('file_busy');
-      el.hidden = false;
+      // A notice at the bottom right with the others, the newest, for 5 s: it stood alone at the foot of
+      // the page, over the player bar's buttons and the notice there
+      document.getElementById('file-busy-notice')?.remove();
+      const el = document.createElement('div');
+      el.id = 'file-busy-notice';
+      el.className = 'task-notice warn';
+      el.setAttribute('role', 'alert');
+      el.innerHTML = '<span></span>';
+      el.firstChild.textContent = t('file_busy');
+      document.getElementById('task-stack').insertBefore(el, document.getElementById('coverage-notice'));
       clearTimeout(showFileBusy.timer);
-      showFileBusy.timer = setTimeout(() => { el.hidden = true; }, 5000);
+      showFileBusy.timer = setTimeout(() => el.remove(), 5000);
     }
     // A request of its own (a DELETE) that a held file answered gives the same notice
     function checkFileBusy(r) {

@@ -219,7 +219,9 @@
       if (!bar || !sentinel) return;
       const stuck = sentinel.getBoundingClientRect().top < 0;
       if (bar.classList.contains('is-sticky') !== stuck) {
-        topbarChange(bar, () => bar.classList.toggle('is-sticky', stuck));
+        // Unstuck, the docked rows go back into the page in the same frame: a frame later, the floating bar
+        // showed them under it, edge to edge, for a frame (scrolling back up to the top)
+        topbarChange(bar, () => { bar.classList.toggle('is-sticky', stuck); if (!stuck && docked.length) undockRow(); });
         fitTopbar();
         queueDock();
       }
@@ -286,16 +288,39 @@
       const dd = e.target.closest?.('.quit-dd') || document.getElementById('quit-dd');
       const note = dd.querySelector('.quit-note');
       const reading = fromReader ? readerPlace() : '';
+      const say = msg => {
+        if (fromReader && typeof rmToast === 'function') { rmToast(msg); return; }
+        note.textContent = msg;
+        note.hidden = false;
+      };
+      // A running index, check or Match is stopped first, from its own button, and the quit pressed again:
+      // a mistap does not end a long run. With no answer, the quit below finds out why.
+      try {
+        const a = await okJson(await fetch('/api/activity', { cache: 'no-store' }));
+        const busy = a.index ? 'quit_busy_index' : a.check ? 'quit_busy_check' : a.match ? 'quit_busy_match' : '';
+        if (busy) { say(t(busy)); return false; }
+      } catch (err) {}
       let res;
       try {
         const r = await fetch('/api/quit', { method: 'POST', headers: { 'Content-Type': 'application/json', ...API_HEADERS }, body: JSON.stringify({ keep: !!keep || !!reading, reading }) });
         res = await r.json();
-      } catch (err) { res = { error: 'network' }; }
+      } catch (err) {
+        // No answer Aobana could give: one quick ask tells an Aobana that has already quit (another
+        // tab, "keep tabs", its window closed) from one that runs and did not take the quit.
+        const alive = await fetch(`/api/alive?page=${PAGE_ID}`, { cache: 'no-store' }).then(r => r.ok, () => false);
+        res = { error: alive ? 'network' : 'gone' };
+      }
+      // Already quit: "quit" shows the page a quit shows, saying so; "keep tabs" leaves the tab as it
+      // is, as a quit with kept tabs does, and says so.
+      if (res.error === 'gone') {
+        if (keep) { say(t('quit_already')); kickWatch(); return false; }
+        dd.classList.remove('open');
+        if (quitChannel) quitChannel.postMessage('quit');
+        showQuitPage(false, reading, true);
+        return true;
+      }
       if (res.error) {
-        const msg = t(res.error === 'moving' ? 'quit_moving' : 'quit_failed');
-        if (fromReader && typeof rmToast === 'function') { rmToast(msg); return false; }
-        note.textContent = msg;
-        note.hidden = false;
+        say(t(res.error === 'moving' ? 'quit_moving' : 'quit_failed'));
         return false;
       }
       dd.classList.remove('open');
@@ -312,7 +337,8 @@
     // reading: the quit in Reading mode's 表示設定 shows the same page; the tab's next load is the
     // reader's address, as the next start's is, and Reading mode stays open behind the page so the
     // tab keeps telling the server where it is (routes_update _sync_start_place).
-    function showQuitPage(keep, reading = '') {
+    // already: the quit found Aobana gone, and the page says it had already quit.
+    function showQuitPage(keep, reading = '', already = false) {
       if (document.documentElement.classList.contains('quit-done')) return;
       document.querySelectorAll('.dd.open').forEach(d => d.classList.remove('open'));
       // A kept tab plays on with what it has loaded, and its player still pauses
@@ -325,10 +351,14 @@
       try { sessionStorage.clear(); } catch (err) {}
       const page = document.createElement('div');
       page.className = 'quit-page';
-      page.innerHTML = `<div class="quit-box"><h1>${esc(t('quit_done'))}</h1><p>${esc(t(reading ? 'quit_done_reader_lead' : 'quit_done_lead'))}</p></div>`;
+      const done = t(already ? 'quit_already' : 'quit_done');
+      // The lead breaks at its 、 and 。 and before a 「: a Latin word or a 」 keeps the kana after it, so no line starts with を
+      const lead = t(reading ? 'quit_done_reader_lead' : 'quit_done_lead')
+        .replace(/([A-Za-z0-9]) (?=[\u3040-\u30ff\u4e00-\u9fff])/g, '$1\u00a0').replace(/([」』）])(?=[\u3040-\u30ff])/g, '$1\u2060');
+      page.innerHTML = `<div class="quit-box"><h1>${esc(done)}</h1><p>${esc(lead)}</p></div>`;
       document.body.appendChild(page);
       document.documentElement.classList.add('quit-done');
-      document.title = t('quit_done');
+      document.title = done;
       reloadWhenBack = true;
       kickWatch();
       try { window.close(); } catch (err) {}
@@ -466,13 +496,18 @@
       return [list.slice(0, cut), list.slice(cut)];
     }
 
-    function renderSearchControls() {
+    // Media: one button each, remembered. Drawn as soon as its row is read (index.html): drawn at DOMContentLoaded,
+    // the first frame showed the sidebar without them, the filter under them 63 px higher
+    function renderSideSeg() {
       const seg = document.getElementById('media-seg-side');
-      if (seg) {
-        const btn = m => `<button type="button" class="seg-btn ${m === MEDIA ? 'active' : ''}" data-media="${m}" onclick="setMediaMode('${m}')">${esc(mediaLabel(m, true))}</button>`;
-        seg.innerHTML = mediaRows(MEDIAS).map(r => `<div class="seg-row">${r.map(btn).join('')}</div>`).join('');
-        seg.hidden = MEDIAS.length === 1;
-      }
+      if (!seg) return;
+      const btn = m => `<button type="button" class="seg-btn ${m === MEDIA ? 'active' : ''}" data-media="${m}" onclick="setMediaMode('${m}')">${esc(mediaLabel(m, true))}</button>`;
+      seg.innerHTML = mediaRows(MEDIAS).map(r => `<div class="seg-row">${r.map(btn).join('')}</div>`).join('');
+      seg.hidden = MEDIAS.length === 1;
+    }
+
+    function renderSearchControls() {
+      renderSideSeg();
       for (const id of ['media-dd-side', 'media-dd-phone']) {
         const dd = document.getElementById(id);
         if (!dd) continue;
@@ -541,17 +576,23 @@
       document.querySelectorAll('.nav-tab').forEach(a => a.classList.toggle('active', a.dataset.tab === TAB));
       goToKeptPlace();
       fitTopbar();
-      // Media's list and work pages wait to be drawn and set where they were left (settleMediaPage); a
-      // Custom page keeps its own boot (custom.js, rm-booting)
-      if (TAB === 'media' && !(PARAMS.get('folder') && PARAMS.get('media') === 'custom')) document.documentElement.classList.add('media-settling');
+      // The bar's height for the sticky sidebar's offset from the first frame: set at DOMContentLoaded, the sidebar
+      // stood 58 px higher for a frame on a reload where the page was left (search.js#updateTopbarH sets it after)
+      const bar = document.querySelector('.topbar');
+      if (bar) document.documentElement.style.setProperty('--topbar-h', bar.offsetHeight + 'px');
+      // Media's list and work pages, Custom's folders and files with them, wait to be drawn and set where they
+      // were left (settleMediaPage): a Custom page showed the list's buttons for a frame, then a half-drawn page
+      if (TAB === 'media') document.documentElement.classList.add('media-settling');
     }
 
     // Media's list and work pages draw in passes (the bar of buttons, the list, then the place it was left:
     // a reload showed the top for 90 ms, then jumped 1,500 px). They show once drawn and placed, in one
-    // go, and after 400 ms at the latest, so a slow answer shows its loading line.
+    // go. A page at its top shows after 400 ms at the latest, so a slow answer shows its loading line; one
+    // come back to a place waits up to 3 s, as shown sooner it stood at its top, then jumped (a big Custom
+    // folder answers in about 1 s on a phone)
     function settleMediaPage(done) {
       const show = () => { document.documentElement.classList.remove('media-settling'); releaseKeptPlace(); };
-      setTimeout(show, 400);
+      setTimeout(show, keptPlaceHeld ? 3000 : 400);
       Promise.resolve(done).finally(show);
     }
 
@@ -621,13 +662,19 @@
       if (!(y > 0) || !bar) return;
       if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
       document.body.style.minHeight = `${y + window.innerHeight}px`;
+      // The sidebar's row too (app.css .kept-place): the sidebar sticks inside it, and until the results came it was
+      // too short to hold it there, so the sidebar stood off the top, then moved down twice
+      document.documentElement.style.setProperty('--kept-h', `${y + window.innerHeight}px`);
+      document.documentElement.classList.add('kept-place');
       keptPlaceHeld = true;
       window.scrollTo(0, y);
       topbarSentinel(bar);
       syncTopbarStuck();
       if (TAB !== 'search') return;
-      // A search that never answers lets the page go after the 4 s its hidden results wait (index.html)
-      setTimeout(releaseKeptPlace, 4000);
+      // Let go at 4 s, as its hidden results are (index.html), unless its search is still awaited or its card being
+      // put back (search.js#searchHoldsPlace): then once that is done
+      const letGo = () => typeof searchHoldsPlace === 'function' && searchHoldsPlace() ? setTimeout(letGo, 250) : releaseKeptPlace();
+      setTimeout(letGo, 4000);
       // Chrome puts a page back at its top once it has read it, on a reload: until the results come and
       // their card takes over, the page goes back where it was left, unless the reader scrolls
       const evs = ['wheel', 'touchstart', 'keydown', 'mousedown'];
@@ -654,6 +701,7 @@
       if (!keptPlaceHeld) return;
       keptPlaceHeld = false;
       document.body.style.minHeight = '';
+      document.documentElement.classList.remove('kept-place');
     }
 
     // Library, Settings and 保存 come back on the sub-tab last open, at its top, when they are come to
@@ -983,7 +1031,8 @@
       if (!a || a.dataset.tab !== TAB || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
       e.preventDefault();
       setMenu(false);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      if (TAB === 'media' && typeof mediaToTop === 'function') mediaToTop();
+      else window.scrollTo({ top: 0, behavior: 'smooth' });
       if (TAB === 'saved') refreshSavedPane();
       else if (TAB === 'library') refreshLibraryTapped();
     });

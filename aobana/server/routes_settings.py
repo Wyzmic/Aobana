@@ -57,6 +57,8 @@ def api_library_set():
         error = library.set_line_pause(body.get("line_pause"))
     elif "silence_scan" in body:
         error = library.set_silence_scan(body.get("silence_scan"))
+    elif "keep_awake" in body:
+        error = library.set_keep_awake(body.get("keep_awake"))
     elif "subtitle_tags" in body:
         error = library.set_subtitle_tags(body.get("subtitle_tags"))
     elif "custom_trim" in body:

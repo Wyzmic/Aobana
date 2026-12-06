@@ -309,7 +309,7 @@
         if (d.stale && !running) facts += `<div class="seg-why">${esc(t('pairs_stale_note'))}</div>`;
         if (books.length) list = `<details class="pairs-list"${pairsOpen(books.length)}><summary>${esc(t('pairs_books_title', { n: fmt(books.length) }))}</summary><ul>`
           + books.map(b => `<li class="pairs-book"><div class="pairs-name"><strong>${esc(b.title)}</strong>${b.author ? ` <small>${esc(b.author)}</small>` : ''}</div><ul>`
-            + b.audio.map(a => `<li class="pairs-row"><span class="pairs-what">${aud(a)} <small class="pairs-said">${esc(t('pairs_said', { said: fmt(a.said), tried: fmt(a.tried) }))}</small></span></li>`).join('')
+            + b.audio.map(a => `<li class="pairs-row"><span class="pairs-what">${aud(a)} <small class="pairs-said">${esc(t('pairs_said', { pct: (a.tried > 0 ? 100 * a.said / a.tried : 0).toFixed(2) }))}</small></span></li>`).join('')
             + '</ul></li>').join('') + '</ul></details>';
       }
       updateIndexBody(box, `<h3>${esc(t('pairs_title'))}${chip}</h3>
@@ -1015,7 +1015,11 @@
       else groups.forEach(([id, keeper]) => { if (!anChoice.has(id)) anChoice.set(id, { keeper, by: 'all' }); });
       anSaveDraft(); anRedrawGroups(groups.map(([id]) => id)); anSaveButton();
     }
-    function anFailed(res) { return `<div class="notice warn">${esc(res.error === 'busy' ? t('an_err_busy') : t('an_apply_failed'))}</div>`; }
+    // A change the check refused, in words: indexing, no answer from the server, or anything else (a code never shown)
+    function anFailed(res) {
+      const key = res.error === 'busy' ? 'an_err_busy' : res.error === 'network' ? 'an_err_offline' : 'an_apply_failed';
+      return `<div class="notice warn">${esc(t(key))}</div>`;
+    }
     function repairSubtitles() {
       return anAct(async () => {
         const res = await apiPost('/api/library/repair', { generation: anReport.generation }).catch(() => ({ error: 'network' }));
@@ -1126,7 +1130,7 @@
       if (!entries.length) return;
       const btn = document.getElementById('an-restore'); if (btn) btn.disabled = true;
       const res = await apiPost('/api/library/unfilter', { entries }).catch(() => ({ error: 'network' }));
-      if (res.error) { anMessage(`<div class="notice warn">${esc(res.error === 'busy' ? t('an_err_busy') : t('lib_error', { e: res.error }))}</div>`, 'an-restore-msg'); anSaveButton(); return; }
+      if (res.error) { anMessage(anFailed(res), 'an-restore-msg'); anSaveButton(); return; }
       anUnpicked.clear(); anSaveDraft(); anDecisionNotice('an_unfiltered', res.unfiltered, entries.map(e => e.media));
       await loadAnalysis(); await refreshLibrary();
     }
@@ -1136,7 +1140,7 @@
       if (!entries.length) return;
       for (const id of ['an-recheck-include', 'an-recheck-keep', 'an-recheck-dups-include']) { const b = document.getElementById(id); if (b) b.disabled = true; }
       const res = await apiPost(keep ? '/api/library/keep-left-out' : '/api/library/unfilter', { entries }).catch(() => ({ error: 'network' }));
-      if (res.error) { anMessage(`<div class="notice warn">${esc(res.error === 'busy' ? t('an_err_busy') : t('lib_error', { e: res.error }))}</div>`, dups ? 'an-recheck-dups-msg' : 'an-recheck-msg'); anSaveButton(); return; }
+      if (res.error) { anMessage(anFailed(res), dups ? 'an-recheck-dups-msg' : 'an-recheck-msg'); anSaveButton(); return; }
       picked.forEach(key => anRecheck.delete(key));
       anDecisionNotice(keep ? 'an_recheck_kept' : dups ? 'an_recheck_dups_included' : 'an_recheck_included', keep ? res.kept : res.unfiltered, entries.map(e => e.media));
       await loadAnalysis(); if (!keep) await refreshLibrary();

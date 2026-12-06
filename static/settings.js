@@ -5,6 +5,7 @@
       if (!document.querySelector('#set-known-words .known-preview:not([hidden])')) renderKnownWords();
       renderReaderSettings();
       renderDbCard(lib);
+      renderAwakeCard(lib);
       renderPortCard(lib);
       renderSearchWorkersCard(lib.search_workers);
       syncConsoleSetting(lib);
@@ -77,6 +78,8 @@
           ${row(t('set_theme_dark'), seg(themes(THEMES_DARK), choice.dark, 'setLookDark'))}
           ${row(t('set_accent'), '<div id="set-accent-dd"></div>')}
           ${row(t('set_lang'), seg([['ja', '日本語'], ['en', 'English']], LANG, 'setLang'))}
+          ${row(t('set_motion'), seg([['off', t('lib_cache_off')], ['on', t('lib_cache_on')]], motionOff() ? 'off' : 'on', 'setLookMotion')
+            + `<span class="set-look-note facts">${esc(t('set_motion_note'))}</span>`)}
           ${consoleSetting && consoleSetting.kind ? row(t('set_console_' + consoleSetting.kind),
             seg([['min', t('set_console_min')], ['shown', t('set_console_shown')]], consoleSetting.shown ? 'shown' : 'min', 'setConsoleShown')
             + `<span class="set-look-note facts">${esc(t('set_console_note'))}</span>`) : ''}
@@ -103,6 +106,7 @@
       if (!res.error && consoleSetting) { consoleSetting.shown = v === 'shown'; renderLookCard(); }
     }
     function setLookMode(v) { setThemeChoice('theme_mode', v); renderLookCard(); }
+    function setLookMotion(v) { setNoMotion(v === 'off'); renderLookCard(); }
     function setLookLight(v) { setThemeChoice('theme_light', v); renderLookCard(); }
     function setLookDark(v) { setThemeChoice('theme_dark', v); renderLookCard(); }
 
@@ -755,7 +759,8 @@
       const sizes = lib.db_sizes || {};
       const names = ['subs.db', 'epub.db', 'manga.db'].concat(MEDIA_ON.custom || sizes['custom.db'] != null ? ['custom.db'] : [])
         .concat(MEDIA_ON.audio || sizes['audio.db'] != null ? ['audio.db'] : []);
-      const facts = names.map(n => `<div>${esc(n)}: ${esc(fmtBytes(sizes[n]))}</div>`).join('');
+      // One line, wrapping between files, never inside one
+      const facts = names.length ? `<div>${names.map(n => `<span style="white-space:nowrap">${esc(n)}: ${esc(fmtBytes(sizes[n]))}</span>`).join('&nbsp;· ')}</div>` : '';
       document.getElementById('lib-data').innerHTML = `
         <h3>${esc(t('lib_data'))}</h3>
         <span class="path">${esc(lib.data_dir)}</span>
@@ -774,6 +779,34 @@
         </div>
         <div class="lib-open-msg facts" role="status"></div>
         <div class="lib-msg facts" style="margin:0.5em 0 0;"></div>`;
+    }
+
+    // Check, Index library and Match keep this device awake while they run (keep_awake.py); off by default.
+    // On a phone the end of a run lets go of Termux's wake lock, one taken by hand too (termux-wake-unlock)
+    function renderAwakeCard(lib) {
+      const card = document.getElementById('lib-awake');
+      if (!card) return;
+      const s = lib.keep_awake || { on: false, available: true };
+      card.innerHTML = `
+        <h3>${esc(t('awake_title'))}</h3>
+        <div class="facts">${esc(t('awake_lead'))}</div>
+        ${s.available ? '' : `<div class="notice" style="margin-top:0.6em;">${esc(t('awake_unavailable'))}</div>`}
+        <div class="seg seg-fit" style="margin-top:0.6em;">
+          <button type="button" class="seg-btn ${s.on ? '' : 'active'}" onclick="setKeepAwake(false)">${esc(t('lib_cache_off'))}</button>
+          <button type="button" class="seg-btn ${s.on ? 'active' : ''}" ${s.available || s.on ? '' : 'disabled'} onclick="setKeepAwake(true)">${esc(t('lib_cache_on'))}</button>
+        </div>
+        ${ON_PHONE ? `<div class="facts awake-phone" style="margin:0.5em 0 0;">${esc(t('awake_phone'))}</div>` : ''}
+        <div class="lib-msg facts" style="margin:0.5em 0 0;"></div>`;
+    }
+    async function setKeepAwake(value) {
+      const res = await apiPost('/api/library', { keep_awake: value }).catch(() => ({ error: 'network' }));
+      if (res.error) {
+        const msg = document.querySelector('#lib-awake .lib-msg');
+        if (msg) msg.innerHTML = `<span class="warn">${esc(t('error'))}</span>`;
+        return;
+      }
+      if (settingsLib) settingsLib.keep_awake = { ...(settingsLib.keep_awake || { available: true }), on: value };
+      renderAwakeCard(settingsLib || { keep_awake: { on: value, available: true } });
     }
 
     function toggleDbEdit(on) {
@@ -1416,19 +1449,19 @@
           rows.push(row(t('rm_scroll_image_scale'), range('image_scale', 25, 100, 5, p.image_scale || 80, "this.value+'%'", `${p.image_scale || 80}%`)));
         }
       }
-      if (media === 'subs') rows.push(row(t('rm_sub_timestamps'), seg('sub_timestamps', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));
-      if (media === 'audio') rows.push(row(t('rm_audio_times'), seg('audio_times', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));
+      if (media === 'subs') rows.push(row(t('rm_sub_timestamps'), seg('sub_timestamps', [[false, t('lib_cache_off')], [true, t('lib_cache_on')]])));
+      if (media === 'audio') rows.push(row(t('rm_audio_times'), seg('audio_times', [[false, t('lib_cache_off')], [true, t('lib_cache_on')]])));
       const pauseLabel = typeof RM_EXTRA_PROFILES === 'undefined' ? null : RM_EXTRA_PROFILES[media]?.linePauseLabel;
       if (pauseLabel && typeof rmLinePauseHtml === 'function') rows.push(rmLinePauseHtml(p, v => `${setter}('${media}', 'line_pause', '${v}')`,
         `oninput="this.nextElementSibling.textContent=rmLinePauseText(this.value)" onchange="${setter}('${media}', 'line_pause_s', Number(this.value))"`, pauseLabel,
         media === 'audio' ? rmLinePauseLockAll(settingsLib && settingsLib.silence_scan) : null));
-      if (['subs', 'epub', 'manga', 'custom'].includes(media)) rows.push(row(t('rm_fallback_notice'), seg('fallback_notice', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));
+      if (['subs', 'epub', 'manga', 'custom'].includes(media)) rows.push(row(t('rm_fallback_notice'), seg('fallback_notice', [[false, t('lib_cache_off')], [true, t('lib_cache_on')]])));
       if (opts.extraRows) rows.push(opts.extraRows(row, seg));
-      rows.push(row(t('rm_progress_show'), seg('show_progress', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));
-      if (typeof rmCanHoverTopbar !== 'function' || rmCanHoverTopbar()) rows.push(row(t('rm_auto_hide_bar'), seg('auto_hide_bar', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));
-      rows.push(row(t('rm_hide_bar_scroll'), seg('hide_bar_scroll', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));
-      rows.push(row(rmPageTurnLabel('rm_scroll_turn'), seg('scroll_turn_page', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));
-      rows.push(row(rmPageTurnLabel('rm_edge_click'), seg('edge_click_nav', [[true, t('lib_cache_on')], [false, t('lib_cache_off')]])));
+      rows.push(row(t('rm_progress_show'), seg('show_progress', [[false, t('lib_cache_off')], [true, t('lib_cache_on')]])));
+      if (typeof rmCanHoverTopbar !== 'function' || rmCanHoverTopbar()) rows.push(row(t('rm_auto_hide_bar'), seg('auto_hide_bar', [[false, t('lib_cache_off')], [true, t('lib_cache_on')]])));
+      rows.push(row(t('rm_hide_bar_scroll'), seg('hide_bar_scroll', [[false, t('lib_cache_off')], [true, t('lib_cache_on')]])));
+      rows.push(row(rmPageTurnLabel('rm_scroll_turn'), seg('scroll_turn_page', [[false, t('lib_cache_off')], [true, t('lib_cache_on')]])));
+      rows.push(row(rmPageTurnLabel('rm_edge_click'), seg('edge_click_nav', [[false, t('lib_cache_off')], [true, t('lib_cache_on')]])));
       rows.push(row(rmPageTurnLabel('rm_edge_click_width'), range('edge_click_width', 5, 40, 1, p.edge_click_width || 25, "this.value+'%'", `${p.edge_click_width || 25}%`)));
       let html = `<div class="rm-set-grid">${rows.join('')}</div>`;
       if (media === 'manga') {

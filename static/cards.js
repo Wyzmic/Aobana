@@ -346,9 +346,13 @@
       requestAnimationFrame(settle);
       return ready;
     }
+    // While the card is being put back, the page's place is held (search.js#searchHoldsPlace)
+    let searchReturnRunning = false;
     async function restoreSearchReturn() {
       let s = null;
       try { s = JSON.parse(sessionStorage.getItem(SEARCH_RETURN) || 'null'); } catch (e) {}
+      const gen = searchGen;
+      searchReturnRunning = true;
       try {
         // Another page's return stays for that page (a search left for 保存, then Back)
         if (!s || s.url !== location.pathname + location.search || s.tab !== TAB) return;
@@ -370,6 +374,11 @@
         await Promise.all(btns.filter(Boolean).map(btn => toggleContext(btn).catch(() => {})));
         await holdCardAt(card, s.dy);
       } finally {
+        searchReturnRunning = false;
+        // The search's loading line, left while the card was put back (search.js#initFetch), goes as the cards
+        // show; a search started since owns it
+        const loading = document.getElementById('main-loading');
+        if (loading && searchGen === gen) loading.style.display = 'none';
         document.documentElement.classList.remove('search-return');
         releaseKeptPlace();
       }
@@ -774,15 +783,15 @@
       if (button.dataset.file) body.file = decodeURIComponent(button.dataset.file);
       if (button.dataset.folder) body.folder = decodeURIComponent(button.dataset.folder);
       if (button.dataset.check) body.check = decodeURIComponent(button.dataset.check);
-      const res = await apiPost('/api/reveal', body).catch(() => ({ error: 'network' }));
+      const res = await apiPost('/api/reveal', body).catch(() => null);
       const row = button.closest('.episode-header');
       const scope = row ? row.parentElement : button.parentElement;
       const old = scope.querySelector(':scope > .reveal-msg');
       if (old) old.remove();
-      if (!res.error) return;
+      if (res && !res.error) return;
       const msg = document.createElement('span');
       msg.className = 'reveal-msg warn';
-      msg.textContent = ['not_found', 'not_indexed'].includes(res.error) ? t('reveal_err_gone') : t('reveal_err', { e: res.error });
+      msg.textContent = res && ['not_found', 'not_indexed'].includes(res.error) ? t('reveal_err_gone') : revealErrText(res);
       (row || button).after(msg);
       setTimeout(() => msg.remove(), 6000);
     }
