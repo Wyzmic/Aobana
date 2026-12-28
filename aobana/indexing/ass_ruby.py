@@ -1,9 +1,11 @@
 import collections
+import contextvars
 import re
 import unicodedata
 
 from aobana import paths
 from aobana.indexing.subtitle_input import number, sanitize_ass
+from aobana.search import reading as kanji_list
 from aobana.utils import ALPHA_CHARS, RUBY_RE, katakana_to_hiragana, ruby_merge_key, ruby_table
 
 POS = re.compile(r"\\pos\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)")
@@ -21,7 +23,6 @@ ALPHAISH = re.compile(rf"[{ALPHA_CHARS}．]")
 LATIN_OR_DIGIT = re.compile(rf"[{ALPHA_CHARS}．\-－]+")
 JOINER = re.compile(r"[\-－‐・･]+")
 PUNCT = re.compile(r"[「」『』（）()《》［］【】〈〉｛｝、。，,！!？?…―—]+")
-SMALL = set("ゃゅょぁぃぅぇぉゎャュョァィゥェォヮ")
 K_RANGE = [round(0.5 + 0.025 * i, 3) for i in range(23)]
 H_RANGE = [0.45, 0.5, 0.55, 0.6]
 NOT_ATTACHED = {"misplaced", "no-kanji-below", "nobase"}
@@ -29,6 +30,7 @@ PAIRS_PATH = paths.RUBY_TABLES_PATH
 
 _SUDACHI = {}
 _CTX = {}
+_VIS = {}
 _POS = {}
 _LEX = {}
 
@@ -155,7 +157,13 @@ def layout(ev, st, k=1.0, h=0.5):
     a = AN.search(ev["tags"])
     align = int(a.group(1)) if a else align
     chars, cur = [], 0.0
-    for ch, (fs, fscx, fsp), _ in visible(ev["raw"]):
+    # An event's glyphs once, not at each of fit's 27 glyph factors
+    raw = ev["raw"]
+    if raw not in _VIS:
+        if len(_VIS) > 20000:
+            _VIS.clear()
+        _VIS[raw] = visible(raw)
+    for ch, (fs, fscx, fsp), _ in _VIS[raw]:
         if ch is None:
             continue
         fs, fscx, fsp = fs if fs is not None else size, fscx if fscx is not None else scx, fsp if fsp is not None else spacing
@@ -239,9 +247,30 @@ def span_reading(line, ctx, a, b):
 
 def lexicon_readings(surface):
     if surface not in _LEX:
+        if len(_LEX) > 20000:
+            _LEX.clear()
         _LEX[surface] = {katakana_to_hiragana(m.reading_form()) for m in sudachi()["dict"].lookup(surface)
                          if m.surface() == surface}
     return _LEX[surface]
+
+
+_LIST_ON = contextvars.ContextVar("ass_ruby_kanji_list", default=True)
+
+
+def list_readings(ch):
+    if not _LIST_ON.get() or not KANJI.fullmatch(ch) or ch in "々ヶ":
+        return set()
+    return {key_of(r) for r in kanji_list.kanji_readings(ch, 2)}
+
+
+def list_has(line, a, b, want):
+    seg = line[a:b]
+    if not _LIST_ON.get() or not seg or not all(KANJI.fullmatch(c) for c in seg) or seg[0] == "々":
+        return False
+    tail = re.match(r"[ぁ-ゖァ-ヺー]+", line[b:])
+    if tail and any(want.endswith(katakana_to_hiragana(tail.group(0)[:k])) for k in range(1, len(tail.group(0)) + 1)):
+        return False
+    return bool(kanji_list.split_tries(seg, kanji_list.fold(want), 2))
 
 
 def lexicon_has(line, ctx, a, b, want):
@@ -375,6 +404,23 @@ def snap(line, ctx, i0, j0, reading):
     return best
 
 
+def list_span(line, i0, j0, reading):
+    want = katakana_to_hiragana(reading)
+    under = [k for k in range(i0, min(j0, len(line) - 1) + 1) if KANJI.fullmatch(line[k])]
+    if len(want) < len(under):
+        under = []
+    best = None
+    for a in range(max(0, i0 - 2), min(len(line), i0 + 3)):
+        for b in range(max(a + 1, j0 - 1), min(len(line), j0 + 3) + 1):
+            if any(k < a or k >= b for k in under):
+                continue
+            if list_has(line, a, b, want):
+                cost = abs(a - i0) + abs(b - 1 - j0)
+                if best is None or cost < best[0]:
+                    best = (cost, a, b)
+    return best
+
+
 def suffix_cut(line, ctx, i, j, reading):
     if not HIRAGANA_READING.fullmatch(reading) or j - i < 2 or not ctx[j] or ctx[j][0] != j or ctx[j][1] != j + 1:
         return j
@@ -407,7 +453,7 @@ def trim(line, ctx, i0, j0):
 
 def char_reads(line, ctx, n):
     ch = line[n]
-    out = set(lexicon_readings(ch))
+    out = set(lexicon_readings(ch)) | list_readings(ch)
     if ch in NUMERALS:
         out |= numeral_readings(ch)
     if ctx[n]:
@@ -500,7 +546,8 @@ def compose(line, ctx, a, b, reading, ev, abbrev=False):
                            if want[k:k2] in ev.whole(surf) or want[k:k2] in ev.readings(surf)}
                 opts = {want[k:k2] for k2 in range(k + 1, len(want) + 1) if spelled(surf, want[k:k2])} | ev_opts
             else:
-                ev_opts = ev.readings(surf) | ev.whole(surf) | (ev.kanji(surf) if len(surf) == 1 else set())
+                ev_opts = ev.readings(surf) | ev.whole(surf) | (
+                    ev.kanji(surf) | list_readings(surf) if len(surf) == 1 else set())
                 opts = {r} | {katakana_to_hiragana(x) for x in lexicon_readings(surf)} | ev_opts
             for o in opts:
                 o = key_of(o)
@@ -520,11 +567,12 @@ def compose(line, ctx, a, b, reading, ev, abbrev=False):
             cur = None
             continue
         if cur is None:
-            cur = [s, e, o or ""]
-            parts.append(cur)
-        else:
-            cur[1], cur[2] = e, cur[2] + (o or "")
-    return [tuple(p) for p in parts if p[2]]
+            if o:
+                cur = [s, e, o]
+                parts.append(cur)
+        elif o:
+            cur[1], cur[2] = e, cur[2] + o
+    return [tuple(p) for p in parts]
 
 
 def composed_span(line, ctx, i0, j0, reading, ev, abbrev=False):
@@ -550,11 +598,27 @@ def known_elsewhere(line, reading, ev):
     return False if all(LATIN_OR_DIGIT.fullmatch(b) for b in bases) else None
 
 
+def _across(ev, st_all):
+    st = st_all.get(ev["style"].lower()) or st_all.get("*" + ev["style"].lower()) or st_all.get("default")
+    laid = layout(ev, st, max(K_RANGE), max(H_RANGE)) if st else None
+    if not laid:
+        return None
+    slack = max(rr - l for _, l, rr in laid) / 2
+    return (laid[0][1] - slack, laid[-1][2] + slack)
+
+
+def _under(r, b, st_all):
+    a, c = _across(r, st_all), _across(b, st_all)
+    return a is None or c is None or (c[0] < a[1] and a[0] < c[1])
+
+
 def ruby_tasks(events, content):
     st_all = styles(content)
     by_time = collections.defaultdict(list)
     for ev in events:
         by_time[(ev["start"], ev["end"])].append(ev)
+    others = [e for e in events if e["drop"] not in ("ruby-small", "ruby-style", "drawing", "empty")
+              and e["text"].strip() and POS.search(e["tags"])]
     tasks = []
     for group in by_time.values():
         bases = [e for e in group if not e["drop"] and POS.search(e["tags"])]
@@ -563,11 +627,15 @@ def ruby_tasks(events, content):
                 continue
             ry = float(POS.search(r["tags"]).group(2))
             below = [(float(POS.search(b["tags"]).group(2)) - ry, b) for b in bases
-                     if float(POS.search(b["tags"]).group(2)) > ry]
+                     if float(POS.search(b["tags"]).group(2)) > ry and _under(r, b, st_all)]
             row = []
             if below:
                 dmin = min(d for d, _ in below)
                 row = [b for d, b in below if d - dmin < 2]
+                if any(o["start"] < r["end"] and r["start"] < o["end"] and o not in row
+                       and ry + 1 < float(POS.search(o["tags"]).group(2)) < ry + dmin - 1
+                       and _under(r, o, st_all) for o in others):
+                    row = []
             tasks.append((r, row, st_all))
     return tasks
 
@@ -576,30 +644,59 @@ def has_half(task):
     return any(is_half(c) and c != " " for b in task[1] for c in b["text"])
 
 
-def grade(task, k, h=0.5, ev=None):
-    ev = ev or Evidence()
+def locate(task, k, h=0.5):
     r, row, st_all = task
-    st = st_all.get(r["style"].lower()) or st_all.get("default")
+    # A style found as the indexer finds it: its name, the name after `*`, then Default
+    def style_of(name):
+        name = name.lower()
+        return st_all.get(name) or st_all.get("*" + name)
+    st = style_of(r["style"]) or style_of("default")
     if not st or not row:
-        return "nobase", None
+        return None
     rl = layout(r, st, k, h)
     if not rl:
-        return "nobase", None
+        return None
     r0, r1 = rl[0][1], rl[-1][2]
     mid = (r0 + r1) / 2
     best = None
     for b in row:
-        bl = layout(b, st_all.get(b["style"].lower()) or st, k, h)
+        bl = layout(b, style_of(b["style"]) or st, k, h)
         if not bl:
             continue
         dist = 0 if bl[0][1] <= mid <= bl[-1][2] else min(abs(mid - bl[0][1]), abs(mid - bl[-1][2]))
-        if best is None or dist < best[0]:
-            best = (dist, bl, b)
+        # Of two bases as near, the one with kanji under the reading: a speaker's name drawn
+        # before the line, its layout running over the line's first glyphs, is not its base
+        s_half = (bl[0][2] - bl[0][1]) / 2
+        kanji = sum(1 for c, l, rr in bl if r0 - s_half <= (l + rr) / 2 <= r1 + s_half and BASEISH.match(c))
+        if best is None or (dist, -kanji) < (best[0], best[3]):
+            best = (dist, bl, b, -kanji)
     if not best:
-        return "nobase", None
+        return None
     bl, base_ev = best[1], best[2]
     slack = (bl[0][2] - bl[0][1]) / 2
-    under = [i for i, (c, l, rr) in enumerate(bl) if r0 - slack <= (l + rr) / 2 <= r1 + slack]
+    return bl, base_ev, [i for i, (c, l, rr) in enumerate(bl) if r0 - slack <= (l + rr) / 2 <= r1 + slack]
+
+
+def exact(task, k, h=0.5):
+    found = locate(task, k, h)
+    if not found:
+        return False
+    bl, _, under = found
+    idx = [i for i in under if BASEISH.match(bl[i][0])]
+    if not idx:
+        return False
+    line = "".join(c for c, _, _ in bl)
+    want = katakana_to_hiragana(task[0]["text"].replace(" ", "").replace("\u3000", ""))
+    return span_reading(line, ctx_of(line), idx[0], idx[-1] + 1) == want
+
+
+def grade(task, k, h=0.5, ev=None):
+    ev = ev or Evidence()
+    r = task[0]
+    found = locate(task, k, h)
+    if not found:
+        return "nobase", None
+    bl, base_ev, under = found
     idx = [i for i in under if BASEISH.match(bl[i][0])]
     line = "".join(c for c, _, _ in bl)
     reading = r["text"].replace(" ", "").replace("\u3000", "")
@@ -675,6 +772,12 @@ def grade(task, k, h=0.5, ev=None):
     if ln:
         case.update(i=ln[0], j=ln[1] - 1)
         return "lexicon", case
+    if list_has(line, i0, j0 + 1, want):
+        return "kanji-list", case
+    ls = list_span(line, i0, j0, reading)
+    if ls:
+        case.update(i=ls[1], j=ls[2] - 1)
+        return "kanji-list", case
     j1 = suffix_cut(line, ctx, i0, j0, reading)
     t = trim(line, ctx, i0, j1)
     i, j = t if t else (i0, j1)
@@ -692,15 +795,11 @@ def grade(task, k, h=0.5, ev=None):
 
 
 def fit(tasks):
-    probe = tasks[:: max(1, len(tasks) // 60)]
-    k = max(K_RANGE, key=lambda kk: (sum(grade(tk, kk)[0] == "geometry-exact" for tk in probe),
-                                      -abs(kk - 0.8)))
+    k = max(K_RANGE, key=lambda kk: (sum(exact(tk, kk) for tk in tasks), -abs(kk - 0.8)))
     half = [tk for tk in tasks if has_half(tk)]
     if not half:
         return k, 0.5
-    half = half[:: max(1, len(half) // 60)]
-    h = max(H_RANGE, key=lambda hh: (sum(grade(tk, k, hh)[0] == "geometry-exact" for tk in half),
-                                      -abs(hh - 0.5)))
+    h = max(H_RANGE, key=lambda hh: (sum(exact(tk, k, hh) for tk in half), -abs(hh - 0.5)))
     return k, h
 
 
@@ -727,17 +826,24 @@ def ruby_text(base, reading):
     return s if m and m.group(1) == base and m.group(3) == reading else None
 
 
-def _fragments(raw):
-    out, x, y = [], None, None
+FONT_SIZE = re.compile(r"\\fs(\d+(?:\.\d+)?)")
+
+
+def _fragments(raw, sizes=None):
+    out, x, y, size = [], None, None, None
     for tag, text in SEG.findall(raw):
         if tag:
             m = POS.search(tag)
             if m:
                 x, y = float(m.group(1)), float(m.group(2))
+            for m in FONT_SIZE.finditer(tag):
+                size = float(m.group(1))
             continue
         text = re.sub(r"\\[Nnh]", "", text).strip()
         if text and x is not None:
             out.append((x, y, text))
+            if sizes is not None and size:
+                sizes[y] = max(sizes.get(y, 0), size)
     return out
 
 
@@ -745,12 +851,14 @@ def _units(text):
     return sum(1 if is_half(c) else 2 for c in text)
 
 
-def _rows(raw):
-    rows = collections.defaultdict(list)
-    for x, y, text in _fragments(raw):
+def _rows(raw, sizes=None):
+    rows, by_y = collections.defaultdict(list), {}
+    for x, y, text in _fragments(raw, by_y):
         rows[y].append((x, text))
     if len(rows) < 2:
         return None
+    if sizes is not None:
+        sizes.extend(by_y.get(y) for y in sorted(rows))
     return [sorted(rows[y]) for y in sorted(rows)]
 
 
@@ -775,10 +883,14 @@ def split_caption_rows(events, stats=None):
     for ev in events:
         if ev["drop"] != "ruby-style" or len(POS.findall(ev["raw"])) < 2:
             continue
-        rows = _rows(ev["raw"])
+        sizes = []
+        rows = _rows(ev["raw"], sizes)
         if not rows:
             continue
-        reading = [all(KANA_ONLY_RE.fullmatch(t) for _, t in row) for row in rows]
+        # A kana row drawn at 0.75 of the largest size or more is dialogue, as _ass_text_small measures
+        largest = max((s for s in sizes if s), default=None)
+        reading = [all(KANA_ONLY_RE.fullmatch(t) for _, t in row) and not (size and largest and size >= largest * 0.75)
+                   for row, size in zip(rows, sizes)]
         reading[-1] = False
         if all(reading[n] or all(KANA_ONLY_RE.fullmatch(t) for _, t in row) for n, row in enumerate(rows)):
             continue
@@ -857,6 +969,59 @@ def annotate(ev, rubies):
     return text, attached, skipped
 
 
+def _whole_word(line, i, j, reading):
+    seg = line[i:j + 1]
+    want = katakana_to_hiragana(reading)
+    return (len(seg) >= 2 and len(want) >= len(seg) and all(KANJI.fullmatch(c) for c in seg)
+            and not kanji_list.split_tries(seg, kanji_list.fold(want), 2))
+
+
+def _left_word(line, i, j, inner):
+    ctx = ctx_of(line)
+    keep = {n for a, b in inner for n in range(a, b + 1)}
+    return any(affix(line, n) or (ctx[n] and ctx[n][1] - ctx[n][0] >= 2 and not keep & set(range(*ctx[n][:2])))
+               for n in range(i, j + 1) if n not in keep)
+
+
+def _kept_whole(line, i, j, reading, inner):
+    if not inner or not all(i <= a and b <= j for a, b in inner) or set(inner) == {(i, j)}:
+        return False
+    if list_has(line, i, j + 1, katakana_to_hiragana(reading)):
+        return True
+    return _whole_word(line, i, j, reading) and not _left_word(line, i, j, inner)
+
+
+def _drawable(line, pieces):
+    return all(ruby_text(line[i:j + 1], r) for i, j, r in pieces)
+
+
+def list_guarded(tasks, k, h, ev):
+    token = _LIST_ON.set(False)
+    try:
+        before = [grade(tk, k, h, ev) for tk in tasks]
+    finally:
+        _LIST_ON.reset(token)
+    held = collections.defaultdict(list)
+    for n, (g, case) in enumerate(before):
+        for i, j, _ in placements(g, case):
+            held[id(case["event"])].append((n, i, j))
+    out = []
+    for n, (tk, (g0, c0)) in enumerate(zip(tasks, before)):
+        g1, c1 = grade(tk, k, h, ev)
+        p0, p1 = placements(g0, c0), placements(g1, c1)
+        spans0, spans1 = {(i, j) for i, j, _ in p0}, {(i, j) for i, j, _ in p1}
+        if p0 and (not p1 or (_drawable(c0["line"], p0) and not _drawable(c1["line"], p1))):
+            keep = True
+        elif spans1 != spans0:
+            others = [(x, y) for m, x, y in held[id(c1["event"])] if m != n]
+            keep = (any(a <= y and x <= b for a, b in spans1 for x, y in others)
+                    or any(_kept_whole(c0["line"], i, j, c0["reading"], spans1) for i, j in spans0))
+        else:
+            keep = False
+        out.append((g0, c0) if keep else (g1, c1))
+    return out
+
+
 def attach(events, content, ev=None, stats=None):
     ev = ev or FROZEN()
     tasks = ruby_tasks(events, content)
@@ -864,8 +1029,7 @@ def attach(events, content, ev=None, stats=None):
         return
     k, h = fit(tasks)
     per_event = collections.defaultdict(set)
-    for tk in tasks:
-        g, case = grade(tk, k, h, ev)
+    for g, case in list_guarded(tasks, k, h, ev):
         if stats is not None:
             stats["grade:" + g] += 1
         for i, j, reading in placements(g, case):

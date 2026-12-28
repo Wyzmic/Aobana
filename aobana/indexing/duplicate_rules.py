@@ -171,8 +171,8 @@ def recommend(rows, disk, unpack, subplz_sets, progress=None, workers=1):
                        {n: exact_of[n] for n in names if n in exact_of}, reserved.intersection(names), near, unpack)
     from aobana.utils import parallel_map, stop_requested
     loose_best, final = {}, {}
-    # Each show counted by its files as it ends, so the step shows a time left (7.6-8.1 s on the dev
-    # library with none before; counted in order, one large show held the count for 6 s as the time rose).
+    # Each show counted by its files as it ends, so the step shows a time left (it was 7.6-8.1 s
+    # with none before; counted in order, one large show held the count for 6 s as the time rose).
     # Its lists are read now: a long one comes in a spool file, removed after this step (preparation.dispose).
     parts, counted, files = {}, 0, sum(len(by_scope[s]) for s in shows)
     for at, (scope_out, scope_final, scope_twins, loose_hits) in parallel_map(

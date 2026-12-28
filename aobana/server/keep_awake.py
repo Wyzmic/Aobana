@@ -71,9 +71,12 @@ class _WindowsHold:
     def __init__(self):
         self._stop = threading.Event()
         self._ready = threading.Event()
-        self.ok = False
+        self._got = False
         threading.Thread(target=self._hold, name="keep-awake", daemon=True).start()
-        self._ready.wait(5)
+        # A hold the thread takes after this gives up is let go of at once: nobody keeps this object to release it
+        self.ok = self._ready.wait(5) and self._got
+        if not self.ok:
+            self._stop.set()
 
     def _hold(self):
         try:
@@ -81,11 +84,11 @@ class _WindowsHold:
             set_state = ctypes.windll.kernel32.SetThreadExecutionState
             set_state.argtypes = [ctypes.c_uint]
             set_state.restype = ctypes.c_uint
-            self.ok = bool(set_state(self.ES_CONTINUOUS | self.ES_SYSTEM_REQUIRED))
+            self._got = bool(set_state(self.ES_CONTINUOUS | self.ES_SYSTEM_REQUIRED))
         except Exception:
-            self.ok = False
+            self._got = False
         self._ready.set()
-        if not self.ok:
+        if not self._got:
             return
         self._stop.wait()
         set_state(self.ES_CONTINUOUS)

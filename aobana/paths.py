@@ -1,4 +1,6 @@
+import contextlib
 import copy
+import errno
 import json
 import os
 import re
@@ -7,8 +9,11 @@ import threading
 import time
 import unicodedata
 
+from aobana.media import BASE, BESIDE_DBS, CODED, DB_FILE, FOLDER, KIND, ROOT_ENV, SHOWN
+
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MARKER_PATH = os.path.join(BASE_DIR, "aobana.installed")
+PROJECT_DIR = BASE_DIR
 
 
 def _user_data_dir():
@@ -27,13 +32,14 @@ INSTALLED = os.path.exists(MARKER_PATH)
 
 DATA_FOLDER = "data"
 
-DB_NAMES = ("subs.db", "epub.db", "manga.db", "custom.db", "audio.db")
-DB_COMPANION_DBS = ("search_cache.db", "analysis.db")
+DB_NAMES = tuple(DB_FILE[m] for m in CODED)
+DB_COMPANION_DBS = ("search_cache.db", "analysis.db") + BESIDE_DBS
 DB_COMPANIONS = ("filtered.tsv", "analysis.json", "analysis.view.jsonl", "analysis-attempt.json", "estimate.json",
-                 "media_cache.json", "media_inner.json.gz", "coverage_cache.json", "library_summary.json", "library_figures.json",
+                 "media_cache.json", "media_inner.json.gz", "coverage_cache.json", "outdated_cache.json", "library_summary.json", "library_figures.json", "line_firsts.json", "title_runs.json",
                  "settings_snapshot.json", ".index_run.json", ".index.stop", ".check.stop",
                  "pending-reindex.json", "pending-reindex.json.writer.lock",
-                 "pending-reindex.json.bad", "filtered.tsv.epub-pending", ".index-runs")
+                 "pending-reindex.json.bad", "pending-reindex.json.good", "filtered.tsv.epub-pending", ".index-runs", "audio-names-before.json",
+                 "history")
 
 COMPANION_FOLDERS = ('choices', 'check', 'cache', 'runs')
 _COMPANION_MIGRATION_LOCK = threading.RLock()
@@ -60,12 +66,16 @@ def companion_folder(name):
         return 'runs'
     if re.fullmatch(r'\.(?:index(?:-[A-Za-z0-9]+)?|check)\.stop', name):
         return 'runs'
-    if name in ('filtered.tsv', 'filtered.tsv.epub-pending', 'pending-reindex.json', 'pending-reindex.json.bad'):
+    if name in ('filtered.tsv', 'filtered.tsv.epub-pending', 'pending-reindex.json', 'pending-reindex.json.bad', 'pending-reindex.json.good',
+                'audio-names-before.json'):
         return 'choices'
+    if name == 'history':
+        return 'check'
     if name.startswith('analysis.') or name == 'analysis-attempt.json':
         if name in DB_COMPANIONS or any(name == 'analysis.db' + s for s in ('', '-wal', '-shm', '-journal')):
             return 'check'
-    if name in DB_COMPANIONS or any(name == 'search_cache.db' + s for s in ('', '-wal', '-shm', '-journal')):
+    if name in DB_COMPANIONS or any(
+            name == db + s for db in ('search_cache.db',) + BESIDE_DBS for s in ('', '-wal', '-shm', '-journal')):
         return 'cache'
     raise ValueError('Unknown database companion: ' + name)
 
@@ -190,7 +200,7 @@ def start_companions():
     _COMPANION_ERRORS.clear()
     outcomes = []
     roots = dict.fromkeys(os.path.dirname(os.path.abspath(getter()))
-                         for getter in (subs_db, epub_db, manga_db, custom_db, audio_db))
+                         for getter in (lambda m=m: media_db(m) for m in CODED))
     for root in roots:
         _FLAT_COMPANION_ROOTS.discard(root)
         try:
@@ -233,27 +243,244 @@ KEPT_TAB_PATH = os.path.join(STORE_DIR, "kept-tab")
 START_PLACE_PATH = os.path.join(STORE_DIR, "start-place")
 
 
-def _read_json(path, preserve_bad=False):
+def read_text(path, encoding="utf-8-sig", tries=20):
+    for attempt in range(tries):
+        try:
+            with open(path, encoding=encoding) as fh:
+                return fh.read()
+        except FileNotFoundError:
+            return None
+        except PermissionError as error:
+            if attempt == tries - 1:
+                raise FileBusy(*error.args) from error
+            time.sleep(0.05)
+
+
+def _read_json(path, repair=False, tries=20):
     try:
-        with open(path, encoding="utf-8-sig") as fh:
-            data = json.load(fh)
-        return data if isinstance(data, dict) else {}
-    except OSError:
-        return {}
+        text = read_text(path, tries=tries)
+        if text is None:
+            return {}
+        data = json.loads(text)
+        if isinstance(data, dict):
+            return data
+        if not repair:
+            return {}
     except ValueError:
-        # A config that cannot be read is kept aside, never overwritten by the next save
-        if preserve_bad:
-            bad = f"{path}.bad"
-            if os.path.exists(bad):
-                bad = f"{path}.{time.strftime('%Y%m%d-%H%M%S')}.bad"
+        if not repair:
+            return {}
+    return repair_store(path)
+
+
+_SPACE = " " + chr(9) + chr(10) + chr(13)
+_REPAIRS = []
+_REPAIRED = {}
+_REPAIR_LOCK = threading.RLock()
+
+
+def keep_good(path, text):
+    good = f"{path}.good"
+    tmp = f"{good}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        # A short hold (an antivirus scan) waited out, as every other save does
+        replace_file(tmp, good)
+    except OSError:
+        _remove_quietly(tmp)
+
+
+def _skip(s, i):
+    while i < len(s) and s[i] in _SPACE:
+        i += 1
+    return i
+
+
+def _salvage(s, i, dec):
+    opener = s[i:i + 1]
+    if opener not in ("{", "["):
+        try:
+            value, end = dec.raw_decode(s, i)
+        except ValueError:
+            return None
+        return value, end, True
+    closer = "}" if opener == "{" else "]"
+    out = {} if opener == "{" else []
+    i += 1
+    while True:
+        i = _skip(s, i)
+        if s[i:i + 1] == closer:
+            return out, i + 1, True
+        if opener == "{":
             try:
-                os.replace(path, bad)
-            except OSError:
-                pass
+                key, i = dec.raw_decode(s, i)
+            except ValueError:
+                return out, i, False
+            i = _skip(s, i)
+            if not isinstance(key, str) or s[i:i + 1] != ":":
+                return out, i, False
+            i = _skip(s, i + 1)
+        got = _salvage(s, i, dec)
+        if got is None or not got[2]:
+            # An entry cut short is left out whole: half a record is not one
+            return out, i, False
+        value, i, _ = got
+        if opener == "{":
+            out[key] = value
+        else:
+            out.append(value)
+        i = _skip(s, i)
+        if s[i:i + 1] == ",":
+            i += 1
+        elif s[i:i + 1] != closer:
+            return out, i, False
+
+
+def salvage_keys(text):
+    dec = json.JSONDecoder()
+    s = text.lstrip(chr(0xFEFF) + chr(0) + _SPACE)
+    whole, cut = {}, {}
+    if not s.startswith("{"):
+        return whole, cut
+    i = 1
+    while True:
+        i = _skip(s, i)
+        try:
+            key, i = dec.raw_decode(s, i)
+        except ValueError:
+            break
+        i = _skip(s, i)
+        if not isinstance(key, str) or s[i:i + 1] != ":":
+            break
+        got = _salvage(s, _skip(s, i + 1), dec)
+        if got is None:
+            break
+        value, i, done = got
+        if not done:
+            if value:
+                cut[key] = value
+            break
+        whole[key] = value
+        i = _skip(s, i)
+        if s[i:i + 1] != ",":
+            break
+        i += 1
+    return whole, cut
+
+
+def salvage_list(text):
+    s = text.lstrip(chr(0xFEFF) + chr(0) + _SPACE)
+    if not s.startswith("["):
+        return []
+    got = _salvage(s, 0, json.JSONDecoder())
+    return got[0] if got else []
+
+
+def _good_copy(path):
+    try:
+        data = json.loads(read_text(f"{path}.good", encoding="utf-8") or "null")
+    except (ValueError, OSError):
         return {}
+    return data if isinstance(data, dict) else {}
 
 
-MEDIA_NAMES = ("Subtitles", "Books", "Manga", "Custom", "Audiobooks")
+def taken_back(path, text, valid=None):
+    whole, cut = salvage_keys(text)
+    good = _good_copy(path)
+    doc = dict(good)
+    doc.update({k: v for k, v in cut.items() if k not in good})
+    doc.update(whole)
+    for source, candidate in (("text" if whole or set(cut) - set(good) else "good", doc), ("good", good)):
+        if candidate and (valid is None or valid(candidate)):
+            return candidate, source
+    return {}, "none"
+
+
+def _write_store(path, data):
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.repair.tmp"
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        # A short hold waited out, so the repair reaches the disk
+        replace_file(tmp, path)
+        return True
+    except OSError:
+        _remove_quietly(tmp)
+        return False
+
+
+def _identity(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def repair_store(path, valid=None, indent=2):
+    with _REPAIR_LOCK:
+        # The identity before the read: a save that lands after it is never written over
+        ident = _identity(path)
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+        except FileNotFoundError:
+            return {}
+        except PermissionError as error:
+            raise FileBusy(*error.args) from error
+        text = raw.decode("utf-8", errors="replace")
+        try:
+            # Taken back by another thread or process since the caller's read
+            now = json.loads(text)
+            if isinstance(now, dict) and (valid is None or valid(now)):
+                return now
+        except ValueError:
+            pass
+        doc, source = taken_back(path, text, valid)
+        if ident is not None and _REPAIRED.get(path) == ident:
+            return doc
+        kept = _write_store(f"{path}.bad", raw)
+        # Not over a save made since the read above. Nothing the store can use: the file goes, its
+        # bytes in the .bad, so the next read finds none rather than the same damage again.
+        # No .bad, no write: the damaged file is then the only copy of its bytes
+        written = False
+        if kept and _identity(path) == ident:
+            if valid is None or valid(doc):
+                written = _write_store(path, json.dumps(doc, ensure_ascii=False, indent=indent).encode("utf-8"))
+            elif kept:
+                try:
+                    os.remove(path)
+                    written = True
+                except OSError:
+                    pass
+        _REPAIRED[path] = None if written else ident
+        _said_repaired(path, f"{path}.bad" if kept else "", source)
+        return doc
+
+
+def _said_repaired(path, bad, source):
+    entry = {"file": os.path.abspath(path), "bad": os.path.abspath(bad) if bad else "", "source": source}
+    if os.environ.get("AOBANA_RUN_CHILD") == "1":
+        # A run's child tells the server, which shows the notice
+        from aobana.utils import emit
+        emit("repaired", f"REPAIRED {entry['file']}: taken back from {source}", **entry)
+        return
+    _REPAIRS.append(entry)
+    del _REPAIRS[:-10]
+
+
+def take_repairs():
+    with _REPAIR_LOCK:
+        out = list(_REPAIRS)
+        _REPAIRS.clear()
+    return out
+
+
+MEDIA_NAMES = tuple(FOLDER[m] for m in CODED)
 
 
 def make_source_folders():
@@ -277,6 +504,7 @@ def make_source_folders():
 
 
 _CONFIG_MEMO = None
+_CONFIG_COLD = [True]
 
 
 def _config_identity():
@@ -290,21 +518,40 @@ def _config_identity():
     return tuple(out)
 
 
-def load_config():
+def load_config(strict=False):
     global _CONFIG_MEMO
     memo, key = _CONFIG_MEMO, _config_identity()
     if memo is not None and memo[0] == key:
         return copy.deepcopy(memo[1])
-    cfg = _load_config()
+    try:
+        cfg = _load_config()
+    except OSError:
+        if strict:
+            raise
+        if memo is not None:
+            return copy.deepcopy(memo[1])
+        child = os.environ.get("AOBANA_RUN_CHILD") == "1"
+        if not child and not _CONFIG_COLD[0]:
+            return {}
+        _CONFIG_COLD[0] = False
+        # A process takes its port, folders and databases at import (app.PORT, epub_indexer's
+        # EPUB_ROOT_DIR and DB_PATH): {} there means the defaults for the whole run. A child fails
+        # instead; the server waits once, then runs on {} and reads the file again at its next call.
+        try:
+            cfg = _load_config(tries=200)
+        except OSError:
+            if child:
+                raise
+            return {}
     _CONFIG_MEMO = (key, copy.deepcopy(cfg))
     return cfg
 
 
-def _load_config():
-    cfg = _read_json(CONFIG_PATH, preserve_bad=True)
+def _load_config(tries=20):
+    cfg = _read_json(CONFIG_PATH, repair=True, tries=tries)
     if not INSTALLED:
         return cfg
-    seed = _read_json(MARKER_PATH)
+    seed = _read_json(MARKER_PATH, tries=tries)
     stamp = seed.get("installed_at")
     new_install = stamp is not None and cfg.get("installed_at") != stamp
     if not new_install:
@@ -334,7 +581,7 @@ def _load_config():
             os.makedirs(cfg["db_dir"], exist_ok=True)
         if cfg != before:
             with _CONFIG_LOCK:
-                now = _read_json(CONFIG_PATH)
+                now = _read_json(CONFIG_PATH, repair=True)
                 if now.get("installed_at") != stamp:
                     now.update({k: v for k, v in cfg.items() if k not in before or before[k] != v})
                     for k in before.keys() - cfg.keys():
@@ -346,9 +593,8 @@ def _load_config():
     return cfg
 
 
-MEDIA_KINDS = ("subs", "books", "manga", "custom", "audio")
-MEDIA_DIR_KEYS = {"subs": "subs_dir", "books": "books_dir", "manga": "manga_dir", "custom": "custom_dir",
-                  "audio": "audio_dir"}
+MEDIA_KINDS = tuple(KIND[m] for m in CODED)
+MEDIA_DIR_KEYS = {KIND[m]: KIND[m] + "_dir" for m in CODED}
 MEDIA_DIR_LIST_KEYS = {kind: key + 's' for kind, key in MEDIA_DIR_KEYS.items()}
 
 
@@ -392,7 +638,7 @@ _CONFIG_LOCK = threading.RLock()
 
 def update_config(fn):
     with _CONFIG_LOCK:
-        cfg = load_config()
+        cfg = load_config(strict=True)
         err = fn(cfg)
         if err is None:
             save_config(cfg)
@@ -409,15 +655,37 @@ def _save_config(cfg):
     _CONFIG_MEMO = None
     os.makedirs(STORE_DIR, exist_ok=True)
     tmp = f"{CONFIG_PATH}.{os.getpid()}.{threading.get_ident()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(cfg, fh, ensure_ascii=False, indent=2)
+    text = json.dumps(cfg, ensure_ascii=False, indent=2)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            # On disk before the replace: a power cut can leave a file written moments before as zeros,
+            # and a config that cannot be read is taken back only as far as it reads.
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        # A full disk: the old file stays, and no part of the new one is left beside it.
+        _remove_quietly(tmp)
+        raise
     # On Windows the replace fails while another thread has config.json open for its read
     # (load_config runs on every call): replace_file waits that read out.
     replace_file(tmp, CONFIG_PATH)
+    keep_good(CONFIG_PATH, text)
+
+
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 class FileBusy(PermissionError):
     pass
+
+
+# For other modules' writers: a temp file a failed save left is removed
+discard = _remove_quietly
 
 
 def replace_file(tmp, path, tries=20):
@@ -493,13 +761,14 @@ def manga_dir():
 
 
 def media_roots(media):
-    media = 'epub' if media == 'books' else media
-    kind, i, env = {'subs': ('subs', 0, 'SUBS_ROOT_DIR'), 'epub': ('books', 1, 'EPUB_ROOT_DIR'),
-                    'manga': ('manga', 2, 'MANGA_ROOT_DIR'), 'custom': ('custom', 3, 'CUSTOM_ROOT_DIR'),
-                    'audio': ('audio', 4, 'AUDIO_ROOT_DIR')}[media]
+    # A medium's code or its kind ('books' for 'epub'): an added medium may name its kind otherwise too
+    if media not in KIND:
+        media = next((m for m in CODED if KIND[m] == media), media)
+    kind, i, env = KIND[media], CODED.index(media), ROOT_ENV[media]
     if os.environ.get(env):
-        # Audiobooks keep their subtitles and their audio in two folders as often as in one
-        return os.environ[env].split(os.pathsep) if media == 'audio' else [os.environ[env]]
+        # Audiobooks keep their subtitles and their audio in two folders as often as in one; an empty
+        # part (a trailing or doubled separator) is no folder: '' would be the working directory
+        return [f for f in os.environ[env].split(os.pathsep) if f] if media == 'audio' else [os.environ[env]]
     cfg = load_config()
     key = MEDIA_DIR_LIST_KEYS[kind]
     if key in cfg:
@@ -509,9 +778,15 @@ def media_roots(media):
     if old in cfg:
         return [cfg[old]] if cfg[old] else []
     default = _source_media(i)
-    if media == 'subs' and not INSTALLED and not os.path.exists(default) and os.path.isdir(_default_media_root()):
+    if media == 'subs' and not INSTALLED and not os.path.exists(default) and _shows_at_top(_default_media_root()):
         default = _default_media_root()
     return [default]
+
+
+def _shows_at_top(root):
+    if not os.path.isdir(root):
+        return False
+    return not any(os.path.isdir(os.path.join(root, name)) for name in MEDIA_NAMES if name != FOLDER['subs'])
 
 
 def root_list(value):
@@ -556,10 +831,9 @@ def _holds(outer, inner):
 
 
 def set_roots(kind, cfg):
-    env = {"subs": "SUBS_ROOT_DIR", "books": "EPUB_ROOT_DIR", "manga": "MANGA_ROOT_DIR", "custom": "CUSTOM_ROOT_DIR",
-           "audio": "AUDIO_ROOT_DIR"}[kind]
+    env = {KIND[m]: ROOT_ENV[m] for m in CODED}[kind]
     if os.environ.get(env):
-        return os.environ[env].split(os.pathsep) if kind == 'audio' else [os.environ[env]]
+        return [f for f in os.environ[env].split(os.pathsep) if f] if kind == 'audio' else [os.environ[env]]
     if MEDIA_DIR_LIST_KEYS[kind] in cfg:
         value = cfg[MEDIA_DIR_LIST_KEYS[kind]]
         return [folder for folder in value if isinstance(folder, str) and folder] if isinstance(value, list) else []
@@ -587,11 +861,15 @@ def resolve_media_path(media, relative, roots=None, file_only=True):
         if inside and (os.path.isfile(target) if file_only else os.path.exists(target)):
             return target
         if media == 'subs' and len(parts) == 2:
-            target = os.path.join(base, parts[-1])
-            if inside and os.path.isfile(target):
-                from aobana.utils import sub_relpath
-                if name_key(sub_relpath(target, base)) == name_key(relative):
-                    return target
+            # A loose subtitle is checked at its own path, as written and in another Unicode spelling
+            from aobana.utils import sub_relpath
+            for spelled in (os.path.join(base, parts[-1]), _nfc_spelling(base, [parts[-1]])):
+                if not spelled:
+                    continue
+                loose = os.path.realpath(spelled)
+                if inside_root(loose, base) and os.path.isfile(loose) and \
+                        name_key(sub_relpath(spelled, base)) == name_key(relative):
+                    return loose
         target = _nfc_spelling(base, parts)
         if target and inside_root(target, base) and (os.path.isfile(target) if file_only else os.path.exists(target)):
             return target
@@ -605,6 +883,17 @@ def resolve_media_path(media, relative, roots=None, file_only=True):
     return None
 
 
+def _ignores_case(folder, names):
+    for path in [folder] + [os.path.join(folder, name) for name in names[:200]]:
+        head, tail = os.path.split(path.rstrip(os.sep))
+        if tail and tail.swapcase() != tail:
+            try:
+                return os.path.samefile(path, os.path.join(head, tail.swapcase()))
+            except OSError:
+                return False
+    return False
+
+
 def _nfc_spelling(base, parts):
     current = base
     for part in parts:
@@ -614,9 +903,14 @@ def _nfc_spelling(base, parts):
             continue
         want = unicodedata.normalize("NFC", part)
         try:
-            found = [entry.name for entry in os.scandir(current) if unicodedata.normalize("NFC", entry.name) == want]
+            names = [entry.name for entry in os.scandir(current)]
         except OSError:
             return None
+        found = [name for name in names if unicodedata.normalize("NFC", name) == want]
+        if not found and _ignores_case(current, names):
+            # A volume that finds a name by another case (a Mac's, Windows') finds this one too
+            want = want.casefold()
+            found = [name for name in names if unicodedata.normalize("NFC", name).casefold() == want]
         if len(found) != 1:
             return None
         current = os.path.join(current, found[0])
@@ -665,6 +959,14 @@ def console_shown(cfg=None):
     return (load_config() if cfg is None else cfg).get("console") == "shown"
 
 
+PHONE_BROWSERS = ("firefox", "edge")
+
+
+def phone_browser(cfg=None):
+    saved = (load_config() if cfg is None else cfg).get("phone_browser")
+    return saved if saved in PHONE_BROWSERS else "none"
+
+
 def search_audio_only(cfg=None):
     if cfg is None and os.environ.get("AOBANA_VERIFY") == "1":
         return False
@@ -695,6 +997,39 @@ def line_pause(cfg=None):
     return out
 
 
+# 検索の表記ゆれ's four switches (kanji_forms.SWITCHES)
+SEARCH_FORM_SWITCHES = ("old_forms", "same_word", "hiragana", "katakana")
+
+
+def search_forms(cfg=None):
+    stored = {} if cfg is None and os.environ.get("AOBANA_VERIFY") == "1" else \
+        (load_config() if cfg is None else cfg).get("search_forms")
+    custom = isinstance(stored, dict) and stored.get("mode") == "custom"
+    out = {"mode": "custom" if custom else "standard"}
+    for key in SEARCH_FORM_SWITCHES:
+        out[key] = not custom or stored.get(key) is not False
+    return out
+
+
+def search_turns(cfg=None):
+    stored = {} if cfg is None and os.environ.get("AOBANA_VERIFY") == "1" else \
+        (load_config() if cfg is None else cfg).get("search_turns")
+    mode = stored.get("mode") if isinstance(stored, dict) else None
+    custom = mode == "custom"
+    out = {"mode": mode if mode in ("off", "custom") else "standard"}
+    for key in SHOWN:
+        out[key] = not custom or stored.get(key) is not False
+    return out
+
+
+def known_kana(cfg=None):
+    return (load_config() if cfg is None else cfg).get("known_kana") is not False
+
+
+def known_kana_single(cfg=None):
+    return (load_config() if cfg is None else cfg).get("known_kana_single") is True
+
+
 def silence_scan(cfg=None):
     return (load_config() if cfg is None else cfg).get("silence_scan") is not False
 
@@ -707,8 +1042,18 @@ def ffmpeg_path(cfg=None):
     return shutil.which("ffmpeg")
 
 
+SUBTITLE_TAG_MODES = ("hide", "label", "line")
+
+
+def subtitle_tag_mode(cfg=None):
+    saved = (load_config() if cfg is None else cfg).get("subtitle_tags")
+    if saved is False:
+        return "hide"
+    return saved if saved in SUBTITLE_TAG_MODES else "label"
+
+
 def subtitle_tags(cfg=None):
-    return (load_config() if cfg is None else cfg).get("subtitle_tags", True) is not False
+    return subtitle_tag_mode(cfg) != "hide"
 
 
 def usable_cpus():
@@ -719,15 +1064,25 @@ def usable_cpus():
     return os.cpu_count() or 1
 
 
+def on_phone():
+    return os.environ.get("AOBANA_TERMUX") == "1" or bool(os.environ.get("TERMUX_VERSION"))
+
+
 def recommended_workers():
-    return max(1, usable_cpus() // 2)
+    return usable_cpus() if on_phone() else max(1, usable_cpus() // 2)
+
+
+def recommended_search_workers():
+    if on_phone():
+        return max(1, round(usable_cpus() * 3 / 4))
+    return recommended_workers()
 
 
 def search_workers():
     value = load_config().get("search_workers")
     if type(value) is int and 1 <= value <= usable_cpus():
         return value
-    return recommended_workers()
+    return recommended_search_workers()
 
 
 def search_worker_delay(reading=False):
@@ -742,6 +1097,58 @@ def index_workers():
         except (TypeError, ValueError):
             pass
     return recommended_workers()
+
+
+def _windows_drive_can_go(path):
+    import ctypes
+    from ctypes import wintypes
+    drive = os.path.splitdrive(os.path.realpath(path))[0].removeprefix("\\\\?\\")
+    if len(drive) != 2:
+        return drive.startswith("\\\\") or drive.upper().startswith("UNC")
+    kernel = ctypes.WinDLL("kernel32")
+    if kernel.GetDriveTypeW(drive + "\\") in (2, 4):
+        return True
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    # No access asked for: the drive's description needs none, so no administrator either
+    handle = kernel.CreateFileW("\\\\.\\" + drive, 0, 3, None, 3, 0, None)
+    if handle in (None, wintypes.HANDLE(-1).value):
+        return False
+    try:
+        query, out, got = (ctypes.c_ulong * 3)(), (ctypes.c_ulong * 256)(), wintypes.DWORD()
+        # IOCTL_STORAGE_QUERY_PROPERTY; the eighth number of its STORAGE_DEVICE_DESCRIPTOR is the bus
+        ok = kernel.DeviceIoControl(wintypes.HANDLE(handle), 0x2D1400, query, 12, out, 1024, ctypes.byref(got), None)
+        return bool(ok) and got.value >= 32 and out[7] in (4, 7, 12, 13)
+    finally:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+
+
+def on_removable_drive(path):
+    if sys.platform == "win32":
+        try:
+            return _windows_drive_can_go(path)
+        except (OSError, AttributeError, ValueError):
+            return False
+    roots = {"darwin": ("/Volumes/",), "linux": ("/media/", "/run/media/", "/mnt/")}.get(sys.platform, ())
+    return bool(roots) and os.path.realpath(path).startswith(roots)
+
+
+def db_dir_missing():
+    folder = db_dir()
+    if os.environ.get("SUBS_DB_PATH") or os.path.isdir(folder):
+        return None
+    own = os.path.join(STORE_DIR, DB_FOLDER)
+    return None if os.path.normcase(os.path.abspath(folder)) == os.path.normcase(os.path.abspath(own)) else folder
+
+
+def make_dirs(folder):
+    if os.path.isdir(folder):
+        return
+    away = db_dir_missing()
+    if away:
+        root, inside = (os.path.normcase(os.path.abspath(p)) for p in (away, folder))
+        if inside == root or inside.startswith(root.rstrip(os.sep) + os.sep):
+            raise FileNotFoundError(errno.ENOENT, "The databases folder is not there", away)
+    os.makedirs(folder, exist_ok=True)
 
 
 def db_dir():
@@ -779,6 +1186,12 @@ def audio_db():
     return os.environ.get("AUDIO_DB_PATH") or os.path.join(db_dir(), "audio.db")
 
 
+def media_db(media):
+    if media in BASE:
+        return globals()[f"{media}_db"]()
+    return os.environ.get(f"{media.upper()}_DB_PATH") or os.path.join(db_dir(), DB_FILE[media])
+
+
 # The first 16 bytes of every SQLite database file.
 SQLITE_HEADER = b"SQLite format 3" + bytes(1)
 
@@ -795,11 +1208,23 @@ def is_database(path):
     import sqlite3
     from aobana.utils import read_only_uri
     try:
-        if not os.path.isfile(path) or os.path.getsize(path) < len(SQLITE_HEADER):
+        if not _holds_header(path):
             return False
         conn = sqlite3.connect(read_only_uri(path), uri=True, timeout=0)
     except (OSError, sqlite3.Error):
         return False
+    try:
+        return _header_reads(conn)
+    finally:
+        conn.close()
+
+
+def _holds_header(path):
+    return os.path.isfile(path) and os.path.getsize(path) >= len(SQLITE_HEADER)
+
+
+def _header_reads(conn):
+    import sqlite3
     try:
         conn.execute("PRAGMA schema_version").fetchone()
         return True
@@ -808,23 +1233,44 @@ def is_database(path):
         return "locked" in str(e) or "busy" in str(e)
     except sqlite3.DatabaseError:
         return False
-    finally:
-        conn.close()
+
+
+def open_database(path, **connect):
+    import sqlite3
+    from aobana.utils import read_only_uri
+    try:
+        if not _holds_header(path):
+            return None
+        conn = sqlite3.connect(read_only_uri(path), uri=True, **connect)
+    except (OSError, sqlite3.Error):
+        return None
+    wait = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    conn.execute("PRAGMA busy_timeout = 0")
+    there = _header_reads(conn)
+    conn.execute(f"PRAGMA busy_timeout = {int(wait)}")
+    if there:
+        return conn
+    conn.close()
+    return None
 
 
 def open_index(path, table, **connect):
-    if not is_database(path):
-        return None
     import sqlite3
     from aobana.utils import read_only_uri
-    conn = sqlite3.connect(read_only_uri(path), uri=True, **connect)
+    # One connection and one statement: every request opens every database
+    try:
+        if not _holds_header(path):
+            return None
+        conn = sqlite3.connect(read_only_uri(path), uri=True, **connect)
+    except (OSError, sqlite3.Error):
+        return None
     wait = conn.execute("PRAGMA busy_timeout").fetchone()[0]
     conn.execute("PRAGMA busy_timeout = 0")
     try:
         found = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
     except sqlite3.OperationalError:
         # locked by an index run: an index all the same, and the query after says busy
-        found = True
+        found = _header_reads(conn)
     except sqlite3.DatabaseError:
         found = None
     finally:
@@ -833,6 +1279,18 @@ def open_index(path, table, **connect):
         return conn
     conn.close()
     return None
+
+
+@contextlib.contextmanager
+def one_read(conn):
+    mine = not conn.in_transaction
+    if mine:
+        conn.execute("BEGIN")
+    try:
+        yield conn
+    finally:
+        if mine and conn.in_transaction:
+            conn.rollback()
 
 
 def audio_dir():

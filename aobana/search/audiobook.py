@@ -9,6 +9,7 @@ import time
 import unicodedata
 
 from aobana import paths
+from aobana.indexing.audiobook_input import END_MATTER, FREE_TALK, TEXT_ONLY
 
 MEDIA = 'audio'
 # What the browser is told an audio file is, by its extension
@@ -40,12 +41,12 @@ def stamp(ms):
     return f'{seconds // 3600}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}'
 
 
-def audio_path(relpath):
+def audio_path(relpath, roots=None):
     from aobana.utils import name_key
     parts = name_key(relpath).split('/') if relpath else ['']
     if os.path.isabs(relpath or '') or any(part in ('', '.', '..') for part in parts):
         return None
-    for root in paths.audio_roots_all():
+    for root in paths.audio_roots_all() if roots is None else roots:
         path = os.path.join(root, *parts)
         if os.path.isfile(path):
             return path
@@ -188,15 +189,16 @@ def facts(conn, rowids):
                 "FROM audio a JOIN line_times t ON t.rowid = a.rowid JOIN audio_lines l ON l.rowid = a.rowid "
                 "LEFT JOIN audio_chapters c ON c.source_id = a.source_id AND c.chapter = l.chapter "
                 f"WHERE a.rowid IN ({marks})", part):
-            out[row[0]] = (int(row[1]), row[2], row[3], row[4], bool(row[5]), row[6] or '')
+            out[row[0]] = (int(row[1]), row[2], row[3], row[4], int(row[5]), row[6] or '')
     return out
 
 
 def heard(conn, source_ids):
     out = {}
+    roots = paths.audio_roots_all()
     for part, marks in _in(sorted(set(source_ids))):
         for source_id, relpath in conn.execute(f"SELECT id, audio FROM sources WHERE id IN ({marks})", part):
-            path = audio_path(relpath)
+            path = audio_path(relpath, roots)
             if path:
                 out[source_id] = path
     return out
@@ -209,17 +211,24 @@ _HEARD = {}
 def heard_now(conn):
     where = conn.execute("PRAGMA database_list").fetchall()[0][2]
     key = (where, int(time.monotonic()) // 3)
-    if key not in _HEARD:
+    # The answer found or made is the one returned: another request may clear the cache meanwhile
+    got = _HEARD.get(key)
+    if got is None:
         books = conn.execute("SELECT id, title, audio FROM sources").fetchall()
         ids = sorted(heard(conn, [book[0] for book in books if book[2]]))
         with_audio, without = {b[1] for b in books if b[0] in set(ids)}, {b[1] for b in books if b[0] not in set(ids)}
+        got = (ids, with_audio & without)
         _HEARD.clear()
-        _HEARD[key] = (ids, with_audio & without)
-    return _HEARD[key]
+        _HEARD[key] = got
+    return got
 
 
 def heard_where(conn, column='audio.source_id'):
     return f'{column} IN (SELECT value FROM json_each(?))', [json.dumps(heard_now(conn)[0])]
+
+
+def timed_where(rowid='audio.rowid'):
+    return f'{rowid} NOT IN (SELECT rowid FROM audio_lines WHERE own = ?)', [TEXT_ONLY]
 
 
 @functools.lru_cache(maxsize=2)
@@ -254,11 +263,16 @@ def decorate(rows, conn):
         row['chapter'] = chapter
         row['chapter_no'] = fact[3]
         row['time'] = stamp(start_ms)
-        if own:
+        if own == 1:
             row['own_words'] = True
+            if row.get('line') == FREE_TALK:
+                row['free_talk'] = True
+        elif own == END_MATTER:
+            row['own_words'] = row['end_matter'] = True
         if chapter and row.get('title') and not row['title'].endswith('｜' + chapter):
             row['title'] = f"{row['title']}｜{chapter}"
-        if source_id in files:
+        # A row with no time of its own has no ▶ (AB-3b b)
+        if source_id in files and own != TEXT_ONLY:
             row['audio'] = [clip(source_id, start_ms, end_ms)]
 
 
@@ -267,6 +281,23 @@ def source_of(conn, file):
     found = conn.execute("SELECT * FROM sources WHERE title || char(92) || volume = ? ORDER BY id LIMIT 1",
                          (file,)).fetchone() if file else None
     return dict(found) if found else None
+
+
+def current_key(conn, key):
+    if not key or source_of(conn, key) is not None:
+        return key
+    from aobana.indexing import audio_names
+    names = audio_names.known()
+    return audio_names.current_key(key, names) if names else key
+
+
+def current_title(conn, title):
+    from aobana.indexing import audio_names
+    names = audio_names.known()
+    now = audio_names.titles(names).get(title) if names and title else None
+    if not now or conn.execute("SELECT 1 FROM sources WHERE title = ? LIMIT 1", (title,)).fetchone():
+        return title
+    return now
 
 
 def voice_books(rows, conn, db_epub):
@@ -333,6 +364,21 @@ def chapters(conn, source_id):
                 "ORDER BY chapter", (source_id,))]
 
 
+def chapter_span(conn, key):
+    key = current_key(conn, key)
+    if not key or source_of(conn, key) is not None:
+        return None
+    book, sep, number = key.rpartition(chr(92))
+    source = source_of(conn, book) if sep and number.isascii() and number.isdigit() else None
+    if source is None:
+        return None
+    row = conn.execute("SELECT first_rowid, lines FROM audio_chapters WHERE source_id = ? AND chapter = ?",
+                       (source['id'], int(number))).fetchone()
+    if not row or row[0] is None or not row[1]:
+        return None
+    return row[0], row[0] + row[1] - 1
+
+
 def book_rows(conn, source_id, rowids=None, chapter=None):
     sql = ("SELECT a.rowid, a.line, t.start_ms, t.end_ms, l.chapter, l.own FROM audio a "
            "JOIN line_times t ON t.rowid = a.rowid JOIN audio_lines l ON l.rowid = a.rowid WHERE ")
@@ -375,25 +421,36 @@ def player_file(conn, file, rowids=None, chapter=None, html=None):
     titles = {c['chapter']: c['title'] for c in chapters(conn, source['id'])}
     lines = []
     rows = book_rows(conn, source['id'], rowids, chapter)
+    # The rows with their own time: a row kept as text alone has none (its time holds other words), so
+    # what plays on and where 「指定」 pauses are read from the timed rows around it
+    timed = [n for n, r in enumerate(rows) if r[5] != TEXT_ONLY]
+    spans = [(rows[n][2], rows[n][3]) for n in timed]
     # A chapter or a book plays on as one track: a row a squeezed cue's words run past says so
-    on = played_on([(r[2], r[3]) for r in rows], fast_cues(source['relpath'])) if path and rowids is None else ()
+    on = {timed[i] for i in played_on(spans, fast_cues(source['relpath']))} if path and rowids is None else ()
     # 「指定」 pauses only in the book's silence: where it stops and resumes after a row, or
     # play_on where nothing between that row and the book's next one is silent; a book without its
     # silence plays every row on, as 「既定」 does
     silences = book_silences(conn, source['id']) if path else None
     lock = pause_lock(source, silences) if path else None
-    gaps = pauses([(r[2], r[3]) for r in rows], silences) if silences is not None and not lock else ()
+    gaps = pauses(spans, silences) if silences is not None and not lock else ()
+    # Each timed row's next timed row and the gap between them, kept where only rows kept as text lie between
+    after = {timed[i]: (timed[i + 1], gaps[i]) for i in range(len(gaps))}
     for n, (rowid, line, start_ms, end_ms, at, own) in enumerate(rows):
         lines.append({'key': f'a{rowid}', 'rowid': rowid, 'text': line, 'html': html(line) if html else None,
                       'speaker': '', 'section': at, 'group': None, 'heading': titles.get(at, ''),
-                      'clip': clip(source['id'], start_ms, end_ms) if path else None})
+                      'clip': clip(source['id'], start_ms, end_ms) if path and own != TEXT_ONLY else None})
+        if own == TEXT_ONLY:
+            continue
         if n in on or lock:
             lines[-1]['play_on'] = True
-        elif n < len(gaps) and rows[n + 1][0] == rowid + 1:
-            if gaps[n] is None:
+        elif n in after and rows[after[n][0]][0] - rowid == after[n][0] - n:
+            gap = after[n][1]
+            if gap is None:
                 lines[-1]['play_on'] = True
             else:
-                lines[-1]['pause'] = [gaps[n][0] / 1000, gaps[n][1] / 1000]
+                lines[-1]['pause'] = [gap[0] / 1000, gap[1] / 1000]
+                # The row the pause leads to: rows kept as text alone may lie between (they play nothing)
+                lines[-1]['pause_to'] = rows[after[n][0]][0]
     from aobana.search.titles import format_audiobook_title
     return {'file': file, 'title': format_audiobook_title(file), 'media': MEDIA, 'lines': lines, 'graph': None,
             'gain_db': gain_db(source.get('loudness')), 'seconds': source['seconds'], 'pause_lock': lock}
@@ -431,7 +488,7 @@ _OWN_TEXT = {}
 def _same_plain(text, media=''):
     from aobana import utils
     text = text if isinstance(text, str) else ''
-    if media == 'custom':
+    if utils._shape(media) == 'custom':
         text = utils.custom_ruby(text)[0]
     elif media in ('subs', 'epub', 'manga'):
         text = utils.ruby_re_for(media).sub(lambda m: m.group(1) or m.group(2) or '', text)
@@ -465,23 +522,30 @@ def _same_candidates(conn, anchor):
     from aobana.indexing import kanji_table
     from aobana.search.engine import _kanji_ready, fts_phrase
     query = kanji_table.query(anchor) if _kanji_ready(conn, 'audio') else None
+    # A row kept as text alone has no clip: never a candidate
+    # Such rows go before the cap, not after: counted in it, a list short of later hits passed for a whole one
     if query:
-        sql = (f"SELECT a.rowid, a.source_id, a.clean_text FROM audio a "
-               f"WHERE a.rowid IN (SELECT rowid FROM {kanji_table.name('audio')}(?) LIMIT ?)")
+        sql = (f"SELECT a.rowid, a.source_id, a.clean_text FROM {kanji_table.name('audio')}(?) k "
+               f"JOIN audio a ON a.rowid = k.rowid JOIN audio_lines l ON l.rowid = a.rowid WHERE l.own != ? LIMIT ?")
+        params = (query, TEXT_ONLY, SAME_MAX_CANDIDATES + 1)
     else:
         words = _same_words(anchor)
         if not words:
             return []
         query = 'base_forms : (' + ' AND '.join(fts_phrase(word) for word in words) + ')'
-        sql = "SELECT rowid, source_id, clean_text FROM audio WHERE audio MATCH ? LIMIT ?"
-    rows = conn.execute(sql, (query, SAME_MAX_CANDIDATES + 1)).fetchall()
+        sql = ("SELECT audio.rowid, audio.source_id, audio.clean_text FROM audio JOIN audio_lines l ON l.rowid = audio.rowid "
+               "WHERE audio MATCH ? AND l.own != ? LIMIT ?")
+        params = (query, TEXT_ONLY, SAME_MAX_CANDIDATES + 1)
+    rows = conn.execute(sql, params).fetchall()
     return None if len(rows) > SAME_MAX_CANDIDATES else rows
 
 
 def _same_near(conn, rowid, source_id):
+    # A row kept as text alone is missing from the run: a run over it would have a hole in its sound
     return {row[0]: same_key(row[2]) for row in conn.execute(
-        "SELECT rowid, source_id, clean_text FROM audio WHERE rowid BETWEEN ? AND ?",
-        (rowid - SAME_MAX_ROWS + 1, rowid + SAME_MAX_ROWS - 1)) if row[1] == source_id}
+        "SELECT a.rowid, a.source_id, a.clean_text FROM audio a JOIN audio_lines l ON l.rowid = a.rowid "
+        "WHERE a.rowid BETWEEN ? AND ? AND l.own != ?",
+        (rowid - SAME_MAX_ROWS + 1, rowid + SAME_MAX_ROWS - 1, TEXT_ONLY)) if row[1] == source_id}
 
 
 def _same_extend(near, rowid, at, size, key):
@@ -539,12 +603,16 @@ def own_books(conn, work):
     if len(wanted) < SAME_MIN_TITLE:
         return []
     heard_ids = set(heard_now(conn)[0])
-    out = []
-    for source_id, title in conn.execute("SELECT id, title FROM sources ORDER BY id"):
+    found = []
+    for source_id, title, volume in conn.execute("SELECT id, title, volume FROM sources ORDER BY id"):
         key = same_key(title)
         if source_id in heard_ids and len(key) >= SAME_MIN_TITLE and (wanted in key or key in wanted):
-            out.append(source_id)
-    return out
+            whole = same_key(f"{title}{volume or ''}")
+            found.append((source_id, title, bool(volume) and key != whole and whole in wanted))
+    # Of a title's parts (`雨の図書館` 上 and 下), the ones the work's name names (`雨の図書館 上`) when
+    # it names any: the other part's audio is another book's
+    named = {title for _, title, part in found if part}
+    return [source_id for source_id, title, part in found if part or title not in named]
 
 
 def own_text(conn, source_id):
@@ -556,9 +624,14 @@ def own_text(conn, source_id):
     keys, starts, rowids, size = [], [], [], 0
     first, last = book_span(conn, source_id)
     if first is not None:
-        for rowid, owner, line in conn.execute(
-                "SELECT rowid, source_id, clean_text FROM audio WHERE rowid BETWEEN ? AND ? ORDER BY rowid",
-                (first, last)):
+        for rowid, owner, line, own in conn.execute(
+                "SELECT a.rowid, a.source_id, a.clean_text, l.own FROM audio a JOIN audio_lines l ON l.rowid = a.rowid "
+                "WHERE a.rowid BETWEEN ? AND ? ORDER BY a.rowid", (first, last)):
+            # A row kept as text alone: a mark no key holds, so a quote is never found over it
+            if own == TEXT_ONLY:
+                keys.append(chr(0))
+                size += 1
+                continue
             key = same_key(line) if owner == source_id else ''
             if key:
                 keys.append(key)

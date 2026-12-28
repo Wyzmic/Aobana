@@ -1,3 +1,4 @@
+import glob
 import os
 import re
 import struct
@@ -15,6 +16,9 @@ _NON_JP_REGION_RE = re.compile(r"(?:^|[\s_-])(?:HK|KR|SC|TC|GB|Big5)$")
 _PS_NAME_RE = re.compile(r"[!#$&*+,.0-9:=?@A-Z^_`a-z|~-]{1,63}")
 
 
+_MAC_ASSETS = "/System/Library/AssetsV2/com_apple_MobileAsset_Font*"
+
+
 def _font_dirs():
     home = os.path.expanduser("~")
     if sys.platform == "win32":
@@ -22,7 +26,9 @@ def _font_dirs():
         local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
         return [os.path.join(win, "Fonts"), os.path.join(local, "Microsoft", "Windows", "Fonts")]
     if sys.platform == "darwin":
-        return ["/System/Library/Fonts", "/Library/Fonts", os.path.join(home, "Library", "Fonts")]
+        # Many Japanese fonts (游明朝体, クレー, 筑紫A丸ゴシック) are downloads macOS keeps apart from the others
+        return ["/System/Library/Fonts", "/Library/Fonts", os.path.join(home, "Library", "Fonts"),
+                *sorted(glob.glob(_MAC_ASSETS))]
     data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
     prefix = os.environ.get("PREFIX", "")
     dirs = ["/usr/share/fonts", "/usr/local/share/fonts", os.path.join(home, ".fonts"), os.path.join(data, "fonts"),

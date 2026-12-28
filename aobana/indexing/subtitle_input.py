@@ -3,6 +3,8 @@ import math
 import re
 
 TIMECODE_RE = re.compile(r'\d{2,}(?::\d{2}){2,3}[,.][^\s]+\s*-->\s*\d{2,}(?::\d{2}){2,3}[,.][^\s]+')
+# What makes a file an .srt: an hour of any width, as players read it (0:00:09,000)
+SRT_SNIFF_RE = re.compile(r'(?<![-\d])\d+(?::\d{2}){2,3}[,.][^\s]+\s*-->\s*\d+(?::\d{2}){2,3}[,.][^\s]+')
 ASS_HEADER = re.compile(r'^\s*\[(?:script info|events|v4\+? styles)\]\s*$', re.I | re.M)
 HTML = re.compile(r'^\s*(?:<!doctype\s+html|<html\b)', re.I)
 NUMERIC_TAG = re.compile(r'\\(fscx|fscy|fsp|fs|frx|fry|frz|p|an)(?![a-z])([^\\})]*)', re.I)
@@ -73,7 +75,7 @@ def salvage(raw):
         if not BINARY.search(line):
             kept.append(line.decode(encoding, errors='replace'))
     text = ''.join(kept)
-    if broken > len(lines) * DAMAGED_LINES_MAX or len(KANA.findall(text)) < len(text) * KANA_MIN:
+    if not text.strip() or broken > len(lines) * DAMAGED_LINES_MAX or len(KANA.findall(text)) < len(text) * KANA_MIN:
         return None
     return text, encoding + '-damaged', broken
 
@@ -88,12 +90,23 @@ def decode_bytes(raw):
         try:
             return raw.decode('iso2022_jp'), 'iso2022_jp'
         except UnicodeDecodeError:
-            pass
+            # 7-bit JIS with a damaged pair: UTF-8 would read it as ASCII and the file as empty
+            if max(raw) < 0x80:
+                raise SubtitleInputError('unreadable', 'Cannot decode as UTF-8, CP932, EUC-JP or ISO-2022-JP')
     for encoding in ('utf-8-sig', 'cp932', 'euc_jp'):
         try:
-            return raw.decode(encoding), encoding
+            text = raw.decode(encoding)
         except UnicodeDecodeError:
-            pass
+            continue
+        if encoding == 'cp932':
+            # EUC-JP kana and kanji often decode as CP932 half-width katakana: the reading with more kana wins
+            try:
+                other = raw.decode('euc_jp')
+            except UnicodeDecodeError:
+                other = None
+            if other is not None and len(KANA.findall(other)) > len(KANA.findall(text)):
+                return other, 'euc_jp'
+        return text, encoding
     kept = salvage(raw)
     if kept is None:
         raise SubtitleInputError('unreadable', 'Cannot decode as UTF-8, CP932, EUC-JP or ISO-2022-JP')
@@ -107,12 +120,15 @@ def read(path):
     warnings = set()
     if encoding.endswith('-damaged'):
         broken = sum('\ufffd' in line for line in text.splitlines())
-        warnings.add(f'Broken bytes on {broken} lines, shown as \ufffd')
+        # The lines salvage left out for a control byte are counted too
+        binary = sum(1 for line in re.findall(rb'[^\n]*\n|[^\n]+$', raw.removeprefix(b'\xef\xbb\xbf')) if BINARY.search(line))
+        warnings.add(f'Broken bytes on {broken} lines, shown as \ufffd'
+                     + (f'; {binary} lines of binary data (a picture) left out' if binary else ''))
     if HTML.search(text):
         raise SubtitleInputError('html_error', 'HTML document instead of subtitles')
     if ASS_HEADER.search(text):
         actual = 'ass'
-    elif TIMECODE_RE.search(text):
+    elif SRT_SNIFF_RE.search(text):
         actual = 'srt'
     elif not text.strip():
         actual = 'empty'
@@ -121,5 +137,5 @@ def read(path):
     if actual == 'ass':
         text = sanitize_ass(text, warnings)
     return {'text': text, 'format': actual, 'encoding': encoding,
-            'dot_timecodes': actual == 'srt' and bool(re.search(r'\d{2,}(?::\d{2}){2,3}\.\d+\s*-->', text)),
+            'dot_timecodes': actual == 'srt' and bool(re.search(r'(?<![-\d])\d+(?::\d{2}){2,3}\.\d+\s*-->', text)),
             'warnings': sorted(warnings), 'sha': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw)}

@@ -74,7 +74,9 @@ proot-distro login "$DISTRO" -- pip3 install --break-system-packages --no-cache-
 
 say "Home-screen shortcut (Termux:Widget)"
 mkdir -p "$HOME/.shortcuts"
-sed "s|^AOBANA_DIR=.*|AOBANA_DIR=\"\${AOBANA_DIR:-$AOBANA_DIR}\"|" \
+# As it is written between double quotes in the shortcut, then as sed's new text (& is "what was found")
+dir_line="$(printf '%s' "$AOBANA_DIR" | sed -e 's/[\\"$`}]/\\&/g' -e 's/[\\&|]/\\&/g')"
+sed "s|^AOBANA_DIR=.*|AOBANA_DIR=\"\${AOBANA_DIR:-$dir_line}\"|" \
     "$SRC/termux/aobana-shortcut.sh" > "$HOME/.shortcuts/.Aobana.new"
 chmod +x "$HOME/.shortcuts/.Aobana.new"
 mv -f "$HOME/.shortcuts/.Aobana.new" "$HOME/.shortcuts/Aobana"
@@ -89,7 +91,8 @@ Aobana is installed.
      and .md files in content/Custom there and press "Index library" in the Library tab (slow
      on a phone). Audiobooks and Custom are off until you turn them on in Settings, under Media.
   2. Add the Termux:Widget widget to your home screen and tap "Aobana".
-     It opens in Firefox if it is installed (Yomitan works there), else your default browser.
+     It opens in your default browser. For Yomitan, pick Firefox or Edge in Settings, under
+     Advanced, at "Browser to open".
   3. To quit, press the ✕ at the right of Aobana's top bar and "Quit Aobana": the server stops
      and Termux closes. Ctrl-C in Termux, or closing its session, stops the server too.
 

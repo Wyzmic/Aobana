@@ -1,3 +1,4 @@
+import math
 import sqlite3
 import threading
 import time
@@ -22,20 +23,36 @@ def asked_media(args):
     return server.parse_media(value)
 
 
+def title_media(dbs, media, q, asked, abort_flag):
+    from aobana.search import engine
+    from aobana.search.progress import _audio_only_search, _search_targets
+    from aobana.search.result_cache import split_folder_key
+    try:
+        here = engine._folder_list_for(_search_targets(dbs, None, media, None, _audio_only_search(q)), abort_flag)[1]
+        everywhere = engine._folder_list_for(_search_targets(dbs, None, "all"), abort_flag)[1]
+    except Exception:
+        if abort_flag[0]:
+            raise sqlite3.OperationalError("interrupted")
+        return {}
+    names = {name for name, held in everywhere.items() if len(held) > 1}
+    names.update(split_folder_key(f)[1] for f in asked if split_folder_key(f)[0])
+    return {name: [m for m in server.MEDIA_NAMES if m in here[name]] for name in sorted(names) if name in here}
+
+
 @app.route("/api/search", methods=["GET"])
 def api_search():
     client_key = server._client_key()
     accepted_at = time.monotonic()
     server._keep_client(client_key)
-    q = server.fold_compat(server.normalize_query(request.args.get("q", "")))
+    q = server.fold_compat(server.normalize_query(request.args.get("q", ""), request.args.get("exact") == "on"))
     sort = server.parse_sort(request.args.get("sort", "recommended"))
     folders = tuple(sorted(f for f in request.args.getlist("folder") if f))
     folder = folders[0] if len(folders) == 1 else (folders or None)
     pins = tuple(f for f in request.args.getlist("pin") if f)
     exact = request.args.get("exact") == "on"
     ruby_only = request.args.get("ruby_only") == "on"
-    limit = request.args.get("limit", 500, type=int)
-    offset = request.args.get("offset", 0, type=int)
+    limit = max(0, request.args.get("limit", 500, type=int))
+    offset = max(0, request.args.get("offset", 0, type=int))
     file_param = request.args.get("file", "")
     media = asked_media(request.args)
     seed = request.args.get("seed", type=int)
@@ -46,6 +63,13 @@ def api_search():
     db_subs, db_epub = server.get_db()
     db_manga = server.get_manga_db()
     dbs = server._media_connections(db_subs, db_epub)
+    away = paths.db_dir_missing()
+    if away:
+        # The databases' folder is not there (its drive): said as such, never as "nothing found"
+        return jsonify({
+            "results": [], "folder_counts": {}, "global_total": 0, "all_folders": [],
+            "has_more": False, "db_dir_missing": away
+        })
     if server._media_unavailable(media, dbs):
         return jsonify({
             "results": [], "folder_counts": {}, "global_total": 0, "all_folders": [],
@@ -67,11 +91,26 @@ def api_search():
             dbs, q, sort=sort, folder=folder, exact=exact,
             abort_flag=abort_flag, limit=limit, offset=offset, file=file_param,
             db_epub=db_epub, media=media, seed=seed, db_manga=db_manga, info=info,
-            search_workers=paths.search_workers(), search_delay=paths.search_worker_delay(server.is_reading_search(q)),
+            search_workers=paths.search_workers(), search_delay=paths.search_worker_delay(server.is_reading_search(q, exact)),
             search_started=accepted_at, pins=pins, ruby_only=ruby_only, learn=learn
         )
         if abort_flag[0]:
             return jsonify({"aborted": True}), 499
+        shared = {} if request.args.get("client", "").startswith("reibun-") else \
+            title_media(dbs, media, q, (*folders, *pins), abort_flag)
+        # An empty level of a search that finds no line at all: the page says there is none and
+        # tries no other level (a misspelt reading went i+1, i+2, i+3, each empty)
+        level = info.get("learn")
+        if level and not results and not offset and level["mode"] not in ("off", "first"):
+            any_line = server.get_search_results(
+                dbs, q, sort=sort, folder=folder, exact=exact, abort_flag=abort_flag, limit=1, offset=0,
+                file=file_param, db_epub=db_epub, media=media, seed=seed, db_manga=db_manga, info={},
+                search_workers=paths.search_workers(), search_delay=paths.search_worker_delay(server.is_reading_search(q, exact)),
+                search_started=accepted_at, pins=pins, ruby_only=ruby_only, learn=""
+            )[0]
+            if abort_flag[0]:
+                return jsonify({"aborted": True}), 499
+            level["no_lines"] = not any_line
     except sqlite3.OperationalError as e:
         if abort_flag[0] or "interrupted" in str(e):
             return jsonify({"aborted": True}), 499
@@ -105,9 +144,14 @@ def api_search():
         "has_more": has_more,
         "scoped": bool(info.get("scoped")),
         "outside_media": info.get("outside_media", []),
-        "reading_words": [term.word for term in server.parse_reading_terms(q)[1]] if q else [],
-        "reading_dropped": server.reading_fallback_words(q) if q else [],
+        "title_media": shared,
+        "reading_words": [term.word for term in server.parse_reading_terms(q, exact)[1]] if q else [],
+        "reading_dropped": server.reading_fallback_words(q, exact) if q else [],
+        "reading_star_inside": server.reading_star_inside(q) if q and not exact else [],
+        "reading_star_reading": server.reading_star_reading(q) if q and not exact else [],
+        "reading_star_alone": server.reading_star_alone(q) if q and not exact else [],
         "learn": info.get("learn"),
+        "list": info.get("list"),
     })
 
 @app.route("/api/search/counts", methods=["GET"])
@@ -116,13 +160,14 @@ def api_search_counts():
     client_key = server._client_key()
     accepted_at = time.monotonic()
     server._keep_client(client_key)
-    q = server.fold_compat(server.normalize_query(request.args.get("q", "")))
+    q = server.fold_compat(server.normalize_query(request.args.get("q", ""), request.args.get("exact") == "on"))
     sort = server.parse_sort(request.args.get("sort", "recommended"))
     seed = request.args.get("seed", type=int)
     media = asked_media(request.args)
     exact = request.args.get("exact") == "on"
     ruby_only = request.args.get("ruby_only") == "on"
-    if request.args.get("learn") == "only":
+    from aobana.search import iplusone
+    if request.args.get("learn") in iplusone.LEVELS:
         return jsonify({"fallback": True})
     db_subs, db_epub = server.get_db()
     db_manga = server.get_manga_db()
@@ -140,6 +185,7 @@ def api_search_counts():
             db_manga=db_manga, abort_flag=abort_flag,
             search_workers=paths.search_workers(), search_delay=paths.search_worker_delay(),
             search_started=accepted_at, sort=sort)
+        shared = title_media(dbs, media, q, request.args.getlist("pin"), abort_flag)
         if abort_flag[0]:
             return jsonify({"aborted": True}), 499
     except sqlite3.OperationalError as e:
@@ -156,7 +202,7 @@ def api_search_counts():
     if got is None:
         return jsonify({"fallback": True})
     counts, order, total = got
-    return jsonify({"folder_counts": counts, "all_folders": order, "global_total": total})
+    return jsonify({"folder_counts": counts, "all_folders": order, "global_total": total, "title_media": shared})
 
 
 @app.route("/api/search/progress", methods=["GET"])
@@ -166,7 +212,7 @@ def api_search_progress():
     server._keep_client(client_key)
     db_subs, db_epub = server.get_db()
     db_manga = server.get_manga_db()
-    q = server.fold_compat(server.normalize_query(request.args.get("q", "")))
+    q = server.fold_compat(server.normalize_query(request.args.get("q", ""), request.args.get("exact") == "on"))
     sort = server.parse_sort(request.args.get("sort", "recommended"))
     seed = request.args.get("seed", type=int)
     media = asked_media(request.args)
@@ -209,9 +255,11 @@ def api_search_cancel():
     client_key = server._client_key()
     body = request.get_json(silent=True) or {}
     try:
-        grace = min(max(float(body.get("grace", 0)), 0), CANCEL_GRACE_MAX)
+        grace = float(body.get("grace", 0))
     except (TypeError, ValueError):
         grace = 0
+    # NaN passes min and max unchanged and no timer can wait it: it cancels at once
+    grace = 0 if math.isnan(grace) else min(max(grace, 0), CANCEL_GRACE_MAX)
     if not grace:
         server._cancel_client(client_key)
         return jsonify({"ok": True})

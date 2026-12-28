@@ -22,17 +22,17 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import build
-from build import (BUILD, DIST, RELEASE, ROOT, VENDOR, VERSION, check_packages,
+from build import (APP, BUILD, DIST, RELEASE, ROOT, VENDOR, VERSION, check_packages,
                    check_published, check_whitelist, copy_checked, program_pairs, rmtree, run,
                    sha256, smoke, step)
 
 UNIX = os.path.join(RELEASE, "unix")
-PBS = "https://github.com/astral-sh/python-build-standalone/releases/download/20261003/"
+PBS = "https://github.com/astral-sh/python-build-standalone/releases/download/20261208/"
 PYTHONS = {
-    "mac": ("cpython-3.14.8+20261003-aarch64-apple-darwin-install_only.tar.gz",
-            "d15291f940cfecd2e54010d5e37d2e03aa192f076a65d26ab741372fff2dabfe"),
-    "linux": ("cpython-3.14.8+20261003-x86_64-unknown-linux-gnu-install_only.tar.gz",
-              "371b6c281bbb09b29279e9e3a2996bab4ae2ea03cca52bf869f8bd89286b0ae8"),
+    "mac": ("cpython-3.14.11+20261208-aarch64-apple-darwin-install_only.tar.gz",
+            "0833946de9b63740c246914fefeb32c2b9a1e990fee1d14ebb32bc2434b6d45c"),
+    "linux": ("cpython-3.14.11+20261208-x86_64-unknown-linux-gnu-install_only.tar.gz",
+              "042d35ca441d37afc253fd45f4fd73304b76f37f7d94029d6d40811ba0fee144"),
 }
 APPIMAGETOOL = ("https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage",
                 "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0")
@@ -98,7 +98,7 @@ def image(platform, dest):
     exe = os.path.join(py, "bin", "python3")
     wheels = os.path.join(VENDOR, f"wheels-{platform}")
     rmtree(wheels)
-    req = os.path.join(ROOT, "requirements.txt")
+    req = os.path.join(APP, "requirements.txt")
     run([exe, "-m", "pip", "download", "--disable-pip-version-check", "--only-binary=:all:",
          "-d", wheels, "-r", req, "-c", constraints()])
     run([exe, "-m", "pip", "install", "--disable-pip-version-check", "--no-index", "--find-links",
@@ -140,12 +140,17 @@ def mac():
     os.makedirs(os.path.join(contents, "MacOS"))
     with open(os.path.join(contents, "Info.plist"), "w", encoding="utf-8") as fh:
         fh.write(unix_file("Info.plist").replace("@VERSION@", VERSION))
-    executable(os.path.join(contents, "MacOS", "Aobana"), unix_file("aobana-mac.sh"))
-    executable(os.path.join(res, "Aobana.command"), unix_file("aobana-command.sh"))
+    window = os.path.join(root, "AobanaWindow.swift")
+    with open(window, "w", encoding="utf-8") as fh:
+        fh.write(unix_file("AobanaWindow.swift"))
+    run(["swiftc", "-O", "-target", "arm64-apple-macos11.0", "-o", os.path.join(contents, "MacOS", "Aobana"), window])
     shutil.copy2(os.path.join(UNIX, "aobana.icns"), os.path.join(res, "aobana.icns"))
     run(["codesign", "--force", "--deep", "--sign", "-", app])
     run(["codesign", "--verify", "--deep", "--strict", app])
     os.symlink("/Applications", os.path.join(root, "dmg", "Applications"))
+    # The image opens as a small window with Aobana beside Applications: Finder's own layout file, saved once.
+    # No picture behind them: Finder draws one the same in dark mode, and without one the window follows the theme
+    shutil.copy2(os.path.join(UNIX, "dmg", "DS_Store"), os.path.join(root, "dmg", ".DS_Store"))
     os.makedirs(DIST, exist_ok=True)
     out = os.path.join(DIST, f"Aobana-{VERSION}-macos-arm64.dmg")
     if os.path.exists(out):
@@ -163,6 +168,8 @@ def linux():
     image("linux", os.path.join(dest, "app"))
     step("launch files")
     executable(os.path.join(dest, "aobana"), unix_file("aobana-run.sh"))
+    with open(os.path.join(dest, "window.py"), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(unix_file("window.py"))
     executable(os.path.join(dest, "install.sh"), unix_file("install.sh"))
     executable(os.path.join(dest, "uninstall.sh"), unix_file("uninstall.sh"))
     shutil.copy2(os.path.join(UNIX, "aobana.png"), os.path.join(dest, "aobana.png"))

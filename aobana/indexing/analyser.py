@@ -1,9 +1,9 @@
 import array
+import gc
 import hashlib
 import json
 import os
 import re
-import shutil
 import sqlite3
 import sys
 import time
@@ -15,18 +15,27 @@ from pathlib import Path
 from contextlib import closing
 
 from aobana import paths
-from aobana.utils import norm_relpath, sub_relpath, parallel_map, line_kind, filtered_rows, stop_requested
-from aobana.utils import start_output, emit, name_key, MEDIA_EXTS, fold_compat, read_only_uri
+from aobana.utils import fast_relpath, norm_relpath, sub_relpath, parallel_map, line_kind, filtered_rows, stop_requested
+from aobana.utils import start_output, emit, name_key, MEDIA_EXTS, fold_compat
 
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 
 SUB_EXTS = MEDIA_EXTS["subs"]
-VERSION = 15
-SHAPE_ONLY_FROM = 14
-BOOK_VERSION = 13
+VERSION = 18
+LINES_KEPT_FROM = 17
+SHAPE_ONLY_FROM = 16
+BOOK_VERSION = 14
 CUSTOM_VERSION = 2
 CUSTOM_WALL_CHARS = 1200
+# The readers whose code decides a media's measures, under aobana/: a change to their code,
+# comments and docstrings aside, measures that media's every file again, as a VERSION raise does
+READER_MODULES = {
+    'subs': ('indexing/indexer.py', 'indexing/subtitle_input.py', 'indexing/subtitle_ruby.py', 'indexing/ass_ruby.py',
+             'indexing/speaker_marks.py', 'indexing/audiobook_input.py', 'indexing/duplicate_rules.py', 'utils.py'),
+    'epub': ('indexing/epub_indexer.py', 'indexing/repair.py', 'utils.py'),
+    'custom': ('indexing/subtitle_input.py', 'indexing/custom_markdown.py', 'custom_source.py', 'utils.py'),
+}
 
 
 class _CheckStopped(Exception):
@@ -94,6 +103,8 @@ EPUB_JAPANESE_REVIEW_SHARE = 0.3
 
 
 MOJIBAKE_LINES = 10
+# The encodings Convert to UTF-8 rewrites (encoding_repair.convert)
+CONVERTIBLE = ('cp932', 'utf-16')
 GARBLED_MIN_LINES = 20
 GARBLED_SHARE = 0.05
 _HIGH_BYTES = re.compile(r"[\x80-\xff]")
@@ -341,6 +352,36 @@ def custom_share(a, b):
                _containment(ka, kb, a['distinct'], b['distinct'], of='larger'))
 
 
+def _code_tokens(source):
+    import io
+    import tokenize
+    skip = {tokenize.COMMENT, tokenize.NL, tokenize.ENCODING}
+    out, line = [], []
+    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+        if tok.type in skip:
+            continue
+        line.append(tok)
+        if tok.type in (tokenize.NEWLINE, tokenize.ENDMARKER):
+            kinds = {t.type for t in line} - {tokenize.NEWLINE, tokenize.ENDMARKER, tokenize.INDENT, tokenize.DEDENT}
+            if kinds == {tokenize.STRING}:
+                line = [t for t in line if t.type != tokenize.STRING]
+            out += [t.string if t.type not in (tokenize.INDENT, tokenize.DEDENT) else tokenize.tok_name[t.type] for t in line]
+            line = []
+    return out
+
+
+def reader_key(media, base=None):
+    base = Path(base) if base else Path(__file__).resolve().parents[1]
+    digest = hashlib.sha256(media.encode())
+    for rel in READER_MODULES.get(media, ()):
+        digest.update(b'\0' + rel.encode() + b'\0')
+        try:
+            digest.update('\x1f'.join(_code_tokens((base / rel).read_text(encoding='utf-8'))).encode('utf-8', 'surrogatepass'))
+        except (OSError, UnicodeDecodeError, SyntaxError, ValueError) as error:
+            digest.update(type(error).__name__.encode())
+    return digest.hexdigest()
+
+
 def _open_cache(path):
     conn = sqlite3.connect(path)
     conn.execute("""CREATE TABLE IF NOT EXISTS files (
@@ -354,41 +395,49 @@ def _open_cache(path):
     return conn
 
 
-def _walk(root, media, progress=None, duplicates=None):
+def _listed(dirpath, files):
+    try:
+        os.stat(os.path.join(dirpath, files[0]))
+        with os.scandir(dirpath) as entries:
+            return {e.name for e in entries if not e.is_symlink()}
+    except (OSError, IndexError):
+        return set()
+
+
+def _walk(root, media, progress=None, duplicates=None, roots_out=None, errors=None, known=()):
     out = []
     if not root:
         return out
     from aobana.utils import media_walk_roots
-    for source_root, dirpath, files, _ in media_walk_roots(root, media, duplicates):
+    for source_root, dirpath, files, _ in media_walk_roots(root, media, duplicates, errors=errors):
         if progress: progress.tick(len(out))
+        there = _listed(dirpath, files) if known else ()
         for f in files:
             if progress: progress.check()
             p = os.path.join(dirpath, f)
-            try:
-                st = os.stat(p)
-            except OSError:
-                continue
             name = sub_relpath(p, source_root) if media == "subs" else norm_relpath(p, source_root)
-            out.append((os.path.relpath(p, source_root), name, p, st.st_size, st.st_mtime_ns))
+            size = mtime = None
+            if f not in there or name_key(name) not in known:
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                size, mtime = st.st_size, st.st_mtime_ns
+            out.append((fast_relpath(p, source_root), name, p, size, mtime))
+            if roots_out is not None:
+                roots_out[name] = source_root
     return out
 
 
 def _shape_only(conn, files, progress=None):
     stat = {name: (size, mtime) for _, name, _, size, mtime in files}
     where = {name: path for _, name, path, _, _ in files}
-    old, unread = {}, []
-    for name, size, mtime, error, details in conn.execute(
-            "SELECT relpath, size, mtime, error, details FROM files WHERE media = 'subs' AND version = ?",
+    old = {}
+    for name, size, mtime, error, n, details in conn.execute(
+            "SELECT relpath, size, mtime, error, n, details FROM files WHERE media = 'subs' AND version = ?",
             (SHAPE_ONLY_FROM,)):
-        if stat.get(name) != (size, mtime):
-            continue
-        if error:
-            unread.append(name)
-        else:
+        if stat.get(name) == (size, mtime) and not error and n:
             old[name] = details
-    conn.executemany("UPDATE files SET version = ? WHERE media = 'subs' AND relpath = ? AND version = ?",
-                     [(VERSION, name, SHAPE_ONLY_FROM) for name in unread])
-    conn.commit()
     if not old:
         return
     if progress:
@@ -421,6 +470,14 @@ def _measure(conn, media, root, files, workers, skip=(), progress=None):
         conn.execute('DELETE FROM files WHERE media = ?', (media,))
     if not previous or previous[0] != identity:
         conn.execute('INSERT OR REPLACE INTO root_inputs VALUES (?, ?)', (media, identity))
+    # Rows its readers' code no longer gives are measured again, a Check stopped halfway goes on from there
+    conn.execute('CREATE TABLE IF NOT EXISTS reader_inputs (media TEXT PRIMARY KEY, code TEXT)')
+    code = reader_key(media)
+    kept = conn.execute('SELECT code FROM reader_inputs WHERE media = ?', (media,)).fetchone()
+    if not kept or kept[0] != code:
+        conn.execute('UPDATE files SET version = -1 WHERE media = ?', (media,))
+        conn.execute('INSERT OR REPLACE INTO reader_inputs VALUES (?, ?)', (media, code))
+        conn.commit()
     if media == "epub":
         conn.execute(
             "UPDATE files SET version = ? WHERE media = 'epub' AND version IN (2, 3, 4, 5) "
@@ -429,6 +486,10 @@ def _measure(conn, media, root, files, workers, skip=(), progress=None):
         conn.execute("UPDATE files SET version = 10 WHERE media = 'epub' AND version = 9 AND n > 0")
         conn.commit()
     if media == "subs":
+        # A reader change that reads what read nothing: a row with lines and no error keeps its measure
+        conn.execute("UPDATE files SET version = ? WHERE media = 'subs' AND version = ? AND n > 0 "
+                     "AND (error IS NULL OR error = '')", (VERSION, LINES_KEPT_FROM))
+        conn.commit()
         _shape_only(conn, files, progress)
     cached = {r[0]: r for r in conn.execute(
         "SELECT relpath, size, mtime, version FROM files WHERE media = ?", (media,))}
@@ -500,7 +561,8 @@ def verdict(media, r):
     reason = language(r["n"], r["ja"], r["zh"], r["mix"],
                       None if media == 'subs' or r["utf8"] is None else bool(r["utf8"]), media, r["en"],
                       r.get('details', {}).get('mojibake', 0))
-    if reason == "encoding" and media == "subs" and str(r.get('details', {}).get('encoding', '')).startswith('utf-8'):
+    # Nor for one in an encoding it does not convert (EUC-JP, ISO-2022-JP): such a file is garbled
+    if reason == "encoding" and media == "subs" and r.get('details', {}).get('encoding') not in CONVERTIBLE:
         return "garbled"
     return reason
 
@@ -669,6 +731,20 @@ def cache_path():
 
 
 def run(only=None):
+    from aobana.indexing import run_control
+    cache = cache_path()
+    try:
+        return _run_once(only)
+    except sqlite3.DatabaseError as error:
+        if stop_requested() or not (run_control.is_damaged(cache, error) or not paths.is_database(cache)):
+            raise
+    # Past the error, a connection the failed Check left open closes, so Windows lets the file be renamed
+    gc.collect()
+    run_control.set_aside(cache, damaged=True)
+    return _run_once(only)
+
+
+def _run_once(only=None):
     progress = _CheckProgress(paths.index_workers())
     progress.thread.start()
     try:
@@ -742,7 +818,7 @@ def _run_checked(only,progress):
     started = time.time()
     roots = {media: paths.roots_value(media) for media in ('subs', 'epub', 'custom')}
     workers = paths.index_workers()
-    os.makedirs(os.path.dirname(cache_path()), exist_ok=True)
+    paths.make_dirs(os.path.dirname(cache_path()))
     conn = _open_cache(cache_path())
     progress.cache = conn
     conn.set_progress_handler(progress.sql,10000)
@@ -762,7 +838,13 @@ def _run_checked(only,progress):
             continue
         progress.begin('traversal',stage=media)
         duplicates = []
-        files = _walk(root, media, progress, duplicates)
+        # Each file's folder as the walk found it: asking every path again (three realpath calls
+        # each, with no stop check) took about 2 minutes over 193,744 subtitles
+        file_roots = {}
+        # A folder the walk cannot open is named in the summary: its files are not checked, though
+        # the index keeps their lines
+        unopened = []
+        files = _walk(root, media, progress, duplicates, file_roots, unopened)
         if media == 'custom':
             files = [entry for entry in files if entry[1].lower().endswith(('.txt', '.md'))]
         for duplicate in duplicates:
@@ -770,9 +852,6 @@ def _run_checked(only,progress):
                               title='', author='', details={}, **duplicate))
         disk = {name: rel for rel, name, _, _, _ in files}
         file_paths = {name: path for _, name, path, _, _ in files}
-        file_roots = {name: next(folder for folder in paths.root_list(root)
-                                if paths.inside_root(path, folder))
-                      for _, name, path, _, _ in files}
         by_key = {name_key(n): n for n in disk}
         listed = [dict(r, name=by_key.get(name_key(r["name"]), r["name"])) if r["media"] == media else r
                   for r in listed]
@@ -802,13 +881,17 @@ def _run_checked(only,progress):
             progress.tick(position,current=name)
             r = rows[name]
             reason = verdict(media, r)
+            convertible = media == 'subs' and r.get('details',{}).get('encoding') in CONVERTIBLE
+            read_only = {} if not convertible or os.access(file_paths[name],os.W_OK) else {'read_only':True}
             if reason:
-                add(name, reason, **({"error": r["error"]} if r["error"] else {}))
+                add(name, reason, **({"error": r["error"]} if r["error"] else {}),
+                    **(read_only if reason == 'encoding' else {}))
                 flagged.add(name)
             if r["error"] or r["n"] == 0:
                 continue
-            if media == 'subs' and r.get('details',{}).get('encoding') in ('cp932','utf-16'):
-                add(name,'encoding',**({} if os.access(file_paths[name],os.W_OK) else {'read_only':True}))
+            # Listed once: a file the verdict already gave `encoding` (its garbled lines) is not added again
+            if convertible and reason != 'encoding':
+                add(name,'encoding',**read_only)
             if media == 'subs' and r.get('details', {}).get('audiobook') and name_key(name) not in kept_as_shows:
                 add(name, 'audiobook')
         left = {n: r for n, r in rows.items() if n not in flagged}
@@ -936,7 +1019,8 @@ def _run_checked(only,progress):
                     if len(paths.root_list(root)) > 1:
                         repair_items[-1]['root'] = file_roots[name]
         summary[media] = {"files": len(rows), "filtered": len(skip & set(disk)),
-                          **Counter(i["reason"] for i in items if i["media"] == media)}
+                          **Counter(i["reason"] for i in items if i["media"] == media),
+                          **({"unopened": sorted({str(e.filename) for e in unopened})} if unopened else {})}
     for media in ('manga',):
         if (only and only != media) or not paths.media_enabled(media) or len(paths.media_roots(media)) <= 1:
             continue
@@ -951,382 +1035,42 @@ def _run_checked(only,progress):
     progress.cache = None
     progress.begin('saving')
     from aobana.indexing.duplicate_rules import RULE_VERSION
-    report = {"version": VERSION, "rule_version": RULE_VERSION, "generation": generation, "completed": True, "groups": groups,
+    report = {"version": VERSION, "book_version": BOOK_VERSION, "custom_version": CUSTOM_VERSION, "rule_version": RULE_VERSION, "generation": generation, "completed": True, "groups": groups,
               "repair": {"version": 1, "root": roots["subs"], "items": repair_items}, "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
               "seconds": round(time.time() - started, 1), "only": only,
               "roots": roots, "summary": summary, "items": items, "recheck": recheck}
     tmp = report_path() + ".tmp"
-    os.makedirs(os.path.dirname(tmp), exist_ok=True)
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(report, fh, ensure_ascii=False, indent=1)
-    progress.check()
-    for attempt in range(60):
-        try:
-            os.replace(tmp, report_path())
-            break
-        except PermissionError:
-            if attempt == 59:
-                raise
-            time.sleep(0.5)
+    paths.make_dirs(os.path.dirname(tmp))
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, ensure_ascii=False, indent=1)
+        progress.check()
+        for attempt in range(60):
+            try:
+                os.replace(tmp, report_path())
+                break
+            except PermissionError:
+                if attempt == 59:
+                    raise
+                time.sleep(0.5)
+    except BaseException:
+        paths.discard(tmp)
+        raise
     progress.closed.set()
     progress.thread.join()
     emit("summary", f"ANALYSIS_DONE {json.dumps(summary, ensure_ascii=False)}", summary=summary)
     return report
 
 
-DB_BYTES_PER_CHAR = {"subs": 33.491, "epub": 25.2075, "manga": 28.9054, "custom": 31.5327,
-                     "audio": 26.695}
-# 12 workers; line_lengths and ruby_lexicon scale for fewer workers, others are serial.
-TABLE_COST_WORKERS = 12
-TABLE_COST_PER_ROW = {
-    'subs': {'source_ranges': (0.0538806, 0.000000844402), 'line_lengths': (10.20955, 0.00000218972),
-             'ruby_lexicon': (4.400246, 0.000000447187), 'kanji': (16.23601, 0.00000405135)},
-    'epub': {'chapters': (2.33139, 0.00000151689), 'line_lengths': (8.54414, 0.00000249295),
-             'ruby_lexicon': (22.674577, 0.00000440320), 'kanji': (25.36763, 0.00000751510)},
-    'manga': {'line_lengths': (10.00263, 0.00000383628), 'ruby_lexicon': (0.485455, 0.00000150073),
-              'kanji': (15.99744, 0.00000340153)},
-}
-TABLE_COST_PER_ROW['custom'] = dict(TABLE_COST_PER_ROW['manga'])
-TABLE_COST_PER_ROW['audio'] = {k: v for k, v in TABLE_COST_PER_ROW['subs'].items() if k != 'source_ranges'}
-for _media, _seconds in (('subs', 0.00000500), ('epub', 0.00000763), ('manga', 0.00000108), ('custom', 0.00000380),
-                         ('audio', 0.00000500)):
-    TABLE_COST_PER_ROW[_media]['repeats'] = (0.125, _seconds)
-REPEATS_POOL_PER_ROW = {'subs': 15.0 / 53_622_566, 'epub': 152.4 / 136_963_885}
-
-
-def _repeats_seconds(media, rows, workers):
-    from aobana.indexing.line_repeats import POOL_MIN_ROWS
-    one = TABLE_COST_PER_ROW[media]['repeats'][1]
-    if workers <= 1 or rows < POOL_MIN_ROWS:
-        return rows * one
-    pooled = REPEATS_POOL_PER_ROW.get(media)
-    if pooled is None:
-        return rows * one / workers
-    return rows * pooled * max(1, TABLE_COST_WORKERS / workers)
-PARALLEL_EFFICIENCY = {"subs": 0.9, "epub": 0.89, "manga": 0.89, "custom": 0.89, "audio": 0.8}
-SAMPLE = {"subs": 40, "epub": 40, "manga": 40, "custom": 400, "audio": 12}
-SCAN_SECONDS_PER_HOUR = 2.4
-SCALE_BY_BYTES = {"custom", "audio"}
-WRITE_SECONDS_PER_ROW = {"custom": 0.00031}
-ESTIMATE_MEDIA = {"subs": (lambda: paths.roots_value('subs'), paths.subs_db, "subtitles", "subs"),
-                  "epub": (lambda: paths.roots_value('epub'), paths.epub_db, "epubs", "books"),
-                  "manga": (lambda: paths.roots_value('manga'), paths.manga_db, "manga", "manga"),
-                  "custom": (lambda: paths.roots_value('custom'), paths.custom_db, "custom", "custom"),
-                  "audio": (lambda: paths.roots_value('audio'), paths.audio_db, "audio", "audio")}
-WARN_TOTAL_BYTES = 10 * 1024 ** 3
-
-
-def _sample_job(job):
-    media, path, relpath, *book = job
-    if media == "subs":
-        from aobana.indexing import indexer
-        indexer.get_tokenizer()
-    elif media == "manga":
-        from aobana.indexing import manga_indexer
-        manga_indexer.get_tokenizer()
-    elif media == "custom":
-        from aobana.indexing import custom_indexer
-        custom_indexer.get_tokenizer()
-    elif media == "audio":
-        from aobana.indexing import audiobook_indexer
-        audiobook_indexer.get_tokenizer()
-    else:
-        from aobana.indexing import epub_indexer
-        epub_indexer.get_tokenizer()
-    t = time.perf_counter()
-    try:
-        c, r, *heard = _sample_one(media, path, relpath, *book)
-    except Exception:
-        c, r, heard = 0, 0, ()
-    return c, r, time.perf_counter() - t, heard[0] if heard else 0
-
-
-def _sample_one(media, path, relpath, book=None):
-    if media == "audio":
-        # The indexer's own preparation of one book and its loudness: the voice pass and the
-        # measure read the audio with ffmpeg, the costliest part of a book
-        from aobana.indexing import audiobook_indexer, audiobook_input
-        kind, _, _, payload = audiobook_indexer._prepare(dict(book, state=None))
-        if kind != "rows":
-            return 0, 0, 0
-        facts, _, rows = payload
-        ffmpeg = paths.ffmpeg_path()
-        if facts['audio'] and ffmpeg:
-            spans = [(r[1], r[2]) for r in rows] if facts['audio_fits'] != 0 else None
-            audiobook_input.loudness(book['audio'], facts['seconds'], ffmpeg, spans)
-        scanned = (facts['seconds'] or 0) if facts['audio'] and facts['audio_fits'] != 0 and rows else 0
-        return sum(len(r[4]) for r in rows), len(rows), scanned
-    if media == "subs":
-        from aobana.indexing import indexer
-        rows = indexer.index_rows(indexer.kept_lines(path, relpath), relpath)
-        return sum(len(r[0]) for r in rows), len(rows)
-    if media == "manga":
-        from aobana.indexing import manga_indexer
-        with open(path, encoding="utf-8-sig") as fh:
-            doc = json.load(fh)
-        rows = manga_indexer.volume_rows(manga_indexer.volume_blocks(doc), relpath)
-        return sum(len(r[1][1]) for r in rows), len(rows)
-    if media == "custom":
-        from aobana.indexing import custom_indexer
-        kind, _, _, payload = custom_indexer._prepare((path, relpath, None, paths.custom_trim()))
-        if kind != "rows":
-            return 0, 0
-        rows = payload[3]
-        return sum(len(r[1]) for r in rows), sum(1 for r in rows if r[10])
-    from aobana.indexing import epub_indexer
-    author, title, chapters = epub_indexer.extract_epub_content(path)
-    rows = epub_indexer.book_rows(title, chapters)
-    return sum(len(r[1]) for r in rows), len(rows)
-
-
-def _estimate_cache_path():
-    return paths.companion('estimate.json')
-
-
-def _load_estimate_cache():
-    try:
-        with open(_estimate_cache_path(), encoding="utf-8") as fh:
-            doc = json.load(fh)
-        return doc if isinstance(doc, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def _save_estimate_cache(doc):
-    try:
-        os.makedirs(os.path.dirname(_estimate_cache_path()), exist_ok=True)
-        tmp = _estimate_cache_path() + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(doc, fh)
-        os.replace(tmp, _estimate_cache_path())
-    except OSError:
-        pass
-
-
-def _estimate_key(media, new, workers, reread=()):
-    h = hashlib.sha1(repr((media, workers, DB_BYTES_PER_CHAR[media], PARALLEL_EFFICIENCY[media],
-                           SAMPLE[media])).encode("utf-8"))
-    for tag, files in (("new", new), ("reread", reread)):
-        h.update(tag.encode("ascii"))
-        for p, name, size, mtime in sorted(files):
-            h.update(f"\0{p}\0{name}\0{size}\0{mtime}".encode("utf-8", "surrogatepass"))
-    return h.hexdigest()
-
-
-def _audio_books(known, excluded):
-    from aobana.indexing import audiobook_indexer as books
-    jobs, _ = books.jobs_of(paths.media_roots("audio"), paths.audio_media_roots())
-    rows, by_name = [], {}
-    for job in jobs:
-        if job['key'] in excluded:
-            continue
-        stats = [books.audio_stat(p) for p in job['subtitles']]
-        name = next((r for r in job['relpaths'] if name_key(r) in known), job['relpaths'][0])
-        stamp = repr((stats, job['audio_rel'], books.audio_stat(job['audio']) if job['audio'] else None))
-        rows.append((name, name, job['subtitles'][0], sum(size or 0 for size, _ in stats), stamp))
-        title = job['names'][0] if job.get('names') else books.job_names(job, name)[0]
-        by_name[name_key(name)] = (job, title)
-    return rows, by_name
-
-
-def _sample_files(media, files, workers, rng, books=None):
-    by_ext = defaultdict(list)
-    for f in files:
-        by_ext[os.path.splitext(f[0])[1].lower()].append(f)
-    chars = rows = serial = heard = 0.0
-    sampled = {}
-    for ext, group in sorted(by_ext.items()):
-        sample = rng.sample(group, min(len(group), SAMPLE[media]))
-        s_chars = s_rows = busy = s_heard = 0.0
-        jobs = [(media, p, name) + ((books[name_key(name)][0],) if books else ()) for p, name, _ in sample]
-        for c, r, secs, a in parallel_map(_sample_job, jobs,
-                                          min(workers, len(sample))):
-            busy += secs
-            s_chars += c
-            s_rows += r
-            s_heard += a
-        scale = len(group) / max(1, len(sample))
-        if media in SCALE_BY_BYTES:
-            scale = sum(f[2] for f in group) / max(1, sum(f[2] for f in sample))
-        chars += s_chars * scale
-        rows += s_rows * scale
-        serial += busy * scale
-        heard += s_heard * scale
-        sampled[ext] = len(sample)
-    return chars, rows, serial, sampled, heard
-
-
-def estimate(only=None):
-    import random
-    from aobana.indexing import line_repeats
-    from aobana.search.result_cache import _result_folder
-    workers = paths.index_workers()
-    out = {"workers": workers, "media": {}}
-    cache = _load_estimate_cache()
-    cache_changed = False
-    for media, (root_of, db_of, table, switch) in ESTIMATE_MEDIA.items():
-        root, db = root_of(), db_of()
-        size_now = os.path.getsize(db) if os.path.isfile(db) else 0
-        m = {"db_now": size_now, "new_files": 0, "new_bytes": 0, "db_add": 0, "rows_add": 0, "seconds": 0}
-        out["media"][media] = m
-        folders = paths.root_list(root) + (paths.audio_media_roots() if media == "audio" else [])
-        if (only and media != only) or not root or any(not os.path.isdir(folder) for folder in folders) or not paths.media_enabled(switch):
-            continue
-        indexed = set()
-        stale = set()
-        waiting = {}
-        title_rows, title_of = {}, {}
-        excluded = {name_key(r['name']) for r in filtered_rows(paths.filtered_list()) if r['media'] == media}
-        if os.path.isfile(db):
-            try:
-                with closing(sqlite3.connect(read_only_uri(db), uri=True)) as c:
-                    cols = {r[1] for r in c.execute("PRAGMA table_info(sources)")}
-                    fmt_col = "index_format" if "index_format" in cols else "NULL"
-                    kind_col = "kind" if "kind" in cols else "NULL"
-                    done_col = "trimmed" if "trimmed" in cols else "NULL"
-                    read_col = "ruby" if "ruby" in cols else "NULL"
-                    src_rows = c.execute(
-                        f"SELECT rowid, relpath, {fmt_col}, {kind_col}, {done_col}, {read_col} FROM sources"
-                    ).fetchall()
-                    indexed = {name_key(r[1]) for r in src_rows}
-                    if media == "custom" and c.execute(
-                            "SELECT 1 FROM sqlite_master WHERE name = 'custom_skipped'").fetchone():
-                        indexed |= {name_key(r[0]) for r in c.execute("SELECT relpath FROM custom_skipped")}
-                    from aobana.utils import is_outdated
-                    if "index_format" in cols:
-                        stale = {name_key(r[1]) for r in src_rows if is_outdated(media, r[1], r[2])}
-                    else:
-                        stale = set(indexed)
-                    if media == "custom" and "kind" in cols:
-                        from aobana.utils import ruby_outdated, trim_outdated
-                        trim, on = paths.custom_trim(), paths.custom_ruby()
-                        stale |= {name_key(r[1]) for r in src_rows
-                                  if trim_outdated(r[3], r[4], trim) or ruby_outdated(r[3], r[5], on)}
-                    if media == "audio" and {"audio", "audio_fits", "seconds", "lines"} <= cols:
-                        # The books a run finds the silence of without reading them again
-                        found = c.execute("SELECT 1 FROM sqlite_master WHERE name = 'audio_silences'").fetchone()
-                        waiting = {name_key(r[0]): r[1] or 0 for r in c.execute(
-                            "SELECT relpath, seconds FROM sources WHERE audio IS NOT NULL AND COALESCE(audio_fits, 1) != 0"
-                            " AND lines > 0" + (" AND id NOT IN (SELECT source_id FROM audio_silences)" if found else ""))}
-                    from aobana.utils import missing_tables, held_removals
-                    m['tables'] = missing_tables(c, media)
-                    if m['tables']:
-                        from aobana.utils import count_rows
-                        m['table_rows'] = count_rows(c, table)
-                    if 'repeats' not in m['tables'] and media in line_repeats.TABLES:
-                        titles, _ = line_repeats._titles(c, media)
-                        title_rows = {t: sum(hi - lo + 1 for *_, lo, hi in runs) for t, runs in titles.items()}
-                        of_source = {run[0]: t for t, runs in titles.items() for run in runs}
-                        title_of = {name_key(r[1]): of_source[r[0]] for r in src_rows if r[0] in of_source}
-            except sqlite3.Error:
-                pass
-        books = None
-        if media == "audio":
-            inventory, books = _audio_books(indexed, excluded)
-        else:
-            inventory = list(_walk(root, media))
-        present = {name_key(name) for _, name, _, _, _ in inventory} - excluded
-        from aobana.utils import held_removals
-        removals, _ = held_removals(len(indexed), indexed-present, excluded, False)
-        m['pending_removals'] = len(removals)
-        removal_seconds = None
-        if removals:
-            try:
-                with open(paths.companion(os.path.basename(db) + '.phase-history.json', db),encoding='utf-8') as fh:
-                    measured = json.load(fh).get('removals',{})
-                if measured.get('units',0)>0:
-                    removal_seconds = len(removals)*measured['seconds']/measured['units']
-                    m['removal_seconds'] = round(removal_seconds,1)
-                    m['seconds'] += int(removal_seconds)
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
-        if removals and removal_seconds is None:
-            out['duration_unknown'] = True
-        indexed |= excluded
-        walked = [(p, name, size, mtime) for _, name, p, size, mtime in inventory if name_key(name) not in indexed]
-        new = [(p, name, size) for p, name, size, _ in walked]
-        m["new_files"], m["new_bytes"] = len(new), sum(s for _, _, s in new)
-        stale_walked = [(p, name, size, mtime) for _, name, p, size, mtime in inventory
-                        if name_key(name) in stale and name_key(name) not in excluded]
-        reread = [(p, name, size) for p, name, size, _ in stale_walked]
-        m["reread_files"] = len(reread)
-        m["scan_known"] = sum(seconds for name, seconds in waiting.items() if name in present and name not in stale)
-        if title_rows:
-            names = {name_key(name) for _, name, _ in new + reread} | set(removals)
-            changed = {title_of.get(name) or (books[name][1] if books and name in books else
-                       media not in ('epub', 'audio') and _result_folder(media, name)) for name in names}
-            m['repeats_rows'] = sum(title_rows.get(t, 0) for t in changed if t)
-        if not new and not reread:
-            continue
-        key = _estimate_key(media, walked, workers, stale_walked)
-        kept = cache.get(media)
-        if isinstance(kept, dict) and kept.get("key") == key:
-            m.update({k: kept[k] for k in ("db_add", "rows_add", "seconds", "sampled", "scan_audio") if k in kept})
-            if removal_seconds is not None:
-                m['seconds'] += int(removal_seconds)
-            m["kept"] = True
-            continue
-        rng = random.Random(0)
-        chars, rows, serial, m["sampled"], heard = _sample_files(media, new, workers, rng, books)
-        _, reread_rows, reread_serial, _, reread_heard = _sample_files(media, reread, workers, rng, books)
-        m["scan_audio"] = int(heard + reread_heard)
-        serial += reread_serial
-        m["db_add"] = int(chars * DB_BYTES_PER_CHAR[media])
-        m["rows_add"] = int(rows)
-        m["seconds"] = int(serial / max(1.0, workers * PARALLEL_EFFICIENCY[media])) if workers > 1 else int(serial)
-        m["seconds"] += int((rows + reread_rows) * WRITE_SECONDS_PER_ROW.get(media, 0))
-        cache[media] = {"key": key, **{k: m[k] for k in ("db_add", "rows_add", "seconds", "sampled", "scan_audio")}}
-        if removal_seconds is not None:
-            m['seconds'] += int(removal_seconds)
-        cache_changed = True
-    if cache_changed:
-        _save_estimate_cache(cache)
-    # The audiobooks' silence while the Library's switch is on: the books read now and the ones
-    # found before only by their text
-    from aobana.indexing.audiobook_indexer import SCAN_SHARE
-    scan = paths.silence_scan() and paths.ffmpeg_path()
-    for media, m in out['media'].items():
-        heard = m.pop('scan_known', 0) + m.get('scan_audio', 0)
-        if scan and heard:
-            m['scan_seconds'] = int(heard / 3600 * SCAN_SECONDS_PER_HOUR / max(1, workers // SCAN_SHARE))
-            m['seconds'] += m['scan_seconds']
-        costs = TABLE_COST_PER_ROW.get(media, {})
-        missing = m.get('tables', [])
-        if any(name not in costs for name in missing):
-            out['duration_unknown'] = True
-        rows = m.get('table_rows', 0)
-        m['table_add'] = sum(max(4096, int(rows * costs[name][0] + 4095) // 4096 * 4096)
-                             for name in missing if name in costs and rows)
-        m['table_seconds'] = sum(_repeats_seconds(media, rows, workers) if name == 'repeats' else rows * costs[name][1] *
-            (max(1, TABLE_COST_WORKERS / max(1, workers)) if name in ('line_lengths', 'ruby_lexicon') else 1)
-            for name in missing if name in costs)
-        m['db_add'] += m['table_add']
-        m['seconds'] += m['table_seconds']
-        if 'repeats_rows' in m:
-            m['repeats_rows'] += m['rows_add']
-            m['repeats_seconds'] = _repeats_seconds(media, m['repeats_rows'], workers)
-            m['seconds'] += m['repeats_seconds']
-    total =sum(m["db_now"] + m["db_add"] for m in out["media"].values())
-    out.update(total_bytes=total, warn=total > WARN_TOTAL_BYTES,
-               seconds=sum(m["seconds"] for m in out["media"].values()))
-    for media, (_, db_of, _, _) in ESTIMATE_MEDIA.items():
-        db = db_of()
-        try:
-            folder = os.path.dirname(os.path.abspath(db))
-            while not os.path.isdir(folder) and os.path.dirname(folder) != folder:
-                folder = os.path.dirname(folder)
-            out["media"][media]["disk_free"] = shutil.disk_usage(folder).free
-        except OSError:
-            out["media"][media]["disk_free"] = None
-    return out
-
-
 if __name__ == "__main__":
+    from aobana.indexing.process_tree import stop_without_folder
+    stop_without_folder()
     only = None
     if "--only" in sys.argv:
         only = sys.argv[sys.argv.index("--only") + 1]
     if "--estimate" in sys.argv:
-        print(json.dumps(estimate(only), ensure_ascii=False))
+        from aobana.indexing import estimate
+        print(json.dumps(estimate.estimate(only), ensure_ascii=False))
     else:
         start_output()
         run(only)

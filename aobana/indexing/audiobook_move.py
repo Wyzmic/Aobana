@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import stat
 import threading
 import time
 
@@ -38,15 +39,33 @@ def _fsync_dir(folder):
         os.close(fd)
 
 
-def _write_json(path, doc):
+def _write_json(path, doc, keep_good=False):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f'{path}.{os.getpid()}.tmp'
-    with open(tmp, 'w', encoding='utf-8') as out:
-        json.dump(doc, out, ensure_ascii=False, indent=1)
-        out.flush()
-        os.fsync(out.fileno())
-    paths.replace_file(tmp, path)
+    text = json.dumps(doc, ensure_ascii=False, indent=1)
+    try:
+        with open(tmp, 'w', encoding='utf-8') as out:
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+        paths.replace_file(tmp, path)
+    except BaseException:
+        paths.discard(tmp)
+        raise
     _fsync_dir(os.path.dirname(path))
+    if keep_good:
+        paths.keep_good(path, text)
+
+
+def _torn_tail(path):
+    try:
+        with open(path, 'rb') as fh:
+            if not fh.seek(0, os.SEEK_END):
+                return False
+            fh.seek(-1, os.SEEK_END)
+            return fh.read(1) != b'\n'
+    except FileNotFoundError:
+        return False
 
 
 def _append(entries):
@@ -54,7 +73,10 @@ def _append(entries):
         return
     path = log_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    torn = _torn_tail(path)
     with open(path, 'a', encoding='utf-8') as out:
+        if torn:
+            out.write('\n')
         for entry in entries:
             out.write(json.dumps(entry, ensure_ascii=False) + '\n')
         out.flush()
@@ -93,13 +115,21 @@ def pending():
             'files': len(moves), 'at': max(str(m.get('at') or '') for m in moves)}
 
 
+def _kept_list(doc):
+    return isinstance(doc, dict) and isinstance(doc.get('names'), list)
+
+
 def kept_as_shows():
+    path = kept_path()
     try:
-        with open(kept_path(), encoding='utf-8') as fh:
-            doc = json.load(fh)
-    except (OSError, ValueError):
-        return set()
-    names = doc.get('names') if isinstance(doc, dict) else None
+        text = paths.read_text(path, encoding='utf-8')
+        doc = {} if text is None else json.loads(text)
+        if not isinstance(doc, dict) or (doc and not _kept_list(doc)):
+            raise ValueError('not a kept list')
+    except ValueError:
+        # Taken back (paths.repair_store): read as empty, the next Keep as shows replaced every earlier answer
+        doc = paths.repair_store(path, valid=_kept_list, indent=1)
+    names = doc.get('names')
     return {name_key(n) for n in names if isinstance(n, str)} if isinstance(names, list) else set()
 
 
@@ -108,7 +138,7 @@ def keep_as_shows(names):
         kept = kept_as_shows()
         new = sorted({name_key(n) for n in names if isinstance(n, str) and n} - kept)
         if new:
-            _write_json(kept_path(), {'version': 1, 'names': sorted(kept | set(new))})
+            _write_json(kept_path(), {'version': 1, 'names': sorted(kept | set(new))}, keep_good=True)
         return len(new)
 
 
@@ -152,9 +182,22 @@ def _rename_new(src, dst):
     try:
         os.unlink(src)
     except OSError:
-        os.unlink(dst)
+        _unlink_new(dst, src)
         raise
     return True
+
+
+def _unlink_new(dst, src):
+    try:
+        os.unlink(dst)
+        return
+    except PermissionError:
+        mode = os.stat(dst).st_mode
+    os.chmod(dst, mode | stat.S_IWRITE)
+    try:
+        os.unlink(dst)
+    finally:
+        os.chmod(src, mode)
 
 
 def _drop_empty(folder, root):
@@ -278,17 +321,18 @@ def move(items, subs_roots):
 
 
 def _subtitles_under(folder):
-    out = set()
-    for dirpath, _, names in os.walk(folder):
+    out, errors = set(), []
+    for dirpath, _, names in os.walk(folder, onerror=errors.append):
         out.update(os.path.join(dirpath, n) for n in names
                    if n.lower().endswith(MEDIA_EXTS['subs']) and not n.startswith('._'))
-    return out
+    return None if errors else out
 
 
 def _by_hand(found, audio_real=None):
     out = []
     for (root, folder, target), files in sorted(found.items()):
-        if not audio_real and folder != root and _subtitles_under(folder) <= {src for src, _ in files}:
+        under = None if audio_real or folder == root else _subtitles_under(folder)
+        if under is not None and under <= {src for src, _ in files}:
             out.append({'from': folder, 'to': target})
             continue
         for src, dst in sorted(files):

@@ -24,9 +24,15 @@ def tokens(clean_text):
     return " ".join(sorted(set(_KANJI_RE.findall(clean_text or ""))))
 
 
-def query(word):
-    chars = sorted(set(_KANJI_RE.findall(word or "")))
-    return " AND ".join(f'"{c}"' for c in chars) or None
+def query(word, twins=None):
+    parts = []
+    for c in sorted(set(_KANJI_RE.findall(word or ""))):
+        forms = sorted((twins or {}).get(c) or {c})
+        if len(forms) == 1:
+            parts.append(f'"{c}"')
+        elif all(_KANJI_RE.fullmatch(f) for f in forms):
+            parts.append("(" + " OR ".join(f'"{f}"' for f in forms) + ")")
+    return " AND ".join(parts) or None
 
 
 def _top(conn, t):

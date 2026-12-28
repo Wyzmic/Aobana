@@ -23,7 +23,9 @@ fi
 mkdir -p "$BIN" "$APPS" "$ICONS"
 ln -sf "$DEST/aobana" "$BIN/aobana"
 cp "$DEST/aobana.png" "$ICONS/aobana.png"
-sed "s|@EXEC@|\"$DEST/aobana\"|" "$DEST/aobana.desktop" > "$APPS/aobana.desktop"
+# As it is written between double quotes in a menu entry (a % is two), then as sed's new text (& is "what was found")
+exec_path="$(printf '%s' "$DEST/aobana" | sed -e 's/[\\"$`]/\\&/g' -e 's/\\/\\\\/g' -e 's/%/%%/g' -e 's/[\\&|]/\\&/g')"
+sed "s|@EXEC@|\"$exec_path\"|" "$DEST/aobana.desktop" > "$APPS/aobana.desktop"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APPS" 2>/dev/null || true
 
 cat <<MSG
@@ -31,7 +33,8 @@ cat <<MSG
 Aobana is installed in $DEST.
 
   Start it from your applications menu (Aobana), or run: aobana
-  It opens in a terminal window; closing that window stops Aobana.
+  From the menu it opens in a window of its own; closing that window quits Aobana.
+  Typed in a terminal, it runs right there.
 
 Update: unpack the new version and run its install.sh.
 Uninstall: $DEST/uninstall.sh

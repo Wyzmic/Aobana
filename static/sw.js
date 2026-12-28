@@ -13,6 +13,12 @@ const TEXT = {
   en: ['Aobana is not running', 'When you start Aobana, this page loads by itself.'],
 };
 
+// The page's own script: back here within a minute of reloading itself, Aobana answers and its page still
+// fails to load, so each time it waits twice as long before the next reload, from 1 s up to 30 s (it
+// reloaded as fast as it could, thousands of times); the first reload is at once. The third time back,
+// it is this worker's own loads that fail, not Aobana (a browser that lets a page reach Aobana but not
+// its worker): the worker is taken off and the page loads without it. The next page of Aobana
+// registers it again. No comment inside the page: the published copy rewrites comment lines
 function page() {
   return `<!doctype html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>露草</title>
@@ -33,13 +39,37 @@ document.documentElement.lang = lang;
 document.title = TEXT[lang][0];
 document.querySelector('h1').textContent = TEXT[lang][0];
 document.querySelector('p').textContent = TEXT[lang][1];
-let timer = 0;
+let timer = 0, asking = false;
+let tries = 0, last = 0;
+const readState = () => {
+  try { const v = sessionStorage.getItem('aobana-offline'); if (v) return JSON.parse(v); } catch (e) {}
+  try { return window.name.startsWith('aobana-offline:') ? JSON.parse(window.name.slice(15)) : null; } catch (e) { return null; }
+};
+const writeState = v => {
+  const raw = JSON.stringify(v);
+  try { sessionStorage.setItem('aobana-offline', raw); return; } catch (e) {}
+  try { window.name = 'aobana-offline:' + raw; } catch (e) {}
+};
+const prev = readState();
+if (Array.isArray(prev)) [tries, last] = prev;
+if (!(Date.now() - last < 60000)) tries = 0;
+const notBefore = Date.now() + (tries ? Math.min(30000, 1000 * 2 ** (tries - 1)) : 0);
 function ask() {
+  if (asking || document.visibilityState !== 'visible') return;
   clearTimeout(timer);
-  if (document.visibilityState !== 'visible') return;
+  asking = true;
   fetch('/api/alive?shown=1', { cache: 'no-store' }).then(r => r.ok, () => false).then(ok => {
-    if (ok) location.reload();
-    else timer = setTimeout(ask, 200);
+    asking = false;
+    const wait = notBefore - Date.now();
+    if (!ok) timer = setTimeout(ask, 200);
+    else if (wait > 0) timer = setTimeout(ask, wait);
+    else {
+      writeState([tries + 1, Date.now()]);
+      const off = tries >= 2 && navigator.serviceWorker
+        ? navigator.serviceWorker.getRegistration().then(r => r && r.unregister()).catch(() => {})
+        : Promise.resolve();
+      off.then(() => location.reload());
+    }
   });
 }
 document.addEventListener('visibilitychange', ask);

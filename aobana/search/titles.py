@@ -1,5 +1,8 @@
 
 import re
+import threading
+
+from aobana.media import shape as _shape
 
 
 def to_fullwidth(num_str, pad=1):
@@ -24,7 +27,8 @@ _KANJI_DIGITS = {'一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '�
 
 def parse_int_or_kanji(s):
     s = s.translate(FW_TO_HW_DIGITS)
-    if s.isdigit():
+    # isdecimal: "①" and "²" are digits to isdigit, and int() refuses them
+    if s.isdecimal():
         return int(s)
     total = curr = 0
     for ch in s:
@@ -188,8 +192,20 @@ def _episode_stem(filename):
     return s
 
 
+_CODED_WORK_RE = re.compile(r"^【[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*-[0-9]+[A-Za-z]?】")
+
+
+def _is_coded_work(relpath):
+    return bool(_CODED_WORK_RE.match(re.split(r"[\\/]", relpath)[-1]))
+
+
 def subtitle_group(relpath):
     names = re.split(r"[\\/]", relpath)
+    if _CODED_WORK_RE.match(names[-1]):
+        # Coded works in a subfolder are the parts of one series, grouped under its name, before the rest
+        if len(names) > 2:
+            return {"kind": "series", "label": names[-2], "order": 1000}
+        return {"kind": "other", "label": "", "order": 1003}
     parts = [part.translate(FW_TO_HW_DIGITS) for part in names[1:]]
     clues = "/".join(parts)
     if _OVA_CLUE_RE.search(clues):
@@ -236,9 +252,9 @@ _FILM_FILE_RE = re.compile(r'(?:Movie|Film|劇場版|映画|劇場|\[映\])', re
 
 
 def episode_order(items, grouping=True):
-    if any('話' in x['title'] for x in items):
-        items.sort(key=lambda x: (1 if '話' in x['title'] else (0 if _FILM_FILE_RE.search(x['file']) else 1),
-                                  x['file']))
+    if any('話' in x['title'] and not _is_coded_work(x['file']) for x in items):
+        items.sort(key=lambda x: (1 if '話' in x['title'] or _is_coded_work(x['file'])
+                                  else (0 if _FILM_FILE_RE.search(x['file']) else 1), x['file']))
     if not grouping:
         return
     clues = [subtitle_group(x['file']) for x in items]
@@ -248,6 +264,12 @@ def episode_order(items, grouping=True):
         for x, g in zip(items, clues):
             x['subtitle_group'] = g
         items.sort(key=lambda x: x['subtitle_group']['order'])
+
+
+def _name_number(folder, stem=""):
+    name = re.sub(r"\[[^\]]*\]", "", folder).translate(FW_TO_HW_DIGITS)
+    found = set(re.findall(r"(?<![A-Za-z0-9])(?<![-–—] )0\d{3}(?![A-Za-z0-9])", name))
+    return found.pop() if len(found) == 1 and stem.strip().translate(FW_TO_HW_DIGITS) not in found else None
 
 
 def _format_episode_title_accepted(relpath):
@@ -305,7 +327,7 @@ def _format_episode_title_accepted(relpath):
             counter = m_ep.group(2) or m_ep.group(4) or ""
             rest = title_part[m_ep.end():].strip(" ._")
             ep_hw = ep_num_str.translate(FW_TO_HW_DIGITS)
-            if ep_hw.isdigit():
+            if ep_hw.isdecimal():
                 ep_num = int(ep_hw)
                 if ep_num == e:
                     title_part = rest
@@ -349,7 +371,7 @@ def _format_episode_title_accepted(relpath):
 
             match_spe = SUB_SPE_RE.search(filename)
             match_4d = None if match_spe else SUB_FOUR_DIGIT_EP_RE.search(filename)
-            if match_4d and "0080" in match_4d.group(1) and "Gundam" in filename:
+            if match_4d and match_4d.group(1) == _name_number(folder_name, filename):
                 match_4d = None
 
             valid_ep_match = None
@@ -403,7 +425,7 @@ def _format_episode_title_accepted(relpath):
                     filename, re.IGNORECASE)
                 if match_word_ep:
                     val = match_word_ep.group(1).upper()
-                    e1 = int(val) if val.isdigit() else _ROMAN.get(val, 1)
+                    e1 = int(val) if val.isdecimal() else _ROMAN.get(val, 1)
                     season_ep = s_str + f"{to_fullwidth(e1, 2)}話"
                     title_part = filename[match_word_ep.end():].strip(" ._-")
                     title_part = re.sub(r"^OVA\s+", "", title_part, flags=re.IGNORECASE)
@@ -528,8 +550,9 @@ def _hybrid_inspection(stem, folder):
             break
         if expected.isdigit():
             inspected[actual.start():actual.end()] = " " * (actual.end() - actual.start())
-    if re.search(r"Gundam|ガンダム", stem, re.I):
-        for match in re.finditer(r"(?<![A-Za-z0-9])0080(?![A-Za-z0-9])", stem):
+    number = _name_number(folder, stem)
+    if number:
+        for match in re.finditer(rf"(?<![A-Za-z0-9]){number}(?![A-Za-z0-9])", stem):
             inspected[match.start():match.end()] = " " * 4
     return "".join(inspected)
 
@@ -638,22 +661,32 @@ def _format_episode_title_hybrid(relpath):
 
 
 def format_episode_title(relpath):
+    parts = re.split(r"[\\/]", relpath)
+    if _CODED_WORK_RE.match(parts[-1]):
+        return f"{parts[0]}｜{SUB_EXT_RE.sub('', parts[-1]).strip()}"
     return _format_episode_title_hybrid(relpath)[0]
 
 
 GLOBAL_BOOK_AUTHORS = {}
+_BOOK_AUTHORS_LOCK = threading.Lock()
 
 def load_book_authors(db_epub):
-    global GLOBAL_BOOK_AUTHORS
-    if db_epub is not None and not GLOBAL_BOOK_AUTHORS:
+    if db_epub is None or GLOBAL_BOOK_AUTHORS:
+        return
+    # Read whole, then put in at once: a title made from a half-read list kept no author for good
+    with _BOOK_AUTHORS_LOCK:
+        if GLOBAL_BOOK_AUTHORS:
+            return
+        authors = {}
         try:
             # By place, not r["title"]: the Media warm-up's connections have no row factory, and its
             # titles were cached without their authors
             for title, author in db_epub.execute("SELECT title, author FROM sources"):
                 if title and author:
-                    GLOBAL_BOOK_AUTHORS[title] = author
+                    authors[title] = author
         except Exception:
-            pass
+            return
+        GLOBAL_BOOK_AUTHORS.update(authors)
 
 GLOBAL_BOOK_HEADS = {}
 
@@ -731,7 +764,12 @@ def format_manga_title(file_key):
 
 def format_audiobook_title(file_key):
     title, _, volume = file_key.partition(chr(92))
+    if volume in _AUDIO_PARTS:
+        return f"{title}（{volume}）"
     return f"{title}｜{volume}" if volume else title
+
+
+_AUDIO_PARTS = frozenset(('上', '中', '下', '前編', '中編', '後編'))
 
 
 def format_custom_title(file_key):
@@ -740,12 +778,15 @@ def format_custom_title(file_key):
         from aobana.custom_source import clean_path
         file_key = clean_path(file_key)
     parts = file_key.replace(chr(92), '/').split('/')
-    parts[-1] = PurePosixPath(parts[-1]).stem
+    name = parts[-1]
+    dot = name.rfind('.')
+    # The usual name's stem without a Path: a folder page names 16,000 files
+    parts[-1] = name[:dot] if 0 < dot < len(name) - 1 and name[0] != '.' else PurePosixPath(name).stem
     return '｜'.join(parts)
 
 
 def title_of(media_type, file, db_subs=None, db_epub=None):
-    if media_type == 'custom':
+    if _shape(media_type) == 'custom':
         return format_custom_title(file)
     if media_type == "epub":
         return format_book_title(file, db_epub=db_epub)
@@ -757,7 +798,7 @@ def title_of(media_type, file, db_subs=None, db_epub=None):
 
 
 # A part mark that ends a name, after a space or in brackets: `… 上`, `…（下）`, `… 後編`. 井上 and
-# 硝子戸の中 end in no part mark.
+# 箱の中 end in no part mark.
 _PART_MARK = re.compile(r'(?:[ 　]+[(（［\[〈【]?|[(（［\[〈【])(上|中|下|前編|中編|後編|上巻|中巻|下巻)'
                         r'[)）］\]〉】]?[ 　]*$')
 _PART_RANK = {'上': 1, '前編': 1, '上巻': 1, '中': 2, '中編': 2, '中巻': 2, '下': 3, '後編': 3, '下巻': 3}

@@ -1,12 +1,10 @@
 #!/data/data/com.termux/files/usr/bin/bash
-#   AOBANA_BROWSER=<package>   the browser to open (default Firefox, where Yomitan works);
-#                              when it is not installed, the default browser opens instead
+#   AOBANA_BROWSER=<package>   the browser to open, over the one Settings picks
 source /data/data/com.termux/files/usr/etc/profile
 
 main() {
 AOBANA_DIR="${AOBANA_DIR:-/storage/emulated/0/Aobana}"
 DISTRO="aobana"
-BROWSER_PKG="${AOBANA_BROWSER:-org.mozilla.firefox}"
 INSTALL_URL="https://raw.githubusercontent.com/Wyzmic/Aobana/main/termux/install.sh"
 UPDATE_EXIT_CODE=75
 
@@ -16,6 +14,13 @@ if [ -z "$PORT" ] && [ -f "$CONFIG" ]; then
     PORT=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$CONFIG" | head -n 1)
 fi
 PORT="${PORT:-5000}"
+BROWSER_PKG="$AOBANA_BROWSER"
+if [ -z "$BROWSER_PKG" ] && [ -f "$CONFIG" ]; then
+    case "$(sed -n 's/.*"phone_browser"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' "$CONFIG" | head -n 1)" in
+        firefox) BROWSER_PKG="org.mozilla.firefox" ;;
+        edge) BROWSER_PKG="com.microsoft.emmx" ;;
+    esac
+fi
 URL="http://127.0.0.1:$PORT/"
 APP_ID="aobana"
 
@@ -57,11 +62,16 @@ target() {
     printf '%s%s' "${URL%/}" "$at"
 }
 page_shown() { curl -fsS --max-time 2 "${URL}api/update" 2>/dev/null | grep -Eq '"page_shown": ?true'; }
+view_page() {
+    ! am start -a android.intent.action.VIEW -d "$1" "${@:2}" \
+        --es com.android.browser.application_id "$APP_ID" 2>&1 | grep -qi "error"
+}
 open_page() {
     local to
     to="$(target)"
-    if am start -a android.intent.action.VIEW -d "$to" -p "$BROWSER_PKG" \
-        --es com.android.browser.application_id "$APP_ID" 2>&1 | grep -qi "error"; then
+    if [ -n "$BROWSER_PKG" ] && view_page "$to" -p "$BROWSER_PKG"; then
+        :
+    elif ! view_page "$to"; then
         termux-open-url "$to"
     fi
     for _ in $(seq 1 16); do

@@ -12,36 +12,54 @@ from aobana.utils import filtered_names, name_key
 def state_path():
     return Path(paths.companion('pending-reindex.json'))
 
+def _queue(doc):
+    return isinstance(doc, dict) and doc.get('version') == 1 and isinstance(doc.get('items'), list) and 'root' in doc
+
+
 def load():
     path = state_path()
     try:
-        doc = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(doc, dict) or doc.get('version') != 1 or not isinstance(doc.get('items'), list):
+        text = paths.read_text(str(path), encoding='utf-8')
+        if text is None:
+            raise FileNotFoundError(str(path))
+        doc = json.loads(text)
+        if not _queue(doc):
             raise ValueError('not a version 1 queue')
     except FileNotFoundError:
         return {'version': 1, 'root': paths.roots_value('subs'), 'items': []}
     except ValueError as error:
         from aobana.utils import say
-        try:
-            os.replace(path, path.with_name(path.name + '.bad'))
-        except OSError:
-            pass
+        doc = paths.repair_store(str(path), valid=_queue, indent=None)
+        if _queue(doc):
+            say(f"PENDING_REPAIRED {path.name}: {len(doc['items'])} taken back ({error})")
+            return _named(doc)
         say(f"PENDING_DROPPED {path.name}: unreadable ({error})")
         return {'version': 1, 'root': paths.roots_value('subs'), 'items': []}
+    return _named(doc)
+
+
+def _named(doc):
+    items = [i for i in doc['items'] if isinstance(i, dict) and isinstance(i.get('name'), str)]
+    if len(items) != len(doc['items']):
+        from aobana.utils import say
+        say(f"PENDING_DROPPED {state_path().name}: {len(doc['items']) - len(items)} entries name no file")
+        doc = dict(doc, items=items)
     return doc
 
 def _write(doc):
     path = state_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    paths.make_dirs(path.parent)
     tmp = path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp')
+    text = json.dumps(doc, ensure_ascii=False)
     try:
         with tmp.open('w',encoding='utf-8') as fh:
-            json.dump(doc, fh, ensure_ascii=False)
+            fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp,path)
+        paths.replace_file(str(tmp), str(path))
     finally:
         tmp.unlink(missing_ok=True)
+    paths.keep_good(str(path), text)
 
 def save(doc):
     with WriterLease(paths.subs_db()), WriterLease(state_path()):
@@ -75,6 +93,8 @@ def validated(conn):
             jobs += repair.validate(dict(doc, items=[item]), conn)
         except (ValueError, OSError) as error:
             stale.append((item, str(error)))
+        except (KeyError, TypeError) as error:
+            stale.append((item, f'an incomplete entry ({type(error).__name__}: {error})'))
     if stale:
         from aobana.utils import say
         for item, why in stale:
@@ -86,7 +106,7 @@ def validated(conn):
 
 
 def _identity(item):
-    return (item['name'], item['sha'], item.get('source_id'), item.get('indexed_hash'))
+    return (item.get('name'), item.get('sha'), item.get('source_id'), item.get('indexed_hash'))
 
 
 def _drop(items):
@@ -101,14 +121,12 @@ def _drop(items):
 def committed(doc, names):
     if not names:
         return
-    completed = {(i['name'],i['sha'],i.get('source_id'),i.get('indexed_hash'))
-                 for i in doc['items'] if i['name'] in names}
+    completed = {_identity(i) for i in doc['items'] if i['name'] in names}
     with WriterLease(state_path()):
         current = load()
         if current.get('root') != doc.get('root'):
             return
-        current['items'] = [i for i in current['items'] if
-            (i['name'],i['sha'],i.get('source_id'),i.get('indexed_hash')) not in completed]
+        current['items'] = [i for i in current['items'] if _identity(i) not in completed]
         _write(current)
 
 
@@ -119,7 +137,7 @@ def converted(root, name, before_sha, after_sha):
             return
         changed = False
         for item in doc['items']:
-            if item['name'] == name and item['sha'] == before_sha:
+            if item['name'] == name and item.get('sha') == before_sha:
                 item['sha'] = after_sha
                 changed = True
         if changed:

@@ -177,7 +177,7 @@ def clean_selection(raw):
         clean_rule["ivl"] = ivl
     fields = {}
     for mid, pair in (raw.get("fields") or {}).items():
-        if not isinstance(pair, dict) or not str(mid).isdigit():
+        if not isinstance(pair, dict) or not (str(mid).isascii() and str(mid).isdigit()):
             raise AnkiError("anki_bad_choice")
         word = str(pair.get("expression") or "")
         if word:
@@ -210,8 +210,9 @@ def _fetch(selection):
     entries = []
     for pair in got.get("entries") or []:
         if isinstance(pair, list) and pair:
-            reading = known_words.clean_field(str(pair[1]) if len(pair) > 1 else "")[0]
-            entries.append({"expression": str(pair[0]), "reading": reading})
+            # A reading field with furigana gives its kana, else the field as written
+            written, read = known_words.clean_field(str(pair[1]) if len(pair) > 1 else "")
+            entries.append({"expression": str(pair[0]), "reading": read or written})
     kept = [d for d in selection["decks"] if d["id"] not in missing]
     label = "Anki: " + ", ".join(d["name"] for d in kept)
     envelope = {"schema": known_words.ENVELOPE, "version": known_words.ENVELOPE_VERSION,

@@ -37,7 +37,8 @@ class WriterLease:
     def __enter__(self):
         if any(name != self.path and _lock_active(name) for name in self.aliases):
             raise RuntimeError('Another index writer owns this database.')
-        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        from aobana import paths
+        paths.make_dirs(Path(self.path).parent)
         made = not os.path.exists(self.path)
         self.fh = open(self.path, 'a+b')
         try:
@@ -203,9 +204,15 @@ class Run:
         self.peak_spool = 0
         self.end = threading.Event()
         self.left = None
+        self.index_started = None
+        self.index_seconds = 0.0
+        # What a phase measured beside its count, kept in its history (an audiobook pass: its
+        # subtitles' bytes and its threads, so the next run's time left is this machine's)
+        self.record = {}
         self.thread = None
         self.conn = None
         self.logs = []
+        self.lock = threading.RLock()
 
     def end_heartbeat(self):
         self.end.set()
@@ -214,41 +221,73 @@ class Run:
 
     def publish(self, **kw):
         from aobana.utils import emit
-        phase = kw.pop('phase', self.phase)
-        if phase != self.phase:
-            self.trace()
-            if phase != 'rollback':
-                self.save_history()
-            self.phase_started = time.monotonic()
-            self.left = None
-        self.phase = phase
-        self.done = kw.pop('phase_done', self.done)
-        self.total = kw.pop('phase_total', self.total)
-        if 'left' in kw:
-            left = kw.pop('left')
-            self.left = None if left is None else (left, time.monotonic())
-        left = None if self.left is None else round(max(self.left[0] - (time.monotonic() - self.left[1]), 0.0), 1)
-        emit('heartbeat', '', quiet=True, run_id=self.run_id, phase=self.phase,
-             phase_done=self.done, phase_total=self.total, prepared_done=self.prepared,
-             committed_done=self.committed, elapsed=time.monotonic()-self.started,
-             remaining=left, **{k:v for k,v in kw.items() if k not in ('elapsed', 'remaining')})
+        # One call at a time: the heartbeat's thread stored back the phase it read over a change made meanwhile
+        with self.lock:
+            phase = kw.pop('phase', self.phase)
+            record = kw.pop('record', None)
+            if phase != self.phase:
+                self.trace()
+                if phase != 'rollback':
+                    self.save_history()
+                    if self.phase in ('preparation', 'writing') and phase not in ('preparation', 'writing'):
+                        if self.index_started is not None:
+                            self.index_seconds += time.monotonic() - self.index_started
+                            self.index_started = None
+                if phase in ('preparation', 'writing') and self.index_started is None:
+                    self.index_started = time.monotonic()
+                self.phase_started = time.monotonic()
+                self.left = None
+                self.record = {}
+            if record:
+                self.record = dict(record)
+            self.phase = phase
+            self.done = kw.pop('phase_done', self.done)
+            self.total = kw.pop('phase_total', self.total)
+            if 'left' in kw:
+                left = kw.pop('left')
+                self.left = None if left is None else (left, time.monotonic())
+            left = None if self.left is None else round(max(self.left[0] - (time.monotonic() - self.left[1]), 0.0), 1)
+            emit('heartbeat', '', quiet=True, run_id=self.run_id, phase=self.phase,
+                 phase_done=self.done, phase_total=self.total, prepared_done=self.prepared,
+                 committed_done=self.committed, elapsed=time.monotonic()-self.started,
+                 remaining=left, **{k:v for k,v in kw.items() if k not in ('elapsed', 'remaining')})
 
     def save_history(self):
         if self.phase in ('rollback','traversal','preparation','writing'):
             return
         if self.total and self.done < self.total:
             return
+        entry = dict(seconds=time.monotonic()-self.phase_started, units=self.done, total=self.total, **self.record)
+
+        def change(history):
+            if entry.get('threads') and 'hours' in entry:
+                # Beside the last run, the last at each number of books at once: one new book, heard
+                # alone, does not hide what a whole library took. A run of less audio than the one
+                # kept takes its place only from HISTORY_HOURS on
+                old = as_dict(history.get(self.phase))
+                kept = as_dict(old.get('by_threads')) or ({str(old['threads']): old} if old.get('threads') else {})
+                before = as_dict(kept.get(str(entry['threads'])))
+                other = any(before.get(k) != entry.get(k) for k in ('machine', 'way'))
+                if other or entry['hours'] >= min(before.get('hours') or HISTORY_HOURS, HISTORY_HOURS):
+                    kept[str(entry['threads'])] = dict(entry)
+                entry['by_threads'] = kept
+            history[self.phase] = entry
+        change_history(self.db, change, make_folder=False)
+
+    def save_indexing_history(self):
+        # Wall time across preparation and writing for the estimate's per-file speed on this machine
+        if self.index_started is not None:
+            self.index_seconds += time.monotonic() - self.index_started
+            self.index_started = None
+        if self.indexed <= 0 or self.index_seconds <= 0:
+            return
         from aobana import paths
-        path = Path(paths.companion(Path(self.db).name + '.phase-history.json', self.db))
-        try:
-            history = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
-            history[self.phase] = dict(seconds=time.monotonic()-self.phase_started,
-                                       units=self.done, total=self.total)
-            tmp = Path(str(path)+'.tmp')
-            tmp.write_text(json.dumps(history),encoding='utf-8')
-            os.replace(tmp,path)
-        except (OSError, ValueError, TypeError):
-            pass
+        # A small run is mostly its fixed cost (workers, Sudachi, hashing the unchanged files): kept, one
+        # book's run made the next library's estimate 16 times too long, so the last big run stays
+        if self.indexed < max(20, 4 * paths.index_workers()):
+            return
+        change_history(self.db, lambda history: history.update(indexing=dict(
+            seconds=round(self.index_seconds, 3), units=self.indexed, workers=paths.index_workers())))
 
     def trace(self):
         def size(path):
@@ -269,24 +308,37 @@ class Run:
                    sqlite_sidecar_bytes=journal, **memory())
         if tracemalloc.is_tracing():
             row['python_bytes'], row['python_peak'] = tracemalloc.get_traced_memory()
-        with (self.root / 'metrics.jsonl').open('a', encoding='utf-8') as f:
-            f.write(json.dumps(row)+'\n')
+        # A line that cannot be written (a full disk) is dropped: trace runs in attempt()'s finally,
+        # before the spools go and the connection closes, and in publish() before a Stop's rollback
+        try:
+            with (self.root / 'metrics.jsonl').open('a', encoding='utf-8') as f:
+                f.write(json.dumps(row)+'\n')
+        except OSError:
+            pass
 
     def heartbeat(self):
         last = 0
         while not self.end.wait(.1):
             try:
                 from aobana.utils import stop_requested
-                if self.conn and stop_requested():
-                    self.conn.interrupt()
+                conn = self.conn
+                if conn and stop_requested():
+                    conn.interrupt()
                 if time.monotonic()-last >= 1:
                     last = time.monotonic()
                     self.trace()
                     self.publish()
-            except OSError:
+            # A connection the run closed after it was read here has nothing left to interrupt
+            except (OSError, sqlite3.ProgrammingError):
                 pass
 
 class Connection(sqlite3.Connection):
+    def close(self):
+        # A run's connection its own code closed is not interrupted or rolled back on Stop
+        if CURRENT is not None and CURRENT.conn is self:
+            CURRENT.conn = None
+        super().close()
+
     def commit(self):
         deadline = time.monotonic() + 300
         while True:
@@ -296,6 +348,22 @@ class Connection(sqlite3.Connection):
             except sqlite3.OperationalError as error:
                 if 'locked' not in str(error).lower() or time.monotonic() >= deadline:
                     raise
+                time.sleep(.05)
+
+    def execute(self, sql, parameters=()):
+        # A statement outside a transaction (VACUUM, a table made or dropped) waits for a reader as
+        # commit() does; inside one it is not retried (SQLite: roll back first)
+        if self.in_transaction:
+            return super().execute(sql, parameters)
+        deadline = time.monotonic() + 300
+        while True:
+            try:
+                return super().execute(sql, parameters)
+            except sqlite3.OperationalError as error:
+                if ('database is locked' not in str(error) or self.in_transaction
+                        or time.monotonic() >= deadline):
+                    raise
+                check_stop()
                 time.sleep(.05)
 
 def connection(db):
@@ -331,7 +399,7 @@ def set_aside(db, damaged=False):
             os.rename(db + s, aside + s)
     what = 'was damaged' if damaged else 'was not a database'
     emit('note', f"{os.path.basename(db)} {what}. It is kept as {os.path.basename(aside)}, "
-                 "and a new index is built.")
+                 "and a new one is made.")
     return aside
 
 # SQLite's codes for a damaged file: SQLITE_CORRUPT (FTS5's own included) and SQLITE_NOTADB
@@ -364,7 +432,8 @@ def owned(db_getter):
             from aobana.utils import emit, stop_requested
             run = Run(db)
             CURRENT = run
-            run.root.mkdir(parents=True, exist_ok=True)
+            from aobana import paths
+            paths.make_dirs(run.root)
             mine = []
             for old in run.root.parent.iterdir():
                 if old != run.root and old.is_dir() and not old.is_symlink() and (old/'owner.json').exists():
@@ -401,8 +470,12 @@ def owned(db_getter):
             try:
                 check_stop()
                 result = fn(*args, **kw)
-                check_stop()
-                run.save_history()
+                # A run that said its own end (its summary, a stop's included) is not ended again
+                if not getattr(run, 'summarized', False):
+                    check_stop()
+                if not stop_requested():
+                    run.save_history()
+                    run.save_indexing_history()
                 return result
             except (Stopped, sqlite3.OperationalError) as e:
                 if not isinstance(e, Stopped) and not stop_requested():
@@ -465,10 +538,52 @@ def committed(indexed, unchanged, removed=0):
         CURRENT.committed = indexed
         CURRENT.publish()
 
-def phase(name, done=0, total=0, left=None):
+def looked_at():
+    if CURRENT:
+        CURRENT.prepared += 1
+
+
+def phase(name, done=0, total=0, left=None, record=None):
     check_stop()
     if CURRENT:
-        CURRENT.publish(phase=name, phase_done=done, phase_total=total, left=left)
+        CURRENT.publish(phase=name, phase_done=done, phase_total=total, left=left, record=record)
+
+
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+# So many hours of audio say a machine's pace whatever an earlier run held (Run.save_history)
+HISTORY_HOURS = 10
+
+
+def change_history(db, change, make_folder=True):
+    from aobana import paths
+    path = Path(paths.companion(Path(db).name + '.phase-history.json', db))
+    tmp = Path(str(path) + '.tmp')
+    try:
+        if make_folder:
+            paths.make_dirs(path.parent)
+        try:
+            history = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+        except ValueError:
+            history = {}
+        history = history if isinstance(history, dict) else {}
+        change(history)
+        tmp.write_text(json.dumps(history), encoding='utf-8')
+        os.replace(tmp, path)
+    except (OSError, ValueError, TypeError, AttributeError):
+        paths.discard(tmp)
+
+
+def phase_record(db, name):
+    from aobana import paths
+    try:
+        path = Path(paths.companion(Path(db).name + '.phase-history.json', db))
+        entry = json.loads(path.read_text(encoding='utf-8')).get(name)
+    except (OSError, ValueError, AttributeError):
+        return None
+    return entry if isinstance(entry, dict) else None
 
 class StreamLog:
     def __init__(self, path, format_row):
@@ -480,7 +595,8 @@ class StreamLog:
     def extend(self, rows):
         for row in rows:
             if self.fh is None:
-                Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+                from aobana import paths
+                paths.make_dirs(Path(self.path).parent)
                 self.fh = open(self.path, 'w', encoding='utf-8')
             self.fh.write(self.format_row(row)+'\n')
             self.count += 1

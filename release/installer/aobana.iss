@@ -84,8 +84,8 @@ en.DbCaption=Databases
 ja.DbCaption=データベースの保存先
 en.DbDescription=Where should Aobana keep its databases?
 ja.DbDescription=データベースをどこに保存しますか？
-en.DbText=Aobana keeps its databases (subs.db, epub.db, manga.db, custom.db and audio.db), which hold the index, in this folder. Keep the suggestion, or choose a folder that already holds Aobana databases to use them as they are. Indexing writes here, so the folder must be writable.
-ja.DbText=Aobana はインデックスを入れたデータベース（subs.db・epub.db・manga.db・custom.db・audio.db）をこのフォルダに保存します。このままでもかまいません。すでに Aobana のデータベースがあるフォルダを選ぶと、それをそのまま使います。インデックス作成はここに書き込むため、書き込めるフォルダを選んでください。
+en.DbText=Aobana keeps its databases (subs.db, epub.db, manga.db, audio.db and custom.db), which hold the index, in this folder. Keep the suggestion, or choose a folder that already holds Aobana databases to use them as they are. Indexing writes here, so the folder must be writable.
+ja.DbText=Aobana はインデックスを入れたデータベース（subs.db・epub.db・manga.db・audio.db・custom.db）をこのフォルダに保存します。このままでもかまいません。すでに Aobana のデータベースがあるフォルダを選ぶと、それをそのまま使います。インデックス作成はここに書き込むため、書き込めるフォルダを選んでください。
 en.DbFound=Found in this folder: %1. Aobana will use these databases.
 ja.DbFound=このフォルダにあります: %1。このデータベースを使います。
 en.DbNone=No databases in this folder yet: indexing creates them.
@@ -124,12 +124,16 @@ en.UninstSettings=Settings and logs
 ja.UninstSettings=設定とログ
 en.UninstSettingsNote=%1%nSettings (config.json), logs, and the files kept for updates.
 ja.UninstSettingsNote=%1%n設定（config.json）、ログ、アップデートの一時ファイルです。
+en.UninstReading=Reading places, bookmarks and notes
+ja.UninstReading=読書の記録
+en.UninstReadingNote=%1%nWhere you left off, your bookmarks and reading notes, the copy of your favorites and display settings, and the original files of exported pages. Once deleted, they cannot be brought back.
+ja.UninstReadingNote=%1%n続きから読む場所、しおり、読書メモ、お気に入りと表示設定の写し、書き出したページの元のファイルです。削除すると元に戻せません。
 en.UninstIndex=Databases and caches
 ja.UninstIndex=データベースとキャッシュ
-en.UninstIndexNote=%1 (%2)%nThe databases (subs.db, epub.db, manga.db, custom.db, audio.db), the library check's results, the files left out of the index, and the search cache. Without them, the library has to be indexed again.
-ja.UninstIndexNote=%1（%2）%nデータベース（subs.db・epub.db・manga.db・custom.db・audio.db）、ライブラリの点検の結果、インデックスしないファイルの一覧、検索キャッシュです。削除すると、インデックス作成をやり直す必要があります。
-en.UninstIndexNoteNoDb=%1 (%2)%nThe library check's results, the files left out of the index, and the search cache. There are no databases (subs.db, epub.db, manga.db, custom.db, audio.db) here.
-ja.UninstIndexNoteNoDb=%1（%2）%nライブラリの点検の結果、インデックスしないファイルの一覧、検索キャッシュです。データベース（subs.db・epub.db・manga.db・custom.db・audio.db）はありません。
+en.UninstIndexNote=%1 (%2)%nThe databases (subs.db, epub.db, manga.db, audio.db, custom.db), the library check's results, the files left out of the index, and the search cache. Without them, the library has to be indexed again.
+ja.UninstIndexNote=%1（%2）%nデータベース（subs.db・epub.db・manga.db・audio.db・custom.db）、ライブラリの点検の結果、インデックスしないファイルの一覧、検索キャッシュです。削除すると、インデックス作成をやり直す必要があります。
+en.UninstIndexNoteNoDb=%1 (%2)%nThe library check's results, the files left out of the index, and the search cache. There are no databases (subs.db, epub.db, manga.db, audio.db, custom.db) here.
+ja.UninstIndexNoteNoDb=%1（%2）%nライブラリの点検の結果、インデックスしないファイルの一覧、検索キャッシュです。データベース（subs.db・epub.db・manga.db・audio.db・custom.db）はありません。
 en.UninstKnown=Known words
 ja.UninstKnown=既知語
 en.UninstKnownNote=The known-word lists i+1 uses. Without them, the lists have to be loaded again.
@@ -164,8 +168,8 @@ en.UninstKeptIndex=Databases: %1
 ja.UninstKeptIndex=データベース: %1
 en.UninstBackups=Also kept: the original subtitles saved before "Convert to UTF-8" (%1). Delete that folder yourself when you no longer need them.
 ja.UninstBackups=「UTF-8 に変換」の前の元の字幕も残します（%1）。不要になったら、このフォルダを手動で削除してください。
-en.UninstBrowser=Favorites and display settings are stored by your browser. Clearing the site data for 127.0.0.1 in the browser removes them.
-ja.UninstBrowser=お気に入りと表示設定はブラウザに保存されています。ブラウザで 127.0.0.1 のサイトデータを消去すると削除されます。
+en.UninstBrowser=Favorites and display settings are stored by your browser, and "Reading places, bookmarks and notes" has a copy of them. Clearing the site data for 127.0.0.1 in the browser removes the browser's.
+ja.UninstBrowser=お気に入りと表示設定はブラウザに保存されています（写しは「読書の記録」にあります）。ブラウザの分は、ブラウザで 127.0.0.1 のサイトデータを消去すると削除されます。
 en.UninstAll=Tick &all
 ja.UninstAll=すべて選択(&A)
 en.UninstNext=&Next
@@ -197,6 +201,10 @@ Type: filesandordirs; Name: "{app}\python"
 Type: filesandordirs; Name: "{app}\__pycache__"
 Type: filesandordirs; Name: "{app}\aobana\__pycache__"
 Type: filesandordirs; Name: "{app}\aobana\server\__pycache__"
+Type: filesandordirs; Name: "{app}\aobana\server\library\__pycache__"
+Type: filesandordirs; Name: "{app}\aobana\server\reader\__pycache__"
+Type: filesandordirs; Name: "{app}\aobana\server\export\__pycache__"
+Type: filesandordirs; Name: "{app}\aobana\server\update\__pycache__"
 Type: filesandordirs; Name: "{app}\aobana\search\__pycache__"
 Type: filesandordirs; Name: "{app}\aobana\indexing\__pycache__"
 
@@ -355,17 +363,17 @@ begin
       Found := Found + ', ';
     Found := Found + 'manga.db';
   end;
-  if FileExists(Dir + 'custom.db') then
-  begin
-    if Found <> '' then
-      Found := Found + ', ';
-    Found := Found + 'custom.db';
-  end;
   if FileExists(Dir + 'audio.db') then
   begin
     if Found <> '' then
       Found := Found + ', ';
     Found := Found + 'audio.db';
+  end;
+  if FileExists(Dir + 'custom.db') then
+  begin
+    if Found <> '' then
+      Found := Found + ', ';
+    Found := Found + 'custom.db';
   end;
   if Found <> '' then
     DbNote.Caption := FmtMessage(CustomMessage('DbFound'), [Found])
@@ -979,9 +987,9 @@ var
   UStore, UDb, UKnown: String;
   UMedia: array[0..4] of String;
   URoots: array[0..4] of TArrayOfString;
-  UOffer: array[0..7] of Boolean;
-  UChosen: array[0..7] of Boolean;
-  UBoxes: array[0..7] of TNewCheckBox;
+  UOffer: array[0..8] of Boolean;
+  UChosen: array[0..8] of Boolean;
+  UBoxes: array[0..8] of TNewCheckBox;
   UMediaBox: TNewCheckBox;
   USyncing: Boolean;
 
@@ -991,9 +999,9 @@ begin
     0: Result := 'subs';
     1: Result := 'books';
     2: Result := 'manga';
-    3: Result := 'custom';
+    3: Result := 'audio';
   else
-    Result := 'audio';
+    Result := 'custom';
   end;
 end;
 
@@ -1003,9 +1011,9 @@ begin
     0: Result := 'Subtitles';
     1: Result := 'Books';
     2: Result := 'Manga';
-    3: Result := 'Custom';
+    3: Result := 'Audiobooks';
   else
-    Result := 'Audiobooks';
+    Result := 'Custom';
   end;
 end;
 
@@ -1091,10 +1099,17 @@ begin
   DirStats(UDb, Files, Result);
 end;
 
+function ReadingData(Name: String): Boolean;
+begin
+  Name := Lowercase(Name);
+  Result := (Pos('reader-state.json', Name) = 1) or (Pos('reader-notes.json', Name) = 1) or
+    (Pos('browser-settings.json', Name) = 1) or (Name = 'export-backup');
+end;
+
 function KeptInStore(Name: String): Boolean;
 begin
   Result := (Name = '.') or (Name = '..') or (CompareText(Name, 'db') = 0) or
-    (CompareText(Name, 'backups') = 0) or (UOffer[2] and (CompareText(Name, 'known-words') = 0));
+    (CompareText(Name, 'backups') = 0) or ReadingData(Name) or (UOffer[2] and (CompareText(Name, 'known-words') = 0));
 end;
 
 function UBackups(): String;
@@ -1102,7 +1117,7 @@ begin
   Result := AddBackslash(UStore) + 'backups';
 end;
 
-function StoreHasSettings(): Boolean;
+function StoreHas(Reading: Boolean): Boolean;
 var
   FR: TFindRec;
 begin
@@ -1111,7 +1126,7 @@ begin
     Exit;
   try
     repeat
-      if not KeptInStore(FR.Name) then
+      if (Reading and ReadingData(FR.Name)) or (not Reading and not KeptInStore(FR.Name)) then
         Result := True;
     until Result or not FindNext(FR);
   finally
@@ -1155,7 +1170,7 @@ begin
     if not JsonFolders(Cfg, MediaKind(K), Roots) then
       if not JsonFolders(Marker, MediaKind(K), Roots) then
         SetArrayLength(Roots, 0);
-    if (K = 4) and JsonFolders(Cfg, 'audio_media', Extra) then
+    if (K = 3) and JsonFolders(Cfg, 'audio_media', Extra) then
       for I := 0 to GetArrayLength(Extra) - 1 do
       begin
         SetArrayLength(Roots, GetArrayLength(Roots) + 1);
@@ -1167,7 +1182,8 @@ begin
       Line := Line + Roots[I] + ';';
   end;
   UOffer[2] := DirExists(UKnown) and not IsEmptyDir(UKnown);
-  UOffer[0] := StoreHasSettings();
+  UOffer[0] := StoreHas(False);
+  UOffer[8] := StoreHas(True);
   UOffer[1] := OwnDb() and not IsEmptyDir(UDb);
   for K := 0 to 4 do
     UOffer[3 + K] := MediaOffered(K);
@@ -1179,7 +1195,7 @@ var
   I: Integer;
 begin
   USyncing := True;
-  for I := 0 to 7 do
+  for I := 0 to 8 do
     if UOffer[I] then
       UBoxes[I].Checked := True;
   if UMediaBox <> nil then
@@ -1271,9 +1287,9 @@ begin
     0: Result := CustomMessage('UninstSubs');
     1: Result := CustomMessage('UninstBooks');
     2: Result := CustomMessage('UninstManga');
-    3: Result := CustomMessage('UninstCustom');
+    3: Result := CustomMessage('UninstAudio');
   else
-    Result := CustomMessage('UninstAudio');
+    Result := CustomMessage('UninstCustom');
   end;
 end;
 
@@ -1283,9 +1299,9 @@ begin
     0: Result := FmtMessage(CustomMessage('UninstKeptSubs'), [Folder]);
     1: Result := FmtMessage(CustomMessage('UninstKeptBooks'), [Folder]);
     2: Result := FmtMessage(CustomMessage('UninstKeptManga'), [Folder]);
-    3: Result := FmtMessage(CustomMessage('UninstKeptCustom'), [Folder]);
+    3: Result := FmtMessage(CustomMessage('UninstKeptAudio'), [Folder]);
   else
-    Result := FmtMessage(CustomMessage('UninstKeptAudio'), [Folder]);
+    Result := FmtMessage(CustomMessage('UninstKeptCustom'), [Folder]);
   end;
 end;
 
@@ -1306,6 +1322,9 @@ begin
     if UOffer[0] then
       Top := AddChoice(Form, 0, Top, ScaleX(24), CustomMessage('UninstSettings'),
         FmtMessage(CustomMessage('UninstSettingsNote'), [UStore]));
+    if UOffer[8] then
+      Top := AddChoice(Form, 8, Top, ScaleX(24), CustomMessage('UninstReading'),
+        FmtMessage(CustomMessage('UninstReadingNote'), [UStore]));
     if UOffer[1] then
     begin
       if HasIndex(UDb) then
@@ -1381,7 +1400,7 @@ begin
     Form.ClientHeight := Top + ScaleY(23 + 12);
     AllButton.SetBounds(ScaleX(24), Top, W, ScaleY(23));
     AllButton.Visible := False;
-    for I := 0 to 7 do
+    for I := 0 to 8 do
       if UOffer[I] then
         AllButton.Visible := True;
     CancelButton.SetBounds(Form.ClientWidth - ScaleX(24) - W, Top, W, ScaleY(23));
@@ -1390,7 +1409,7 @@ begin
     Form.Position := poScreenCenter;
     Result := Form.ShowModal() = mrOk;
     if Result then
-      for I := 0 to 7 do
+      for I := 0 to 8 do
         UChosen[I] := UOffer[I] and UBoxes[I].Checked;
   finally
     UMediaBox := nil;
@@ -1407,9 +1426,10 @@ begin
   UChosen[0] := Pos(',settings,', P) > 0;
   UChosen[1] := Pos(',index,', P) > 0;
   UChosen[2] := Pos(',known,', P) > 0;
+  UChosen[8] := Pos(',reading,', P) > 0;
   for I := 0 to 4 do
     UChosen[3 + I] := Pos(',' + MediaKind(I) + ',', P) > 0;
-  for I := 0 to 7 do
+  for I := 0 to 8 do
     UChosen[I] := (UChosen[I] or (Pos(',all,', P) > 0)) and UOffer[I];
 end;
 
@@ -1427,19 +1447,22 @@ end;
 
 procedure StopServer();
 var
-  App, Cmd: String;
+  App, Ours, Cmd: String;
   Code: Integer;
 begin
   App := ExpandConstant('{app}\python\');
   if not DirExists(App) then
     Exit;
+  Ours := ExpandConstant('{app}\Aobana.exe');
   StringChangeEx(App, '''', '''''', True);
+  StringChangeEx(Ours, '''', '''''', True);
+  Ours := '$_.Path -and ($_.Path -eq ''' + Ours + ''' -or $_.Path.StartsWith(''' + App + ''', ''OrdinalIgnoreCase''))';
   Cmd := '-NoProfile -NonInteractive -Command "' +
          'Get-Process -ErrorAction SilentlyContinue | ' +
-         'Where-Object { $_.Path -and $_.Path.StartsWith(''' + App + ''', ''OrdinalIgnoreCase'') } | ' +
+         'Where-Object { ' + Ours + ' } | ' +
          'Stop-Process -Force -ErrorAction SilentlyContinue; ' +
          'for ($i = 0; $i -lt 20; $i++) { ' +
-         '  if (-not (Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith(''' + App + ''', ''OrdinalIgnoreCase'') })) { break } ' +
+         '  if (-not (Get-Process -ErrorAction SilentlyContinue | Where-Object { ' + Ours + ' })) { break } ' +
          '  Start-Sleep -Milliseconds 200 ' +
          '}"';
   Log('Stopping Aobana: ' + Cmd);
@@ -1497,7 +1520,7 @@ begin
   DeleteFolderRetry(Dir, True);
 end;
 
-procedure DeleteSettings(var Left: String);
+procedure DeleteFromStore(Reading: Boolean; var Left: String);
 var
   FR: TFindRec;
   Doomed: TArrayOfString;
@@ -1507,7 +1530,7 @@ begin
   if FindFirst(UStore + '\*', FR) then
     try
       repeat
-        if not KeptInStore(FR.Name) then
+        if (Reading and ReadingData(FR.Name)) or (not Reading and not KeptInStore(FR.Name)) then
         begin
           SetArrayLength(Doomed, N + 1);
           Doomed[N] := AddBackslash(UStore) + FR.Name;
@@ -1534,7 +1557,8 @@ var
   Media: Boolean;
 begin
   Left := '';
-  if UChosen[0] and UChosen[1] and (UChosen[2] or not UOffer[2]) and not DirExists(UBackups()) then
+  if UChosen[0] and UChosen[1] and (UChosen[2] or not UOffer[2]) and (UChosen[8] or not UOffer[8]) and
+    not DirExists(UBackups()) then
   begin
     DelTree(UStore, True, True, True);
     NoteLeft(UStore, Left);
@@ -1542,7 +1566,9 @@ begin
   else
   begin
     if UChosen[0] then
-      DeleteSettings(Left);
+      DeleteFromStore(False, Left);
+    if UChosen[8] then
+      DeleteFromStore(True, Left);
     if UChosen[1] then
     begin
       DelTree(UDb, True, True, True);
@@ -1566,7 +1592,7 @@ begin
   if Media then
     RemoveEmptyFolder(ExpandConstant('{userdocs}\Aobana'));
   Line := 'Uninstall removed: settings=' + IntToStr(Ord(UChosen[0])) + ' index=' + IntToStr(Ord(UChosen[1])) +
-          ' known=' + IntToStr(Ord(UChosen[2]));
+          ' known=' + IntToStr(Ord(UChosen[2])) + ' reading=' + IntToStr(Ord(UChosen[8]));
   for K := 0 to 4 do
     Line := Line + ' ' + MediaKind(K) + '=' + IntToStr(Ord(UChosen[3 + K]));
   Log(Line);

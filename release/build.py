@@ -13,7 +13,7 @@ It never installs anything into that Python: the packages go into the bundled on
 wheel cache in release/vendor/wheels, with no network. release/vendor/ is not in the
 repository; fill it once, and refill the wheels only when requirements.txt changes:
 
-    python-3.14.8-embed-amd64.zip   from python.org (its SHA-256 is PY_ZIP_SHA256 below)
+    python-3.14.11-embed-amd64.zip   from python.org (its SHA-256 is PY_ZIP_SHA256 below)
     python -m pip download -r requirements.txt -c constraints.txt --only-binary=:all: --platform win_amd64
         --python-version 3.14 --implementation cp -d release/vendor/wheels
 """
@@ -29,12 +29,14 @@ import zipfile
 
 RELEASE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(RELEASE)
-with open(os.path.join(ROOT, "aobana", "server", "app.py"), encoding="utf-8") as _fh:
+# The program's own folder: app/ in the development tree, the top itself in a clone of the repository
+APP = os.path.join(ROOT, "app") if os.path.isdir(os.path.join(ROOT, "app", "aobana")) else ROOT
+with open(os.path.join(APP, "aobana", "server", "app.py"), encoding="utf-8") as _fh:
     VERSION = re.search(r'^VERSION = "([^"]+)"', _fh.read(), re.M).group(1)
 VENDOR = os.path.join(RELEASE, "vendor")
 WHEELS = os.path.join(VENDOR, "wheels")
-PY_ZIP = os.path.join(VENDOR, "python-3.14.8-embed-amd64.zip")
-PY_ZIP_SHA256 = "a93abe456ab01bd96d7a085b3cdb6566b3063f4241360d114142fbdb07f0a310"
+PY_ZIP = os.path.join(VENDOR, "python-3.14.11-embed-amd64.zip")
+PY_ZIP_SHA256 = "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964"
 BUILD = os.path.join(RELEASE, "build")
 IMAGE = os.path.join(BUILD, "app")
 REPO = os.path.join(RELEASE, "repo")
@@ -45,45 +47,58 @@ CSC = os.path.join(os.environ.get("WINDIR", os.environ.get("SystemRoot", "")),
 ISCC = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Inno Setup 7", "ISCC.exe")
 
 APP_FILES = [
-    "aobana/__init__.py", "aobana/__main__.py", "aobana/paths.py", "aobana/utils.py", "aobana/custom_source.py",
+    "aobana/__init__.py", "aobana/__main__.py", "aobana/paths.py", "aobana/utils.py", "aobana/media.py", "aobana/custom_source.py",
     "aobana/server/__init__.py", "aobana/server/app.py", "aobana/server/launcher.py",
-    "aobana/server/routes_search.py", "aobana/server/routes_reader.py", "aobana/server/routes_media.py",
-    "aobana/server/routes_library.py", "aobana/server/routes_settings.py", "aobana/server/routes_learn.py",
-    "aobana/server/routes_update.py", "aobana/server/routes_audiobook.py", "aobana/server/audio_cut.py",
-    "aobana/server/routes_export.py", "aobana/server/export_stream.py",
-    "aobana/server/library.py", "aobana/server/check_view.py", "aobana/server/updater.py", "aobana/server/folder_picker.py",
+    "aobana/server/routes_search.py", "aobana/server/reader/routes_reader.py",
+    "aobana/server/routes_lines.py", "aobana/server/reader/reader_state.py",
+    "aobana/server/reader/reader_backup.py",
+    "aobana/server/reader/__init__.py", "aobana/server/reader/reader_epub.py", "aobana/server/reader/reader_parts.py",
+    "aobana/server/reader/reader_subtitles.py", "aobana/server/reader/reader_audiobook.py", "aobana/server/reader/reader_custom.py", "aobana/server/routes_media.py",
+    "aobana/server/library/routes_library.py", "aobana/server/routes_settings.py", "aobana/server/routes_learn.py",
+    "aobana/server/update/__init__.py", "aobana/server/update/routes_update.py", "aobana/server/routes_audiobook.py", "aobana/server/audio_cut.py", "aobana/server/audio_mark.py",
+    "aobana/server/export/__init__.py", "aobana/server/export/routes_export.py",
+    "aobana/server/export/export_lines.py", "aobana/server/export/export_page.py", "aobana/server/export/export_upgrade.py",
+    "aobana/server/export/export_stream.py",
+    "aobana/server/library/__init__.py", "aobana/server/library/library.py",
+    "aobana/server/switches.py",
+    "aobana/server/browser_handoff.py",
+    "aobana/server/library/open_folder.py",
+    "aobana/server/reader/reader_manga.py", "aobana/server/library/check_view.py", "aobana/server/update/updater.py", "aobana/server/library/folder_picker.py",
     "aobana/server/system_fonts.py", "aobana/server/keep_awake.py",
     "aobana/server/index.html",
     "aobana/search/__init__.py", "aobana/search/engine.py", "aobana/search/furigana.py",
     "aobana/search/titles.py", "aobana/search/result_cache.py", "aobana/search/media_tab.py", "aobana/search/custom.py",
+    "aobana/search/custom_search.py", "aobana/search/custom_pages.py",
     "aobana/search/reading.py", "aobana/search/iplusone.py", "aobana/search/known_words.py",
     "aobana/search/anki_link.py", "aobana/search/coverage.py", "aobana/search/audiobook.py",
-    "aobana/search/lazy_order.py", "aobana/search/pairing.py",
+    "aobana/search/lazy_order.py", "aobana/search/pairing.py", "aobana/search/wildcard.py",
+    "aobana/search/kanji_forms.py",
+    "aobana/search/folder_counts.py", "aobana/search/foreground.py", "aobana/search/kept.py", "aobana/search/line_firsts.py", "aobana/search/progress.py",
     "aobana/indexing/__init__.py", "aobana/indexing/indexer.py", "aobana/indexing/epub_indexer.py",
-    "aobana/indexing/manga_indexer.py", "aobana/indexing/custom_indexer.py", "aobana/indexing/manga_fused.py", "aobana/indexing/ass_ruby.py",
-    "aobana/indexing/analyser.py", "aobana/indexing/custom_markdown.py",
-    "aobana/indexing/audiobook_indexer.py", "aobana/indexing/audiobook_input.py", "aobana/indexing/audiobook_voice.py",
+    "aobana/indexing/manga_indexer.py", "aobana/indexing/custom_indexer.py", "aobana/indexing/custom_rows.py",
+    "aobana/indexing/manga_fused.py", "aobana/indexing/ass_ruby.py",
+    "aobana/indexing/analyser.py",
+    "aobana/indexing/estimate.py", "aobana/indexing/custom_markdown.py",
+    "aobana/indexing/audiobook_indexer.py", "aobana/indexing/audiobook_input.py", "aobana/indexing/audiobook_voice.py", "aobana/indexing/audio_pace.py",
     "aobana/indexing/source_ranges.py", "aobana/indexing/kanji_table.py", "aobana/indexing/line_repeats.py",
     "aobana/indexing/run_control.py",
     "aobana/indexing/rebuild.py",
     "aobana/indexing/preparation.py", "aobana/indexing/process_tree.py",
     "aobana/indexing/subtitle_input.py", "aobana/indexing/duplicate_rules.py",
-    "aobana/indexing/subtitle_ruby.py",
+    "aobana/indexing/subtitle_ruby.py", "aobana/indexing/speaker_marks.py",
     "aobana/indexing/repair.py", "aobana/indexing/apply_choices.py",
-    "aobana/indexing/pending_reindex.py", "aobana/indexing/encoding_repair.py", "aobana/indexing/audiobook_move.py",
+    "aobana/indexing/pending_reindex.py", "aobana/indexing/encoding_repair.py", "aobana/indexing/audiobook_move.py", "aobana/indexing/audio_names.py",
     "Aobana.bat", "aobana.sh", "requirements.txt", "constraints.txt",
     "data/ruby/ruby.tsv", "data/ruby/kanji_readings.tsv",
-    "static/app.css", "static/i18n.js", "static/core.js", "static/search.js", "static/cards.js",
-    "static/media.js", "static/reader_prefs.js", "static/reader_anchors.js", "static/reader_core.js",
-    "static/reader_layout.js", "static/reader_ui.js", "static/reader_manga.js", "static/reader_notes.js",
-    "static/saved.js", "static/exports.js", "static/custom.js", "static/settings.js",
-    "static/library.js", "static/guide.js", "static/notices.js", "static/learn.js", "static/app.js", "static/alive.js", "static/sw.js",
-    "static/player.js", "static/player-ui.js", "static/player.css",
+    "static/app.css", "static/search/search.css", "static/media/media.css", "static/saved/saved.css", "static/library/library.css", "static/windows.css", "static/layouts.css", "static/search/learn.css", "static/reader/reader.css", "static/i18n.js", "static/core.js", "static/saved/favorites.js", "static/theme.js", "static/search/search.js", "static/search/sidebar.js", "static/search/search_bar.js", "static/search/cards.js",
+    "static/media/media.js", "static/media/media_title.js", "static/reader/reader_prefs.js", "static/reader/reader_anchors.js", "static/reader/reader_core.js", "static/reader/reader_audio.js",
+    "static/reader/reader_layout.js", "static/reader/reader_ui.js", "static/reader/reader_search.js", "static/reader/reader_manga.js", "static/reader/reader_notes.js",
+    "static/saved/saved.js", "static/saved/exports.js", "static/media/custom.js", "static/settings/settings.js", "static/settings/backup.js",
+    "static/library/library.js", "static/library/library_check.js", "static/guide.js", "static/notices.js", "static/search/learn.js", "static/app.js", "static/alive.js", "static/sw.js",
+    "static/player/player.js", "static/player/player-ui.js", "static/player/player.css",
     "static/aobana.svg", "static/fonts/NotoSansJP.ttf", "static/fonts/OFL.txt",
 ]
-NOT_EXPORTED = {
-    "data/ruby/ruby_splits.tsv": "a review list of one index's splits; the engine never reads it",
-}
+NOT_EXPORTED = {}
 NOT_EXPORTED_DIRS = {
     "static/icons/": "local launcher shortcut art; never part of the web app or release",
 }
@@ -107,16 +122,24 @@ def public_code():
 
 
 PUBLIC_VERSIONS, DEV_ONLY, DEV_WORDS = public_code()
-TSV_COLUMNS = {"ruby.tsv": 5, "kanji_readings.tsv": 3}
+def _ruby_width():
+    import ast
+    with open(os.path.join(APP, "aobana", "utils.py"), encoding="utf-8") as f:
+        tables = next(ast.literal_eval(n.value) for n in ast.parse(f.read()).body
+                      if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "RUBY_TABLES")
+    return 1 + max(map(len, tables.values()))
+
+
+TSV_COLUMNS = {"ruby.tsv": _ruby_width(), "kanji_readings.tsv": 3}
 PUBLIC_FILES = ["README.md", "README.ja.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md"]
 REPO_ONLY = {"README.md", "README.ja.md", "requirements.txt"}
-PUBLIC_ASSETS = [f"{view}.{lang}.png" for view in ("search-iplus1", "search-haze", "media-night", "reader-sepia")
+PUBLIC_ASSETS = [f"{view}.{lang}.png" for view in ("search", "search-menu", "search-reading", "search-audio", "media", "reader")
                  for lang in ("en", "ja")]
 REPO_FILES = ["termux/install.sh", "termux/aobana-shortcut.sh", "termux/uninstall.sh"]
 BUILD_FILES = ["build.py", "launcher/Aobana.cs", "launcher/make_icon.py", "installer/aobana.iss",
-               "build_unix.py", "unix/aobana-mac.sh", "unix/aobana-command.sh", "unix/aobana-run.sh",
-               "unix/install.sh", "unix/uninstall.sh", "unix/aobana.desktop", "unix/Info.plist",
-               "unix/aobana.png", "unix/aobana.icns", "unix/smoke.py"]
+               "build_unix.py", "unix/AobanaWindow.swift", "unix/aobana-run.sh",
+               "unix/window.py", "unix/install.sh", "unix/uninstall.sh", "unix/aobana.desktop", "unix/Info.plist",
+               "unix/aobana.png", "unix/aobana.icns", "unix/dmg/DS_Store", "unix/smoke.py"]
 WORKFLOWS = {"github/build.yml": ".github/workflows/build.yml", "github/FUNDING.yml": ".github/FUNDING.yml"}
 
 
@@ -133,10 +156,18 @@ def sha256(path):
 
 
 def rmtree(path):
+    def open_up(folder):
+        os.chmod(folder, stat.S_IRWXU)
+        with os.scandir(folder) as found:
+            for one in list(found):
+                if one.is_dir(follow_symlinks=False):
+                    open_up(one.path)
+
     def clear_and_retry(func, p, _exc):
-        os.chmod(p, stat.S_IWRITE)
+        os.chmod(p, stat.S_IRWXU)
         func(p)
     if os.path.exists(path):
+        open_up(path)
         if sys.version_info >= (3, 12):
             shutil.rmtree(path, onexc=clear_and_retry)
         else:
@@ -155,7 +186,7 @@ def app_source(filename):
         private = os.path.join(ROOT, "launchers", filename)
         if os.path.isfile(private):
             return private
-    return os.path.join(ROOT, filename)
+    return os.path.join(APP, filename)
 
 
 def check_whitelist():
@@ -170,13 +201,14 @@ def check_whitelist():
     listed = set(APP_FILES + REPO_FILES)
     for folder, pattern in (("aobana", r".*\.(py|html)$"), ("static", r".*"), ("data/ruby", r".*\.tsv$"),
                             ("termux", r".*")):
-        for dirpath, dirs, files in os.walk(os.path.join(ROOT, folder)):
+        top = ROOT if folder == "termux" else APP
+        for dirpath, dirs, files in os.walk(os.path.join(top, folder)):
             dirs[:] = [d for d in dirs if d != "__pycache__"]
             for f in files:
                 # Finder's folder settings on a Mac, made again whenever a folder is opened
                 if f == ".DS_Store":
                     continue
-                rel = os.path.relpath(os.path.join(dirpath, f), ROOT).replace("\\", "/")
+                rel = os.path.relpath(os.path.join(dirpath, f), top).replace("\\", "/")
                 if (re.match(pattern, f) and rel not in listed and rel not in NOT_EXPORTED
                         and rel not in DEV_ONLY and not rel.startswith(tuple(NOT_EXPORTED_DIRS))):
                     sys.exit(f"build: {rel} is not in APP_FILES - add it, or say why it stays out")
@@ -187,7 +219,7 @@ def check_whitelist():
 def check_public_code():
     stale = []
     for rel, base in sorted(PUBLIC_VERSIONS.items()):
-        dev = os.path.join(ROOT, rel)
+        dev = os.path.join(APP, rel)
         if rel not in APP_FILES:
             sys.exit(f"build: release/public-code/{rel} is a public version of a file that does not ship")
         if not os.path.isfile(os.path.join(PUBLIC_CODE, rel)):
@@ -231,13 +263,13 @@ def check_no_dev_words(folder):
 
 
 def check_ruby_merged():
-    if not os.path.isfile(os.path.join(ROOT, "data", "ruby_dev", "merge_ruby.py")):
+    if not os.path.isfile(os.path.join(ROOT, "data", "ruby_dev", "public", "make", "merge_ruby.py")):
         return
-    sys.path.insert(0, os.path.join(ROOT, "data", "ruby_dev"))
+    sys.path.insert(0, os.path.join(ROOT, "data", "ruby_dev", "public", "make"))
     import merge_ruby
-    with open(os.path.join(ROOT, "data", "ruby", "ruby.tsv"), encoding="utf-8", newline="") as f:
+    with open(os.path.join(APP, "data", "ruby", "ruby.tsv"), encoding="utf-8", newline="") as f:
         if f.read() != merge_ruby.merged_text():
-            sys.exit("build: data/ruby/ruby.tsv is stale - python data/ruby_dev/merge_ruby.py")
+            sys.exit("build: data/ruby/ruby.tsv is stale - python data/ruby_dev/public/make/merge_ruby.py")
 
 
 def check_imports_shipped():
@@ -276,7 +308,7 @@ def check_imports_shipped():
         for mod in mods:
             rel = mod.replace(".", "/")
             for cand in (rel + ".py", rel + "/__init__.py"):
-                if os.path.isfile(os.path.join(ROOT, cand)):
+                if os.path.isfile(os.path.join(APP, cand)) and cand not in DEV_ONLY:
                     todo.append(cand)
     if not {"aobana/search/engine.py", "aobana/utils.py", "aobana/paths.py"} <= seen:
         sys.exit(f"build: check_imports_shipped followed only {sorted(seen)} - it no longer reads the imports")
@@ -526,12 +558,14 @@ def _strip_tsv(text, name=""):
 
 
 STRIPPERS = {".py": _strip_py, ".html": _strip_html, ".svg": _strip_svg, ".cs": _strip_cs,
-             ".js": _strip_js, ".css": _strip_css,
+             ".js": _strip_js, ".css": _strip_css, ".swift": _strip_js,
              ".sh": _strip_hash, ".txt": _strip_hash, ".iss": _strip_iss, ".tsv": _strip_tsv,
              ".yml": _strip_hash,
              ".bat": lambda t, name="": _strip_hash(t, name, marker="REM", keep="REM:")}
 DEV_NOTE = re.compile(r"§|docs/|task-\d|\b20\d\d-\d\d-\d\d\b|\bthe user\b|verify\.py|measure_state|"
-                      r"known-facts|manual-decisions|CHANGELOG \d|\bv[1-8]\.\d\b|subagent|Gemini")
+                      r"known-facts|manual-decisions|CHANGELOG \d|\bv[1-8]\.\d\b|subagent|Gemini|"
+                      r"\b500[13]\b|\bdev (?:library|Mac|PC|phone|corpus|subtitles|books)\b|ゲーム|media_extra|"
+                      r"\b(?!UTF-|SHA-|ISO-|JIS-|EUC-|GPL-|CC-|CP-|MS-|PC-)[A-Z]{1,3}-\d{1,3}\b(?!\.\d)")
 
 
 def comments(src, text):
@@ -550,7 +584,7 @@ def comments(src, text):
                     for i, line in enumerate(doc.splitlines()):
                         yield node.body[0].lineno + i, line
         return
-    if ext in (".html", ".cs", ".js", ".css"):
+    if ext in (".html", ".cs", ".js", ".css", ".swift"):
         spans = (_html_spans(text) if ext == ".html"
                  else _js_comments(text, 0, len(text), css=ext == ".css"))
         for a, b in spans:
@@ -705,7 +739,7 @@ def check_published(folder):
 
 def pinned_requirements():
     pins = {}
-    with open(os.path.join(ROOT, "requirements.txt"), encoding="utf-8") as fh:
+    with open(os.path.join(APP, "requirements.txt"), encoding="utf-8") as fh:
         for line in fh:
             m = re.match(r"\s*([A-Za-z0-9_.-]+)==(\S+)", line)
             if m:
@@ -732,7 +766,7 @@ def bundle_python():
          "--find-links", WHEELS, "--only-binary=:all:", "--no-compile", "--target", site,
          "--platform", "win_amd64", "--python-version", "3.14", "--implementation", "cp",
          "--abi", "cp314",
-         "-r", os.path.join(ROOT, "requirements.txt")])
+         "-r", os.path.join(APP, "requirements.txt")])
     rmtree(os.path.join(site, "bin"))
     return py, site
 
@@ -784,7 +818,7 @@ def smoke(py, exe=None, image=IMAGE):
     if tok != "食べ られ なかっ た":
         sys.exit(f"build: Sudachi smoke test gave {tok!r}")
     print(f"  Sudachi: {tok}")
-    mods = ("aobana.paths, aobana.utils, aobana.server.library, aobana.indexing.indexer, "
+    mods = ("aobana.paths, aobana.utils, aobana.server.library.library, aobana.indexing.indexer, "
             "aobana.indexing.epub_indexer, aobana.indexing.manga_indexer, aobana.indexing.custom_indexer, "
             "aobana.indexing.audiobook_indexer, aobana.search.engine")
     subprocess.run([exe, "-c", f"import sys; sys.path.insert(0, sys.argv[1]); import {mods}", image],
@@ -826,7 +860,7 @@ def bundle():
     smoke(py)
     ico = compile_launcher()
     run([os.path.join(py, "python.exe"), "-m", "compileall", "-q", "-f", "-j", "0",
-         "--invalidation-mode", "checked-hash", IMAGE])
+         "--invalidation-mode", "checked-hash", "-s", IMAGE, IMAGE])
     total = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(IMAGE) for f in fs)
     print(f"  install image: {total / 2**20:.0f} MB")
     return ico
@@ -848,7 +882,7 @@ def installer(ico):
     print(f"  {out}: {os.path.getsize(out) / 2**20:.0f} MB, sha256 {sha256(out)}")
 
 
-PY_ZIP_URL = "https://www.python.org/ftp/python/3.14.8/python-3.14.8-embed-amd64.zip"
+PY_ZIP_URL = "https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip"
 INNO_URL = "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe"
 INNO_SHA256 = "8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0"
 
@@ -873,8 +907,8 @@ def ci():
     rmtree(WHEELS)
     run([sys.executable, "-m", "pip", "download", "--disable-pip-version-check", "--only-binary=:all:",
          "--platform", "win_amd64", "--python-version", "3.14", "--implementation", "cp",
-         "-d", WHEELS, "-r", os.path.join(ROOT, "requirements.txt"),
-         "-c", os.path.join(ROOT, "constraints.txt")])
+         "-d", WHEELS, "-r", os.path.join(APP, "requirements.txt"),
+         "-c", os.path.join(APP, "constraints.txt")])
     if not os.path.isfile(ISCC):
         setup = fetch_checked(INNO_URL, os.path.join(VENDOR, INNO_URL.rsplit("/", 1)[1]), INNO_SHA256)
         run([setup, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER",
@@ -882,18 +916,24 @@ def ci():
     installer(bundle())
 
 
-def check_release_notes():
+def notes_path():
     path = os.path.join(RELEASE, f"notes-{VERSION}.md")
+    kept = os.path.join(RELEASE, "notes", f"notes-{VERSION}.md")
+    return kept if not os.path.isfile(path) and os.path.isfile(kept) else path
+
+
+def check_release_notes():
+    path = notes_path()
     if not os.path.isfile(path):
         sys.exit(f"build: {os.path.relpath(path, ROOT)} is missing - write the release notes first "
-                 "(Downloads, What's Changed > Notable Changes; docs/writing-release-notes.md)")
+                 "(Downloads, What's Changed > Notable Changes; docs/releases/writing-release-notes.md)")
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
-    m = re.search(r"^###\s+Notable Changes\s*$(.*?)(?=^##|\Z)", text, re.M | re.S)
-    lines = [l for l in (m.group(1).splitlines() if m else []) if l.startswith("- ")]
+    sys.path.insert(0, APP)
+    from aobana.server.update import updater
+    lines = updater.notable_from_notes(text)
     if not lines:
-        sys.exit(f"build: {os.path.basename(path)} has no '### Notable Changes' lines - the what's-new "
-                 "window shows only those")
+        sys.exit(f"build: {os.path.basename(path)} has no '### Notable Changes' lines")
     print(f"  release notes: {len(lines)} notable changes")
 
 
@@ -904,11 +944,15 @@ def check_changelog():
     if not re.search(rf"^## {re.escape(VERSION)}(:|\s*$)", text, re.M):
         sys.exit(f"build: {os.path.relpath(path, ROOT)} has no '## {VERSION}' section - write the public "
                  "changelog first (the Guide shows it)")
-    print(f"  public changelog: a {VERSION} section")
+    section = re.search(rf"^## {re.escape(VERSION)}\b[^\n]*\n(.*?)(?=^\*\*[^*\n]+\*\*\s*$|^## |\Z)", text, re.M | re.S)
+    if not re.search(r"^- ", section.group(1), re.M):
+        sys.exit(f"build: the '## {VERSION}' section has no items before its first bold heading: the what's-new "
+                 "window (static/notices.js mainChanges) shows those, and would not open")
+    print(f"  public changelog: a {VERSION} section, with its main changes at the top")
 
 
 def check_reibun_code():
-    with open(os.path.join(ROOT, "static", "guide.js"), encoding="utf-8") as fh:
+    with open(os.path.join(APP, "static", "guide.js"), encoding="utf-8") as fh:
         text = fh.read()
     if "const REIBUN_CODE = " not in text:
         raise SystemExit("static/guide.js has no REIBUN_CODE: the check would pass on nothing")

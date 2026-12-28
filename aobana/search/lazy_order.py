@@ -1,12 +1,20 @@
 import bisect
+import concurrent.futures
+import contextlib
 import re
+import sqlite3
 import threading
+import time
 from array import array
 from collections import OrderedDict
+from concurrent.futures.process import BrokenProcessPool
+from pathlib import Path
 
 from aobana.search.result_cache import (
     _LEAN_CHARS, _LEAN_FOLDER, _LEAN_LINE, _LEAN_MEDIA, _LEAN_ROWID, _LEAN_SCORE, _MEDIA_CODES,
-    _result_cache_page, split_folder_key)
+    _result_cache_page, split_folder_key, take_turns)
+from aobana import paths
+from aobana.search import folder_counts, progress
 
 
 class Fallback(Exception):
@@ -38,8 +46,8 @@ def reset():
     with _LOCK:
         _ENTRIES.clear()
         _SHARED.clear()
-    _NATIVE.clear()
-    _DRAWN.clear()
+        _NATIVE.clear()
+        _DRAWN.clear()
 
 
 def _best_score(eng, d):
@@ -48,52 +56,256 @@ def _best_score(eng, d):
 
 def _native_rows(conn, fingerprint):
     key = fingerprint
-    if key not in _NATIVE:
-        _NATIVE.clear()
-        _NATIVE[key] = {r for (r,) in conn.execute(
+    # The set read is the one returned, never read back: another search may clear the cache meanwhile
+    got = _NATIVE.get(key)
+    if got is None:
+        got = {r for (r,) in conn.execute(
             "SELECT rowid FROM subtitles WHERE subtitles MATCH ?", ('rb OR rt OR ruby OR rp',))}
-    return _NATIVE[key]
+        _NATIVE.clear()
+        _NATIVE[key] = got
+    return got
+
+
+class _Lengths:
+    __slots__ = ("blocks", "big", "n")
+
+    def __init__(self):
+        self.blocks, self.big, self.n = {}, {}, 0
+
+    def get(self, rowid, default=None):
+        block = self.blocks.get(rowid >> 16)
+        v = block[rowid & 0xFFFF] if block is not None else 0
+        if not v:
+            return default
+        return self.big[rowid] if v == 0xFFFF else v - 1
+
+    def __contains__(self, rowid):
+        block = self.blocks.get(rowid >> 16)
+        return block is not None and block[rowid & 0xFFFF] != 0
+
+    def missing(self, rowids):
+        out, blocks, last, block = array("q"), self.blocks, -1, None
+        for rowid in rowids:
+            if rowid >> 16 != last:
+                last = rowid >> 16
+                block = blocks.get(last)
+            if block is None or not block[rowid & 0xFFFF]:
+                out.append(rowid)
+        return out
+
+    def lengths_of(self, rowids):
+        blocks, big, last, block = self.blocks, self.big, -1, None
+        for rowid in rowids:
+            if rowid >> 16 != last:
+                last = rowid >> 16
+                block = blocks.get(last)
+            v = block[rowid & 0xFFFF] if block is not None else 0
+            yield rowid, None if not v else big[rowid] if v == 0xFFFF else v - 1
+
+    def __getitem__(self, rowid):
+        v = self.get(rowid)
+        if v is None:
+            raise KeyError(rowid)
+        return v
+
+    def __setitem__(self, rowid, length):
+        block = self.blocks.get(rowid >> 16)
+        if block is None:
+            block = self.blocks[rowid >> 16] = array("H", bytes(2 << 16))
+        at = rowid & 0xFFFF
+        if not block[at]:
+            self.n += 1
+        if length + 1 >= 0xFFFF:
+            # The long length first: a reader that finds the mark finds the length
+            self.big[rowid] = length
+            block[at] = 0xFFFF
+        else:
+            block[at] = length + 1
+            self.big.pop(rowid, None)
+
+    def update(self, pairs):
+        blocks, big, last, block, n = self.blocks, self.big, -1, None, 0
+        for rowid, length in pairs:
+            if rowid >> 16 != last:
+                last = rowid >> 16
+                block = blocks.get(last)
+                if block is None:
+                    block = blocks[last] = array("H", bytes(2 << 16))
+            at = rowid & 0xFFFF
+            if not block[at]:
+                n += 1
+            if length + 1 >= 0xFFFF:
+                big[rowid] = length
+                block[at] = 0xFFFF
+            else:
+                block[at] = length + 1
+                if big:
+                    big.pop(rowid, None)
+        self.n += n
+
+    def __len__(self):
+        return self.n
+
+    def keys(self):
+        for hi, block in self.blocks.items():
+            for lo in range(len(block)):
+                if block[lo]:
+                    yield (hi << 16) | lo
 
 
 _DRAWN = {}
+# Past the search's start delay, this many rows' drawn lengths or more still to read go to the search
+# workers, a share each: one process reads about 50,000 a second
+DRAWN_POOL_ROWS = 100_000
 
 
-def _drawn_lengths(conn, table, m_type, engine):
+def _drawn_sql(table, n):
+    return (f"SELECT c.id, c.c2 FROM {table}_content c LEFT JOIN line_lengths l ON l.rowid = c.id"
+            f" WHERE l.rowid IS NULL AND c.id IN ({','.join('?' * n)})")
+
+
+def _drawn_lengths(conn, table, m_type, engine, rowids, abort_flag, workers=1, deadline=None):
+    from aobana.search.furigana import calculate_display_length
     key = engine.db_fingerprint(conn)
     got = _DRAWN.get(key)
     if got is None:
-        from aobana.search.furigana import calculate_display_length
-        got = {}
-        for rowid, line in conn.execute(
-                f"SELECT c.id, c.c2 FROM {table}_content c LEFT JOIN line_lengths l ON l.rowid = c.id"
-                " WHERE l.rowid IS NULL"):
-            got[rowid] = calculate_display_length(line, m_type)
         if len(_DRAWN) > 4:
             _DRAWN.clear()
-        _DRAWN[key] = got
+        got = _DRAWN[key] = _Lengths()
+    want = got.missing(rowids)
+    at = 0
+    while at < len(want):
+        if abort_flag and abort_flag[0]:
+            raise Fallback("aborted")
+        if ((workers or 1) > 1 and deadline is not None and len(want) - at >= DRAWN_POOL_ROWS
+                and time.monotonic() >= deadline):
+            _drawn_on_pool(conn, table, m_type, engine, want[at:], abort_flag, workers, got)
+            # What the workers did not answer is read here
+            want, at, workers = got.missing(want[at:]), 0, 1
+            continue
+        part = want[at:at + 500].tolist()
+        got.update([(rowid, calculate_display_length(line, m_type))
+                    for rowid, line in conn.execute(_drawn_sql(table, len(part)), part)])
+        at += 500
     return got
+
+
+def _drawn_part(db_path, table, m_type, ids):
+    from aobana.search import engine
+    from aobana.search.furigana import calculate_display_length
+    want = array("q")
+    want.frombytes(ids)
+    conn = sqlite3.connect(Path(db_path).as_uri() + "?mode=ro", uri=True)
+    conn.execute("PRAGMA query_only=ON")
+    abort_flag = engine._WorkerAbort() if engine._SCAN_WORKER_CANCEL is not None else [False]
+    conn.set_progress_handler(lambda: 1 if abort_flag[0] else 0, 5000)
+    out_ids, out_lens = array("q"), array("q")
+    try:
+        for k in range(0, len(want), 500):
+            if abort_flag[0]:
+                return None
+            part = want[k:k + 500].tolist()
+            for rowid, line in conn.execute(_drawn_sql(table, len(part)), part):
+                out_ids.append(rowid)
+                out_lens.append(calculate_display_length(line, m_type))
+        return out_ids.tobytes(), out_lens.tobytes()
+    except sqlite3.OperationalError as e:
+        if "interrupted" in str(e):
+            return None
+        raise
+    finally:
+        conn.close()
+
+
+def _drawn_on_pool(conn, table, m_type, engine, want, abort_flag, workers, got):
+    db_path = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), "")
+    if not db_path or not engine._take_pool_lock(abort_flag):
+        return
+    width = -(-len(want) // min(workers * 4, len(want)))
+    futures = None
+    try:
+        try:
+            pool = engine._search_pool(workers)
+            futures = [pool.submit(_drawn_part, db_path, table, m_type, array("q", want[k:k + width]).tobytes())
+                       for k in range(0, len(want), width)]
+        except (ImportError, OSError, NotImplementedError, BrokenProcessPool):
+            return
+        for i, future in enumerate(futures):
+            while True:
+                if abort_flag and abort_flag[0]:
+                    raise Fallback("aborted")
+                try:
+                    out = future.result(timeout=0.2)
+                except concurrent.futures.TimeoutError:
+                    continue
+                except Exception:
+                    out = None
+                break
+            futures[i] = None
+            if out is not None:
+                ids, lens = array("q"), array("q")
+                ids.frombytes(out[0])
+                lens.frombytes(out[1])
+                got.update(zip(ids, lens))
+    finally:
+        try:
+            engine._search_pool_done(futures)
+        finally:
+            engine._give_pool_lock()
+
+
+# The longest a page's small reads hold a database's file: an index run waits to write meanwhile
+HELD_S = 1.0
+
+
+@contextlib.contextmanager
+def _held(conns):
+    mine = [c for c in conns if c is not None and not c.in_transaction]
+    since = time.monotonic()
+
+    def let_go():
+        for c in mine:
+            if c.in_transaction:
+                c.rollback()
+
+    def turn():
+        nonlocal since
+        if mine and time.monotonic() - since >= HELD_S:
+            let_go()
+            for c in mine:
+                c.execute("BEGIN")
+            since = time.monotonic()
+
+    try:
+        for c in mine:
+            c.execute("BEGIN")
+        yield turn
+    finally:
+        let_go()
+        mine.clear()
 
 
 class _Table:
     def __init__(self, tidx, table, conn, m_type, where_sql, params, pass1, cols_sql, engine, abort_flag, heard=None,
-                 read=None):
+                 read=None, workers=1, deadline=None, turn=lambda: None):
         self.tidx, self.table, self.conn, self.m_type = tidx, table, conn, m_type
         self.abort_flag = abort_flag
+        self.turn = turn
         self.pass1, self.cols_sql, self.engine = pass1, cols_sql, engine
         self.by_len = {}
         # raw folder -> [lean, first rowid] of the bands read; length -> True when every folder of
         # the band is read, else the set of folders read
         self.kept = {}
         self.done = {}
-        runs = engine._count_runs_of(conn, m_type)
+        runs = folder_counts._count_runs_of(conn, m_type)
         if runs is None:
             raise Fallback("no runs")
         self.starts, self.ends, self.names = runs[0], runs[1], runs[2]
         self.by_name = {}
+        self._extra_by_name = None
         for lo, hi, name in zip(self.starts, self.ends, self.names):
             self.by_name.setdefault(name, []).append((lo, hi))
         native = _native_rows(conn, engine.db_fingerprint(conn)) if m_type == "subs" else set()
-        drawn = _drawn_lengths(conn, table, m_type, engine) if m_type == "epub" else {}
         # Every matched row's rowid and stored length in two arrays, read in C. A length of 255 or
         # more, none stored, or a row that may hold native ruby reads 255 here and is placed below.
         if read is not None:
@@ -101,16 +313,16 @@ class _Table:
             rowids, lens = read
         else:
             try:
-                rowids, lens = engine._matched(conn, table, where_sql, params, abort_flag, True, heard)
+                rowids, lens = folder_counts._matched(conn, table, where_sql, params, abort_flag, True, heard)
             except engine._Aborted:
                 raise Fallback("aborted")
             except engine._Shape:
                 raise Fallback("a rowid outside the length map")
-            if not engine.ascending(rowids):
+            if not folder_counts.ascending(rowids):
                 raise Fallback("rowids not ascending")
         if heard is not None:
             spans = sorted(heard)
-            if not engine._runs_disjoint([a for a, _ in spans], [b for _, b in spans]):
+            if not folder_counts._runs_disjoint([a for a, _ in spans], [b for _, b in spans]):
                 raise Fallback("book runs overlap")
             kept_ids, kept_lens = array("q"), bytearray()
             for lo, hi in spans:
@@ -131,25 +343,31 @@ class _Table:
         self.rowids, self.lens = rowids, lens
         self.extra = {}
         unknown = []
-        odd = [m.start() for m in _BYTE[255].finditer(lens)]
-        if odd:
-            ids = [rowids[p] for p in odd]
-            stored = {}
-            for k in range(0, len(ids), 500):
-                part = ids[k:k + 500]
-                stored.update(conn.execute(
-                    f"SELECT rowid, chars FROM line_lengths WHERE rowid IN ({','.join('?' * len(part))})", part))
-            for rowid in ids:
+        # The rows placed below, in arrays, their stored lengths read 500 at a time: a list and a dict
+        # of every one held gigabytes on a common word
+        ids = array("q", (rowids[m.start()] for m in _BYTE[255].finditer(lens)))
+        need = array("q")
+        for k in range(0, len(ids), 500):
+            part = ids[k:k + 500].tolist()
+            stored = dict(conn.execute(
+                f"SELECT rowid, chars FROM line_lengths WHERE rowid IN ({','.join('?' * len(part))})", part))
+            for rowid in part:
                 chars = stored.get(rowid)
                 if chars is None:
-                    chars = drawn.get(rowid)
-                    if chars is None:
-                        unknown.append(rowid)
-                        continue
+                    need.append(rowid)
                 elif rowid in native:
                     unknown.append(rowid)
-                    continue
-                self.extra.setdefault(chars, array("q")).append(rowid)
+                else:
+                    self.extra.setdefault(chars, array("q")).append(rowid)
+        if len(need):
+            drawn = (_drawn_lengths(conn, table, m_type, engine, need, abort_flag, workers, deadline).lengths_of(need)
+                     if m_type == "epub" else ((rowid, None) for rowid in need))
+            for rowid, chars in drawn:
+                if chars is None:
+                    unknown.append(rowid)
+                else:
+                    self.extra.setdefault(chars, array("q")).append(rowid)
+            unknown.sort()
         self.matched = len(rowids)
         self.extra_lengths = set()
         self.log = []
@@ -162,10 +380,11 @@ class _Table:
     def _read(self, rowids):
         out = []
         for i in range(0, len(rowids), 500):
+            self.turn()
             part = rowids[i:i + 500]
             out.extend(self.conn.execute(
                 f"SELECT {self.cols_sql} WHERE {self.table}.rowid IN ({','.join('?' * len(part))})", list(part)))
-            self.engine._lazy_tick(self.abort_flag, len(part))
+            progress._lazy_tick(self.abort_flag, len(part))
         out.sort(key=lambda r: r[0])
         return out
 
@@ -233,7 +452,31 @@ class _Table:
             return
         rowids = self._rowids_in(length, want)
         self._keep(self._read_fold(rowids, length) if len(rowids) else [])
-        self.done[length] = skip | set(want)
+        # Grown in place: a copy a title made it grow with the titles read before
+        if done is None:
+            done = self.done[length] = set()
+        done.update(want)
+
+    def lengths_of(self, folders):
+        if self._extra_by_name is None:
+            runs = sorted(zip(self.starts, self.ends, self.names))
+            firsts = [lo for lo, _, _ in runs]
+            by = {}
+            for length, ids in self.extra.items():
+                for rowid in ids:
+                    k = bisect.bisect_right(firsts, rowid) - 1
+                    if k >= 0 and rowid <= runs[k][1]:
+                        by.setdefault(runs[k][2], set()).add(length)
+            self._extra_by_name = by
+        out = set()
+        for f in folders:
+            for lo, hi in self.by_name.get(f, ()):
+                out.update(self.lens[bisect.bisect_left(self.rowids, lo):bisect.bisect_right(self.rowids, hi)])
+        # 255 in the lengths array is a row placed below; one of length 255 is in `extra`
+        out.discard(255)
+        for f in folders:
+            out |= self._extra_by_name.get(f, set())
+        return out
 
     def _keep(self, items):
         for item in items:
@@ -283,6 +526,7 @@ class _Entry:
             ls = sorted(lengths, reverse=True)
             self.steps = [[L] for L in ls]
             self.bounds = ls
+        self.step_of = {L: i for i, step in enumerate(self.steps) for L in step}
 
     def _key(self, item, tidx):
         lean = item[0]
@@ -314,6 +558,20 @@ class _Entry:
                     out.setdefault(t.tidx, set()).add(raw)
         return out
 
+    def chosen_count(self, counts, folder_keys):
+        if folder_keys is None:
+            return sum(counts.values())
+        picked = {}
+        for key in folder_keys:
+            media, raw = split_folder_key(key)
+            picked.setdefault(raw, set()).update({media} if media else self.folder_media.get(raw, set()))
+        total = 0
+        for key, n in counts.items():
+            media, raw = split_folder_key(key)
+            if picked.get(raw, set()) & ({media} if media else self.folder_media.get(raw, set())):
+                total += n
+        return total
+
     def ordered(self, need, folder_keys=None):
         memo = self.memo.get(None if folder_keys is None else tuple(folder_keys))
         if memo is None:
@@ -325,6 +583,8 @@ class _Entry:
         scope = self._scope(folder_keys)
         live = [(t, None if scope is None else scope.get(t.tidx)) for t in self.tables]
         live = [(t, f) for t, f in live if scope is None or f]
+        # The chosen titles' lengths: a step that holds none of their rows is passed, not read
+        present = None if scope is None else set().union(*(t.lengths_of(f) for t, f in live))
 
         def take():
             for t, folders in live:
@@ -342,10 +602,20 @@ class _Entry:
                 (settled if self._final(x[2], step) else keep).append(x)
             pending[:] = keep
             settled.sort(key=lambda x: x[0])
+            if len(settled) > 1:
+                # Lines of one score, or of one length under 短い順 and 長い順, are read in one step
+                # and settle together, so their turns are whole
+                settled = [settled[i] for i in take_turns(
+                    [x[2][_LEAN_SCORE if self.sort == "recommended" else _LEAN_CHARS] for x in settled],
+                    [x[2][_LEAN_MEDIA] for x in settled],
+                    [x[2][_LEAN_FOLDER] for x in settled])]
             final.extend(settled)
             if len(final) >= need or step >= len(self.steps):
                 memo["step"] = step
                 return final[:need]
+            if present is not None:
+                ahead = [self.step_of[L] for L in present if self.step_of.get(L, -1) >= step]
+                step = min(ahead) if ahead else max(step, len(self.steps) - 1)
             for L in self.steps[step]:
                 for t, folders in live:
                     t.open(L, folders)
@@ -413,11 +683,30 @@ def _keep_entry(key, tkey, entry):
             del _SHARED[k]
 
 
+def _few_rows(ctx):
+    total = 0
+    for table, conn, _ in ctx["targets"]:
+        if conn is None:
+            continue
+        if ctx["abort_flag"] and ctx["abort_flag"][0]:
+            return True
+        wheres, params, _ = ctx["build_where"](table)
+        if not wheres or "MATCH" not in wheres[0]:
+            return False
+        # An index without a column the search reads fails here, as it did in the count: the scan
+        # after this one reads such an index as empty
+        conn.execute(f"SELECT 1 FROM {table} WHERE {' AND '.join(wheres)} LIMIT 0", params)
+        total += folder_counts._rows_up_to(conn, table, wheres[0], params[:wheres[0].count("?")])
+        if total >= MIN_ROWS:
+            return False
+    return True
+
+
 def try_page(ctx):
     eng = ctx["engine"]
     if ctx["r_terms"] or ctx["r_neg"] or ctx["neg_info"] or ctx["is_exact_phrase"] or ctx["literal_terms"]:
         return None
-    if ctx["bound"] or ctx["learn_mode"] is not None or ctx["file"]:
+    if ctx["bound"] or ctx["learn_mode"] is not None or ctx["file"] or ctx.get("wild"):
         return None
     if ctx["sort"] not in ("recommended", "asc", "desc"):
         return None
@@ -430,8 +719,10 @@ def try_page(ctx):
     for table, conn, m_type in ctx["targets"]:
         if conn is None:
             continue
-        if not line_repeats.ready(conn, m_type) or not utils.has_line_lengths(conn):
-            return None
+        # Six statements a database for each page of results: one lock of its file, not six
+        with paths.one_read(conn):
+            if not line_repeats.ready(conn, m_type) or not utils.has_line_lengths(conn):
+                return None
     key = ctx["cache_key"]
     # The result cache's key names the sort third (result_cache._result_cache_key)
     tkey = key[:2] + key[3:] if isinstance(key, tuple) and len(key) > 2 and key[2] == ctx["sort"] else None
@@ -444,22 +735,25 @@ def try_page(ctx):
     if entry is None and shared is not None:
         STATS["shared"] = STATS.get("shared", 0) + 1
         entry = _Entry(shared, ctx["sort"], ctx["colliding"], eng)
-        with entry.lock:
+        with entry.lock, _held(now.values()) as turn:
             # The tables were read through the other sort's request, whose connections are closed
             for t in entry.tables:
-                t.conn = now[t.table]
+                t.conn, t.turn = now[t.table], turn
+                t.abort_flag = ctx["abort_flag"]
             entry.order = entry.title_order()
         _keep_entry(key, tkey, entry)
     if entry is not None:
         # Counted before: no count to time the bands by, so no estimate
-        eng._lazy_counted(ctx["abort_flag"], reused=True)
+        progress._lazy_counted(ctx["abort_flag"], reused=True)
     if entry is None:
+        if _few_rows(ctx):
+            return None
         kept = {}
         got = eng.folder_match_counts(
             ctx["dbs"], ctx["q"], exact=ctx["exact"], db_epub=ctx["db_epub"], media=ctx["media"],
             db_manga=ctx["db_manga"], abort_flag=ctx["abort_flag"], search_workers=ctx["search_workers"],
             search_delay=ctx["search_delay"], search_started=ctx["search_started"], sort=ctx["sort"], keep=kept)
-        eng._lazy_counted(ctx["abort_flag"])
+        progress._lazy_counted(ctx["abort_flag"])
         # The bar is the rows a scan would read: under ♪ a scan reads every matched row's book to
         # keep a few, while the count reads the heard books' rowid runs alone
         scanned = kept.pop("_read", 0)
@@ -476,6 +770,7 @@ def try_page(ctx):
                                          or m_type == "epub" and eng.db_fingerprint(conn) not in _DRAWN)
                    for _, conn, m_type in ctx["targets"])
         eng._lazy_step(ctx["abort_flag"], "tables", tied=tied, cold=cold)
+        deadline = None if ctx["search_started"] is None else ctx["search_started"] + ctx["search_delay"]
         tables = []
         for tidx, (table, conn, m_type) in enumerate(ctx["targets"]):
             if conn is None:
@@ -488,31 +783,34 @@ def try_page(ctx):
                 n_before = sum(w.count("?") for w in wheres[:at])
                 params = params[:n_before] + params[n_before + 1:]
                 wheres = wheres[:at] + wheres[at + 1:]
-                heard = eng.heard_spans(conn)
+                heard = folder_counts.heard_spans(conn)
             cols_sql = eng._scan_columns(conn, table, False)
             where_sql = " AND ".join(wheres)
             pre = kept.get(table)
             read = pre[2:] if pre is not None and pre[0] == where_sql and pre[1] == list(params) else None
             STATS["reused"] = STATS.get("reused", 0) + (read is not None)
             tables.append(_Table(tidx, table, conn, m_type, where_sql, params, ctx["pass1"],
-                                 cols_sql, eng, ctx["abort_flag"], heard, read))
+                                 cols_sql, eng, ctx["abort_flag"], heard, read, workers=ctx["search_workers"],
+                                 deadline=deadline))
         folder_media = ctx["folder_media"] or eng._folder_list_for(ctx["targets"], ctx["abort_flag"])[1]
         entry = _Entry(_Shared(tables, counts, folder_media), ctx["sort"], ctx["colliding"], eng)
         flag = ctx["abort_flag"]
-        with entry.lock:
+        with entry.lock, _held(now.values()) as turn:
+            for t in entry.tables:
+                t.turn = turn
             eng._lazy_step(flag, "order", tied=tied, bands=entry.bands_ahead(
                 ctx["offset"] + ctx["limit"], sorted(ctx["folder_set"]) if ctx["folder_set"] else None))
-            entry.order = entry.title_order(lambda: eng._lazy_step_tick(flag))
+            entry.order = entry.title_order(lambda: progress._lazy_step_tick(flag))
         _keep_entry(key, tkey, entry)
         counted = True
     else:
         counted = False
     folder_keys = sorted(ctx["folder_set"]) if ctx["folder_set"] else None
     offset, limit = ctx["offset"], ctx["limit"]
-    with entry.lock:
+    with entry.lock, _held(now.values()) as turn:
         for t in entry.tables:
-            t.conn = now[t.table]
-            # This request's flag: its reads count toward its own progress line (engine._lazy_tick)
+            t.conn, t.turn = now[t.table], turn
+            # This request's flag: its reads count toward its own progress line (progress._lazy_tick)
             t.abort_flag = ctx["abort_flag"]
         if counted:
             eng._lazy_step(ctx["abort_flag"], "bands", rows=entry.bands_ahead(offset + limit, folder_keys))
@@ -528,9 +826,4 @@ def try_page(ctx):
     if rows is None:
         return None
     counts = {k: entry.counts[k] for k in entry.order}
-    if folder_keys is None:
-        n_valid = sum(counts.values())
-    else:
-        chosen = set(folder_keys)
-        n_valid = sum(n for k, n in counts.items() if k in chosen)
-    return rows, counts, n_valid
+    return rows, counts, entry.chosen_count(counts, folder_keys)

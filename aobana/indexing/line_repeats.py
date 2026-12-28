@@ -5,10 +5,11 @@ import sqlite3
 import time
 from pathlib import Path
 
+from aobana.media import TABLE, shape
 from aobana.search.result_cache import _result_folder
 
 VERSION = '1'
-TABLES = {'subs': 'subtitles', 'epub': 'epubs', 'manga': 'manga', 'custom': 'custom', 'audio': 'audio'}
+TABLES = dict(TABLE)
 POOL_MIN_ROWS = 2_000_000
 SAVE_EVERY = 30.0
 
@@ -17,10 +18,26 @@ def _key(table):
     return f"{table}_repeats_stamp"
 
 
+def row_count(conn, table):
+    queries = {"subtitles": "SELECT COUNT(*), SUM(lines) FROM source_ranges",
+               "epubs": "SELECT COUNT(*), SUM(lines) FROM chapters",
+               "custom": "SELECT COUNT(*), SUM(lines) FROM sources",
+               "audio": "SELECT COUNT(*), SUM(lines) FROM sources"}
+    # A medium shaped like Custom counts its sources as Custom does
+    queries.update({t: queries["custom"] for m, t in TABLES.items() if shape(m) == "custom"})
+    try:
+        got = conn.execute(queries[table]).fetchone() if table in queries else None
+    except sqlite3.OperationalError:
+        got = None
+    if got is None:
+        got = conn.execute(f"SELECT COUNT(*) FROM {table}_docsize").fetchone()
+    return ":".join(str(v or 0) for v in got)
+
+
 def _stamp(conn, table):
     top = conn.execute(f"SELECT MAX(id) FROM {table}_content").fetchone()[0] or 0
     n, high = conn.execute("SELECT COUNT(*), MAX(id) FROM sources").fetchone()
-    return f"{VERSION}:{top}:{n}:{high or 0}"
+    return f"{VERSION}:{top}:{n}:{high or 0}:{row_count(conn, table)}"
 
 
 def ready(conn, media):
@@ -59,15 +76,16 @@ def _titles(conn, media):
     elif media == 'epub':
         rows = conn.execute("SELECT c.source_id, s.file_hash, c.file, c.first_rowid, c.last_rowid "
                             "FROM chapters c JOIN sources s ON s.id = c.source_id")
-    elif media == 'custom':
+    elif shape(media) == 'custom':
+        table = TABLES[media]
         names = {i: (h, kind) for i, h, kind in conn.execute("SELECT id, file_hash, kind FROM sources")}
-        voiced = 'audio' in {r[1] for r in conn.execute("PRAGMA table_info(custom_lines)")}
+        voiced = 'audio' in {r[1] for r in conn.execute(f"PRAGMA table_info({table}_lines)")}
         rows = []
-        clip = ("EXISTS (SELECT 1 FROM custom_lines WHERE rowid BETWEEN g.lo AND g.hi AND audio IS NOT NULL)"
+        clip = (f"EXISTS (SELECT 1 FROM {table}_lines WHERE rowid BETWEEN g.lo AND g.hi AND audio IS NOT NULL)"
                 if voiced else "0")
         for sid, lo, hi, file, has_clip in conn.execute(
                 f"SELECT g.c0, g.lo, g.hi, c.c1, {clip} FROM (SELECT c0, MIN(id) AS lo, MAX(id) AS hi"
-                " FROM custom_content GROUP BY c0) g JOIN custom_content c ON c.id = g.lo ORDER BY g.c0").fetchall():
+                f" FROM {table}_content GROUP BY c0) g JOIN {table}_content c ON c.id = g.lo ORDER BY g.c0").fetchall():
             file_hash, kind = names.get(sid, ('', ''))
             if kind not in ('txt', 'md') or has_clip:
                 by_line.add(_result_folder(media, file))
@@ -80,7 +98,10 @@ def _titles(conn, media):
             "SELECT id, file_hash, title, volume FROM sources")}
         rows = [(sid, *names[sid], lo, hi) for lo, hi, sid in book_spans(conn)]
     else:
-        names = {i: (h, rel) for i, h, rel in conn.execute("SELECT id, file_hash, relpath FROM sources")}
+        # A manga volume's rows are named by their key, series\volume, as the audiobook's: its
+        # relpath has the OS's separator, and a loose volume's series is the title inside it
+        names = {i: (h, title + chr(92) + volume) for i, h, title, volume in conn.execute(
+            "SELECT id, file_hash, title, volume FROM sources")}
         rows = ((sid, *names.get(sid, ('', str(sid))), lo, hi) for sid, lo, hi in conn.execute(
             "SELECT c0, MIN(id), MAX(id) FROM manga_content GROUP BY c0"))
     for sid, file_hash, file, lo, hi in rows:
@@ -228,8 +249,17 @@ def build(conn, media, db_path=None, workers=1, stop=lambda: False, progress=lam
     order = sorted(todo, key=lambda t: todo[t][0][2])
     spans_of = {t: [(lo, hi) for _, _, lo, hi in todo[t]] for t in order}
     stopped = False
+    pool = None
     if workers > 1 and db_path and total >= POOL_MIN_ROWS:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+        # Where no process pool can be made (Termux), one process, as preparation.bounded_map does
+        try:
+            from aobana.utils import end_with_parent
+            pool = concurrent.futures.ProcessPoolExecutor(max_workers=workers, initializer=end_with_parent)
+        except (ImportError, OSError, NotImplementedError) as e:
+            from aobana.utils import say
+            say(f'PARALLEL_OFF {type(e).__name__}: {e}')
+    if pool is not None:
+        with pool:
             pending = {pool.submit(_marks_of, str(db_path), table, spans_of[t]): t for t in order}
             try:
                 for fut in concurrent.futures.as_completed(pending):

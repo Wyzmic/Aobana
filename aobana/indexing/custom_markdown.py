@@ -2,7 +2,6 @@ import html
 import re
 import unicodedata
 
-LINK = re.compile(r'(!?)\[((?:\\.|[^\]\\])*)\]\(\s*(<[^>]*>|(?:\\.|[^()\\]|\([^()]*\))*)\s*\)')
 REFERENCE = re.compile(r'^ {0,3}\[([^]]+)\]:\s*(\S+)(?:\s+.*)?$')
 PREFIX = re.compile(r'^\s*(?:>\s*)*(?:(?:[-+*]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?')
 HEADING = re.compile(r'^ {0,3}(#{1,6})(?:[ \t]+|$)(.*?)(?:[ \t]+#+[ \t]*)?$')
@@ -127,20 +126,15 @@ def _target(value):
 
 
 def links(text):
-    fenced = None
     text = _blank_comments(text.lstrip('﻿'))
     lines = text.splitlines()
     lines = lines[_front_matter(lines):]
-    references = {m[1].casefold(): m[2] for line in lines if (m := REFERENCE.match(line)) and not FOOTNOTE.match(line)}
-    for line in lines:
-        fence = re.match(r'^\s*(`{3,}|~{3,})', line)
-        if fence:
-            if fenced is None:
-                fenced = fence[1][0]
-            elif fence[1][0] == fenced:
-                fenced = None
-            continue
-        if fenced or REFERENCE.match(line):
+    code = _fenced(lines)
+    references = {m[1].casefold(): m[2] for index, line in enumerate(lines)
+                  if index not in code and (m := REFERENCE.match(line)) and not FOOTNOTE.match(line)}
+    # A code block by parse's own rule (_fenced), the fence lines too: what shows as code links nothing
+    for index, line in enumerate(lines):
+        if index in code or FENCE_LINE.match(line) or REFERENCE.match(line):
             continue
         value = PREFIX.sub('', line).strip()
         for match in scan_links(value):
@@ -152,11 +146,29 @@ def links(text):
                 yield _label(match[1]), target, match.span() == (0, len(value))
 
 
+FENCE_LINE = re.compile(r'^ {0,3}(`{3,}|~{3,})')
+
+
+def _fenced(lines):
+    # The lines inside a fenced code block, by parse's own rule for where a fence opens and closes.
+    inside, fenced = set(), None
+    for index, raw in enumerate(lines):
+        fence = re.match(r'^ {0,3}(`{3,}|~{3,})', raw)
+        if fence and fenced is None:
+            fenced = (fence[1][0], len(fence[1]))
+        elif fence and fence[1][0] == fenced[0] and len(fence[1]) >= fenced[1] and not raw.strip()[len(fence[1]):].strip():
+            fenced = None
+        elif fenced:
+            inside.add(index)
+    return inside
+
+
 def containers(lines, navigation):
     hidden, headings = set(), {}
+    code = _fenced(lines)
     for index in range(len(lines) - 1, -1, -1):
         match = re.match(r'^(\s*)(?:[-+*]|\d+[.)])\s+(.+)$', lines[index])
-        if not match or RULE.match(lines[index]):
+        if not match or RULE.match(lines[index]) or index in code:
             continue
         indent = len(match[1].expandtabs(4))
         children = []
@@ -193,7 +205,9 @@ def parse(text, title, navigation=(), blocks=False):
     erased = {i for i, (a, b) in enumerate(zip(source, original)) if a.strip() and not b.strip()} if len(source) == len(original) else set()
     start = _front_matter(original)
     original = [''] * start + original[start:]
-    references = {m[1].casefold(): m[2] for line in original if (m := REFERENCE.match(line)) and not FOOTNOTE.match(line)}
+    code = _fenced(original)
+    references = {m[1].casefold(): m[2] for index, line in enumerate(original)
+                  if index not in code and (m := REFERENCE.match(line)) and not FOOTNOTE.match(line)}
     hidden_containers, list_headings = containers(original, navigation)
     rows, sections = [], [(0, None, 0)]
     section, heading, gap, first_heading, fenced = 0, None, 0, True, None

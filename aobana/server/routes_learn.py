@@ -1,3 +1,5 @@
+import re
+
 from flask import jsonify, request
 from aobana.server import app as server
 
@@ -11,7 +13,8 @@ def _known_words_input():
 
     def num(key):
         value = form.get(key, "")
-        return int(value) if value.lstrip("-").isdigit() else None
+        # ASCII digits only, one minus at most: "--5" and "²" passed isdigit and int() raised, a 500
+        return int(value) if re.fullmatch(r"-?[0-9]+", value) else None
 
     options = {"column": num("column"), "reading_column": num("reading_column"),
                "migaku_known": form.get("migaku_known") == "1"}
@@ -51,6 +54,27 @@ def api_known_words_import():
     return jsonify({"ok": True, "source": got, **known_words.status()})
 
 
+@app.route("/api/known-words/kana", methods=["POST"])
+def api_known_words_kana():
+    server._require_page()
+    from aobana.search import known_words
+    body = request.get_json(silent=True) or {}
+    error = known_words.set_kana(body.get("on"), body.get("single", False))
+    if error:
+        return jsonify({"error": error}), 400
+    return jsonify({"ok": True, **known_words.status()})
+
+
+@app.route("/api/known-words/ruby-notice-dismiss", methods=["POST"])
+def api_known_words_ruby_notice_dismiss():
+    server._require_page()
+    from aobana.search import known_words
+    error = known_words.dismiss_ruby_notice()
+    if error:
+        return jsonify({"error": error}), 500
+    return jsonify({"ok": True, **known_words.status()})
+
+
 @app.route("/api/known-words/<sid>", methods=["DELETE"])
 def api_known_words_source(sid):
     server._require_page()
@@ -87,7 +111,7 @@ def api_anki_fields():
     from aobana.search import anki_link
     body = request.get_json(silent=True) or {}
     ids = body.get("decks") if isinstance(body.get("decks"), list) else []
-    if not all(isinstance(d, int) or (isinstance(d, str) and d.isdigit()) for d in ids):
+    if not all(isinstance(d, int) or (isinstance(d, str) and d.isascii() and d.isdigit()) for d in ids):
         return jsonify({"error": "anki_bad_choice"}), 400
     return _anki_call(anki_link.note_types, ids, body.get("subdecks", True) is not False)
 

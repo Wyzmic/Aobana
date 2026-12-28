@@ -12,12 +12,14 @@ FLAG = "--rebuild"
 NO_SWAP_FLAG = "--no-swap"
 
 
-def main(run, db, argv, allow_removal):
+def main(run, db, argv, allow_removal, after_swap=None):
     result = run(rebuild=True, allow_removal=allow_removal)
     if result == "refused":
         return run(outdated=True, allow_removal=allow_removal)
     if result == "rebuilt" and NO_SWAP_FLAG not in argv:
         swap(db)
+        if after_swap:
+            after_swap()
     elif result != "rebuilt":
         discard(db)
 
@@ -31,7 +33,9 @@ def done_path(db):
 
 
 def wanted(db, media) -> bool:
-    if not os.path.isfile(db):
+    # An audiobook read again in place keeps the silence and loudness of audio that has not changed,
+    # which take far longer to find again than the text takes to read
+    if media == "audio" or not os.path.isfile(db):
         return False
     try:
         with closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
@@ -108,9 +112,17 @@ def swap(db):
     for attempt in range(60):
         try:
             os.replace(path(db), db)
-            os.remove(done_path(db))
-            return
+            break
         except PermissionError:
             if attempt == 59:
                 raise
+            time.sleep(0.5)
+    # The marker on its own: a hold on it never moves the new index again; one left over goes at the next rebuild
+    for attempt in range(60):
+        try:
+            os.remove(done_path(db))
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
             time.sleep(0.5)

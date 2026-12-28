@@ -9,7 +9,9 @@ import sqlite3
 import sys
 import threading
 import unicodedata
+import weakref
 from datetime import datetime
+from aobana.media import CODED as MEDIA_NAMES, TABLE as _MEDIA_TABLE, shape as _shape, widen as _widen
 
 _HW_DAKU_MAP = {
     'ｶﾞ': 'ガ', 'ｷﾞ': 'ギ', 'ｸﾞ': 'グ', 'ｹﾞ': 'ゲ', 'ｺﾞ': 'ゴ',
@@ -47,20 +49,21 @@ RUBY_BASE_RE = rf"(?:{KANJI_PATTERN}|{ALPHA_PATTERN})"
 _SPACED_KANJI_BASE = rf"[{KANJI_CHARS}]+(?:[ 　][{KANJI_CHARS}]+)+"
 _SUBS_BOUNDED_READING = rf'(?:{KANA_RE}|[●•]+|[ぁ-ゖァ-ヺー︱]+)'
 RUBY_RE = re.compile(rf'(?:(?:｜｜|[｜|])((?<=｜｜)[^()\n\r\t]+?|{_SPACED_KANJI_BASE}|[^()\n\r\t 　]+?)|({RUBY_BASE_RE}))\(((?(1){_SUBS_BOUNDED_READING}|{KANA_RE}))\)')
-BOOK_RUBY_RE = re.compile(rf'(?:｜([^()｜\n\r\t]+?)|(?!)({RUBY_BASE_RE}))\(({KANA_RE})\)')
-BOOK_BAR_RUBY_RE = re.compile(rf'｜([^()｜\n\r\t]+?)\((?![^()\n\r]*[{KANJI_CHARS}])[^()\n\r]*\)')
+BOOK_RUBY_BASE = r'[^()｜\n\r\t]'
+BOOK_RUBY_RE = re.compile(rf'(?:｜({BOOK_RUBY_BASE}+?)|(?!)({RUBY_BASE_RE}))\(({KANA_RE})\)')
+BOOK_BAR_RUBY_RE = re.compile(rf'｜({BOOK_RUBY_BASE}+?)\((?![^()\n\r]*[{KANJI_CHARS}])[^()\n\r]*\)')
 
 NATIVE_TAG_RE = re.compile(r'[<＜]\s*/?\s*(?:ruby|rb|rt|rp)\b[^>＞]*[>＞]', re.I)
 NATIVE_ENCODED_TAG_RE = re.compile(r'&lt;\s*/?\s*(?:ruby|rb|rt|rp)\b.*?&gt;', re.I)
 NATIVE_RUBY_RE = re.compile(r'<ruby\b[^>]*>(.*?)</ruby\s*>', re.I | re.S)
 NATIVE_RB_RE = re.compile(r'<rb\b[^>]*>(.*?)</rb\s*>', re.I | re.S)
 NATIVE_PAIR_RE = re.compile(r'<rb\b[^>]*>(.*?)</rb\s*>\s*<rt\b[^>]*>(.*?)</rt\s*>', re.I | re.S)
-NATIVE_RB_LABEL_RE = re.compile(r'[（(]\s*<rb\b[^>]*>(.*?)</rb\s*>([ぁ-ゖー 　]+|[ァ-ヺー 　]+)[）)]', re.I)
-NATIVE_RB_TAIL_RE = re.compile(r'[ぁ-ゖァ-ヺーｰﾞﾟ 　]+')
+NATIVE_RB_LABEL_RE = re.compile(r'[（(]\s*<rb\b[^>]*>(.*?)</rb\s*>([ぁ-ゖー 　]+|[ァ-ヺー 　]+|[ｦ-ﾟ 　]+)[）)]', re.I)
+NATIVE_RB_TAIL_RE = re.compile(r'[ぁ-ゖァ-ヺーｦ-ﾟ 　]+')
 
 
 def ruby_re_for(media: str):
-    if media in ('custom', 'audio'):
+    if _shape(media) in ('custom', 'audio'):
         return re.compile(r'(?!)')
     return BOOK_RUBY_RE if media in ('epub', 'manga') else RUBY_RE
 
@@ -90,9 +93,6 @@ def custom_ruby(line):
     return ''.join(parts), marks, readings
 
 
-MEDIA_NAMES = ('subs', 'epub', 'manga', 'custom', 'audio')
-
-
 def media_connections(dbs, db_epub=None, db_manga=None):
     if isinstance(dbs, dict):
         return dbs
@@ -116,16 +116,22 @@ def media_wanted(media):
     return tuple(m for m in MEDIA_NAMES if media_has(media, m))
 
 
-BOOK_DISPLAY_RUBY_RE = re.compile(
-    rf'(?:｜([^()｜\n\r\t]+?)\(|([{KANJI_CHARS}]+)[（(])({KANA_RE})[）)]')
+def _book_display_ruby(bar_reading=None):
+    reading = KANA_RE if bar_reading is None else rf'(?(1){bar_reading}|{KANA_RE})'
+    return re.compile(rf'(?:｜({BOOK_RUBY_BASE}+?)\(|([{KANJI_CHARS}]+)[（(])({reading})[）)]')
+
+
+BOOK_DISPLAY_RUBY_RE = _book_display_ruby('[^()]+')
+BOOK_KANA_RUBY_RE = _book_display_ruby()
 GLOSS_KANA_RE = re.compile(r'[ぁ-ゖァ-ヺー・]+(?:[ 　]+[ぁ-ゖァ-ヺー・]+)*')
 GLOSS_KANA_ONE_SCRIPT_RE = re.compile(r'[ァ-ヺー・]+(?:[ 　]+[ァ-ヺー・]+)*|[ぁ-ゖー・]+(?:[ 　]+[ぁ-ゖー・]+)*')
 
 
 class GlossRuby:
 
-    def __init__(self, accept):
+    def __init__(self, accept, pattern=None):
         self.accept = accept
+        self.pattern = BOOK_DISPLAY_RUBY_RE if pattern is None else pattern
 
     def ok(self, m) -> bool:
         whole = m.group(0)
@@ -138,14 +144,14 @@ class GlossRuby:
                 and self.accept(m))
 
     def finditer(self, text):
-        return (m for m in BOOK_DISPLAY_RUBY_RE.finditer(text) if self.ok(m))
+        return (m for m in self.pattern.finditer(text) if self.ok(m))
 
     def sub(self, repl, text):
         def one(m):
             if not self.ok(m):
                 return m.group(0)
             return m.expand(repl) if isinstance(repl, str) else repl(m)
-        return BOOK_DISPLAY_RUBY_RE.sub(one, text)
+        return self.pattern.sub(one, text)
 
 
 SUBS_GLOSS_RE = re.compile(rf'(?:(?!)()|([{KANJI_CHARS}]+))（([ぁ-ゖァ-ヺー・ 　]+)）')
@@ -192,19 +198,40 @@ def _minus_run(chunk: str, follows: bool) -> str:
     return ('-' if set(chunk[:run]) == {'-'} else '－') + chunk[run:]
 
 
-def normalize_query(q: str) -> str:
-    chunks, current, quoted = [], [], False
-    for char in q:
+# What may stand before a minus that starts an exclusion inside a star term (_glued_minus): a
+# star, kana or a kanji. A Latin letter, a digit or a symbol keeps its hyphen (`*e-mail*`, `*^-^*`).
+_GLUE_BEFORE = re.compile(r'[*＊\u3040-\u30ff\u3400-\u9fff々〆]')
+
+
+def _glued_minus(chunk: str, starred: bool = False) -> list:
+    if not (starred or any(c in '*＊' for c in chunk)) or any(c in '"“”' for c in chunk):
+        return [chunk]
+    for at in range(1, len(chunk) - 1):
+        if (chunk[at] in '-－' and _GLUE_BEFORE.match(chunk[at - 1])
+                and chunk[:at].strip('*＊-－') and chunk[at + 1:].strip('*＊-－')):
+            return [chunk[:at]] + _glued_minus(chunk[at:], True)
+    return [chunk]
+
+
+def quoted_split(text: str):
+    terms, current, quoted = [], [], False
+    for char in text:
         if char in ('"', '“', '”'):
             quoted = not quoted
         if char.isspace() and not quoted:
             if current:
-                chunks.append(''.join(current))
+                terms.append(''.join(current))
                 current = []
         else:
             current.append(char)
     if current:
-        chunks.append(''.join(current))
+        terms.append(''.join(current))
+    return terms
+
+def normalize_query(q: str, exact: bool = False) -> str:
+    chunks = quoted_split(q)
+    if not exact:
+        chunks = [piece for chunk in chunks for piece in _glued_minus(chunk)]
     chunks = [_minus_run(chunk, at + 1 < len(chunks)) for at, chunk in enumerate(chunks)]
     out, at = [], 0
     while at < len(chunks):
@@ -282,8 +309,9 @@ def ruby_index_bases(matches, base_forms: str) -> list:
 
 SPACES_BEFORE_DASH_RE = re.compile('[ 　]{2,}(?=[―—])')
 
-def replace_until_fixed(text, rules):
-    text = SPACES_BEFORE_DASH_RE.sub(' ', text)
+def replace_until_fixed(text, rules, dash_spaces=True):
+    if dash_spaces:
+        text = SPACES_BEFORE_DASH_RE.sub(' ', text)
     if not _sources_re(rules).search(text):
         return text
     for _ in range(len(text) + 1):
@@ -383,13 +411,15 @@ AUDIO_STR_REPLACEMENTS = [
     ("」　", "」"), ("」 ", "」"), ("』　", "』"), ("』 ", "』"),
     ("）　", "）"), ("） ", "）"), ("〉　", "〉"), ("〉 ", "〉"),
     ("》　", "》"), ("》 ", "》"), ("】　", "】"), ("】 ", "】"),
+    ("〟　", "〟"), ("〟 ", "〟"), ("］　", "］"), ("］ ", "］"),
     ("……", "…"),
 ]
 AUDIO_DASH_RUN = re.compile('[―─—]{2,}')
 # A half-width ? or ! that a Japanese character stands before, or that kana or a kanji follows, is the
-# full-width one (ほんと!?, 言うな!! 」); beside Latin letters it stays (go!, watch?v=, minute?）).
+# full-width one (ほんと!?, 言うな!! 」, レベル１６６!?, 〝嘘〟!?); beside Latin letters and half-width
+# digits it stays (go!, watch?v=, minute?）, 2!).
 # The same on a query, so a search typed either way finds it (engine.media_query).
-AUDIO_MARK_RE = re.compile('(?<=[ぁ-ゟァ-ヿー㐀-鿿豈-﫿々〆〇～〜…‥―─、。「」『』（）〈〉《》【】？！])[?!]+'
+AUDIO_MARK_RE = re.compile('(?<=[ぁ-ゟァ-ヿー㐀-鿿豈-﫿々〆〇～〜…‥―─、。「」『』（）〈〉《》【】〟？！０-９])[?!]+'
                            '|[?!]+(?=[ぁ-ゟァ-ヿー㐀-鿿豈-﫿々〆〇])')
 _AUDIO_MARKS = str.maketrans({"?": "？", "!": "！"})
 
@@ -420,6 +450,16 @@ MANGA_WORD_REPLACEMENTS = {
     "みどりは緑星": "｜緑星(みどりぼし)",
     "口マ": "ロマ", "力ヤ": "カヤ", "力ネキ": "カネキ", "二シキ": "ニシキ", "二ムラ": "ニムラ", "ク口": "クロ",
     "十オト": "ナオト", "ヒナ夕": "ヒナタ", "夕ケミ": "タケミ",
+    # Kanji words misread by one look-alike, each read on the printed page; none is a word of its own
+    "吶術": "呪術", "喉術": "呪術", "徊戦": "廻戦", "襖戦": "廻戦", "襖軼": "廻戦", "廻軼": "廻戦", "映種": "喰種", "啖種": "喰種", "喚種": "喰種", "喧種": "喰種", "唸種": "喰種",
+    "抽者": "拙者", "描者": "拙者", "淮特": "准特", "推特等": "准特等", "推特評捜査": "准特等捜査", "維特等": "准特等", "淮将": "准将",
+    "携等捜査": "特等捜査", "援査官": "捜査官", "攫査官": "捜査官", "携査": "捜査", "娼集": "編集", "卍薈": "卍會", "屈史": "歴史",
+    "緊破": "撃破", "緊退": "撃退", "緊走": "暴走", "緊栄": "繁栄", "緊丸": "睾丸", "熕悩": "煩悩", "痙囚": "殛囚", "痙刑": "殛刑",
+    "矜特": "矜恃", "矜侍": "矜恃", "爆異": "驚異", "頷域": "領域", "頷土": "領土", "疱丁": "庖丁", "妊務": "任務", "妊機": "好機",
+    "妊番衆": "庭番衆", "妊否衆": "庭番衆", "贈星": "贈呈", "贈量": "贈呈", "掏束": "拘束", "靺造": "鞣造", "採稲場": "採掘場",
+    "潰物": "漬物", "釗奪": "剥奪", "描縛": "捕縛", "哭破": "突破", "揶制": "抑制", "演賊": "海賊", "輸郭": "輪郭", "矯小": "矮小",
+    "竣足": "俊足", "滅莉師": "滅却師", "滅部師": "滅却師", "滅球師": "滅却師", "任務送行": "任務遂行", "通りに送行": "通りに遂行",
+    "を送行し": "を遂行し", "諷歌し": "謳歌し",
 }
 _MANGA_KATAKANA = 'ァ-ヴヵヶ'
 MANGA_KATAKANA_REPLACEMENTS = [
@@ -675,6 +715,22 @@ def ruby_reading(m) -> str:
     return re.sub(r'[ 　]', '', m.group(3))
 
 
+_RUBY_READS_RE = re.compile(KANA_RE)
+
+
+def ruby_reads(furi) -> bool:
+    return _RUBY_READS_RE.fullmatch(furi or '') is not None
+
+
+# A sic mark over a word (ママ, マヽ: 原文のまま) is no reading of it, unless the word holds 母 or 媽,
+# which ママ reads
+SIC_RUBY = frozenset(('ママ', 'マヽ'))
+
+
+def sic_ruby(base, reading) -> bool:
+    return reading in SIC_RUBY and not any(c in (base or '') for c in '母媽')
+
+
 def work_folder(file: str) -> str:
     return name_key(file).split('/', 1)[0]
 
@@ -753,7 +809,9 @@ def drop_ruby_lexicon(conn, source_ids):
     conn.executemany("DELETE FROM ruby_lexicon WHERE source_id = ?", [(s,) for s in source_ids])
 
 
-MEDIA_TABLES = {"subs": "subtitles", "epub": "epubs", "manga": "manga", "custom": "custom", "audio": "audio"}
+MEDIA_TABLES = dict(_MEDIA_TABLE)
+# The tables of its own a medium builds once, as "module:function" returning those an index lacks
+MISSING_TABLES_HOOK = _widen({m: None for m in MEDIA_NAMES}, "missing_tables")
 
 
 def read_only_uri(path) -> str:
@@ -761,7 +819,7 @@ def read_only_uri(path) -> str:
     return f"file:{name}?mode=ro"
 
 
-def missing_tables(conn, media) -> list:
+def missing_tables(conn, media, strict=False) -> list:
     if conn is None:
         return []
     table = MEDIA_TABLES[media]
@@ -785,8 +843,16 @@ def missing_tables(conn, media) -> list:
         from aobana.indexing import line_repeats
         if not line_repeats.ready(conn, media):
             out.append("repeats")
+        # A medium's own tables, where it names a module:function that lists those it lacks
+        hook = MISSING_TABLES_HOOK.get(media)
+        if hook:
+            import importlib
+            module, _, name = hook.partition(":")
+            out += getattr(importlib.import_module(module), name)(conn)
         return out
     except sqlite3.Error:
+        if strict:
+            raise
         return []
 
 
@@ -833,7 +899,7 @@ def _ruby_chunk(job):
 def _companion_spool_dir(db_path):
     from aobana import paths
     directory = os.environ.get('AOBANA_SPOOL_DIR') or os.path.dirname(paths.companion('.index-runs', db_path))
-    os.makedirs(directory, exist_ok=True)
+    paths.make_dirs(directory)
     return directory
 
 
@@ -925,6 +991,16 @@ def split_spaced_ruby(prev: str, base: str, reading: str, evidence):
     return (best[1], best[2]) if best else None
 
 
+def spaced_ruby_tail(prev: str, r_prev: str, evidence) -> int:
+    whole = katakana_to_hiragana(r_prev)
+    if any(rank == 2 and katakana_to_hiragana(r) == whole for r, rank in evidence(prev)):
+        return 0
+    for i in range(1, len(prev)):
+        if any(katakana_to_hiragana(r) == whole for r, _ in evidence(prev[i:])):
+            return i
+    return 0
+
+
 RUBY_TABLES = {
     "ruby_decisions": ("prev", "base", "reading", "decision"),
     "gloss_names": ("prev", "base", "reading", "decision"),
@@ -940,6 +1016,13 @@ RUBY_TABLES = {
     "manga_fused_dictionary": ("kana", "kanji", "okuri", "reading"),
     "manga_fused_reviewed": ("kana", "kanji", "base", "reading"),
     "manga_fused_exceptions": ("kana", "kanji"),
+    "jukujikun": ("base", "reading"),
+    "reading_splits": ("base", "reading", "cut"),
+    "katakana": ("form",),
+    "sounds": ("form",),
+    "read_after": ("before", "verb", "guessed", "said", "word"),
+    "two_readings": ("word", "guessed", "also", "stands", "not_in", "near"),
+    "word_readings": ("words", "guessed", "said"),
 }
 
 
@@ -1014,8 +1097,23 @@ def load_ruby_trims(path, table="ruby_trim") -> dict:
     return out
 
 
+@functools.lru_cache(maxsize=4096)
+def _under(folder: str, root: str) -> str:
+    return os.path.relpath(os.path.join(folder, "x"), root)[:-1]
+
+
+def fast_relpath(path: str, root: str) -> str:
+    folder, name = os.path.split(path)
+    # Windows drops a dot or a space a name ends with; "" and "..": not a file of `folder`
+    if name and name[-1] not in ". " and os.path.isabs(folder) and os.path.isabs(root):
+        under = _under(folder, root)
+        if not under.startswith(".."):
+            return under + name
+    return os.path.relpath(path, root)
+
+
 def norm_relpath(path: str, root: str) -> str:
-    return unicodedata.normalize("NFC", os.path.relpath(path, root))
+    return unicodedata.normalize("NFC", fast_relpath(path, root))
 
 
 def name_key(name: str) -> str:
@@ -1037,8 +1135,10 @@ def is_appledouble_name(fname: str) -> bool:
     return fname.startswith('._')
 
 
-MEDIA_EXTS = {"subs": (".srt", ".ass", ".ssa"), "epub": (".epub",), "manga": (".mokuro",), "custom": (".txt", ".md"),
-              "audio": (".srt",)}
+MEDIA_EXTS = _widen({"subs": (".srt", ".ass", ".ssa"), "epub": (".epub",), "manga": (".mokuro",),
+                     "custom": (".txt", ".md"), "audio": (".srt",)}, "exts")
+# The folders a media's walk does not enter, by name: none but where a medium names its own.
+WALK_SKIP_DIRS = _widen({m: () for m in MEDIA_NAMES}, "skip_dirs")
 # An audiobook's audio beside its subtitle is its own file, not a stray one.
 AUDIO_FILE_EXTS = (".m4b", ".m4a", ".mp3", ".aac", ".ogg", ".opus", ".flac", ".wav")
 
@@ -1053,6 +1153,7 @@ def _walk_key(name: str):
 
 def media_walk(root: str, media: str, errors=None, unnamed=None):
     for dirpath, dirnames, filenames in os.walk(root, onerror=errors.append if errors is not None else None):
+        dirnames[:] = [d for d in dirnames if d not in WALK_SKIP_DIRS[media]]
         dirnames.sort(key=_walk_key)
         filenames.sort(key=_walk_key)
         for name in [d for d in dirnames if name_not_utf8(d)]:
@@ -1089,14 +1190,52 @@ def printable_name(path: str, root: str = '') -> str:
 NAME_NOT_UTF8 = "the name is not UTF-8; rename it to index it"
 
 
+def _root_holding(whole, tops):
+    for root in tops:
+        try:
+            if os.path.commonpath([whole, root]) == root:
+                return root
+        except ValueError:
+            continue
+    return None
+
+
 def report_unnamed(unnamed, roots):
     from aobana import paths
     tops = [os.path.abspath(r) for r in paths.root_list(roots)]
     for path in unnamed:
         whole = os.path.abspath(path)
-        root = next((r for r in tops if os.path.commonpath([whole, r]) == r), '')
+        root = _root_holding(whole, tops) or ''
         name = printable_name(whole, root)
         emit("failed", f"FAILED {name}: {NAME_NOT_UTF8}", file=name, error=NAME_NOT_UTF8)
+
+
+def report_unreadable(errors, roots):
+    from aobana import paths
+    tops = [os.path.abspath(r) for r in paths.root_list(roots)]
+    folders = set()
+    for error in errors:
+        if not getattr(error, 'filename', None):
+            continue
+        whole = os.path.abspath(error.filename)
+        root = _root_holding(whole, tops)
+        if root is None:
+            continue
+        rel = os.path.relpath(whole, root)
+        name = printable_name(whole, root)
+        message = f"{type(error).__name__}: {error}"
+        emit("failed", f"FAILED {name}: {message}", file=name, error=message)
+        # Composed, as the stored names are (norm_relpath): a Mac's folder may be stored decomposed
+        folders.add('' if rel == os.curdir else name_key(unicodedata.normalize("NFC", rel)))
+    return folders
+
+
+def skipped_clash(name):
+    emit("skipped_clash", f"SKIPPED_CLASH {name}", file=name)
+
+
+def unread_folder(key, folders):
+    return any(not f or key == f or key.startswith(f + '/') for f in folders)
 
 
 def media_walk_roots(roots, media, duplicates=None, deduplicate=True, errors=None, unnamed=None):
@@ -1139,25 +1278,26 @@ def filtered_rows(path: str) -> list:
     try:
         st = os.stat(path)
         identity = (os.path.abspath(path), st.st_mtime_ns, st.st_size, st.st_ino)
-    except OSError:
+    except FileNotFoundError:
         return []
-    if identity not in _FILTER_CACHE:
+    # Any other stat error raises, as the read does: a save writes back what it read, so [] would wipe it
+    rows = _FILTER_CACHE.get(identity)
+    if rows is None:
+        rows = _read_filtered_rows(path)
         _FILTER_CACHE.clear()
-        _FILTER_CACHE[identity] = _read_filtered_rows(path)
-    return [dict(r) for r in _FILTER_CACHE[identity]]
+        _FILTER_CACHE[identity] = rows
+    return [dict(r) for r in rows]
 
 def _read_filtered_rows(path: str) -> list:
+    from aobana import paths
+    text = paths.read_text(path)
     rows = []
-    try:
-        with open(path, encoding="utf-8-sig") as fh:
-            for line in fh:
-                parts = line.rstrip("\r\n").split("\t")
-                if len(parts) < 2 or not parts[1] or parts[0] == "media":
-                    continue
-                parts += [""] * (len(FILTER_COLUMNS) - len(parts))
-                rows.append(dict(zip(FILTER_COLUMNS, parts)))
-    except OSError:
-        pass
+    for line in (text or "").split("\n"):
+        parts = line.rstrip("\r").split("\t")
+        if len(parts) < 2 or not parts[1] or parts[0] == "media":
+            continue
+        parts += [""] * (len(FILTER_COLUMNS) - len(parts))
+        rows.append(dict(zip(FILTER_COLUMNS, parts)))
     return rows
 
 
@@ -1195,6 +1335,7 @@ def emit(kind: str, text: str, quiet: bool = False, **fields):
     if kind in ('phase', 'summary'):
         from aobana.indexing import run_control
         if run_control.CURRENT and kind == 'summary':
+            run_control.CURRENT.summarized = True
             run_control.CURRENT.end_heartbeat()
         elif run_control.CURRENT:
             run_control.CURRENT.publish(phase=fields.get('phase', ''),
@@ -1225,61 +1366,133 @@ REMOVAL_HOLD_SHARE = 0.5
 ALLOW_REMOVAL_FLAG = "--allow-removal"
 
 
-def held_removals(indexed: int, gone, filtered, allow: bool):
+def removal_allowed(argv):
+    for arg in argv:
+        if arg == ALLOW_REMOVAL_FLAG:
+            return True
+        if arg.startswith(ALLOW_REMOVAL_FLAG + "="):
+            try:
+                return int(arg.split("=", 1)[1])
+            except ValueError:
+                return False
+    return False
+
+
+def moved_copies(conn, gone, current, before) -> set:
+    # A name indexed before this run is not a move: two files with the same bytes (one episode in
+    # two folders) would let a drive that dropped out lose its rows without the hold
+    gone = set(gone)
+    if not gone:
+        return set()
+    on_disk, gone_hash = set(), {}
+    for relpath, digest in conn.execute("SELECT relpath, file_hash FROM sources"):
+        if not digest:
+            continue
+        key = name_key(relpath)
+        if key in gone:
+            gone_hash[key] = digest
+        elif key in current and key not in before:
+            on_disk.add(digest)
+    return {key for key, digest in gone_hash.items() if digest in on_disk}
+
+
+def held_removals(indexed: int, gone, filtered, allow: bool, moved=(), tell=True):
     gone = list(gone)
-    missing = [r for r in gone if r not in filtered]
+    missing = [r for r in gone if r not in filtered and r not in moved]
+    # `allow` a count (removal_allowed): only the list the card showed is removed
+    changed = not isinstance(allow, bool) and len(missing) != allow
+    if changed:
+        allow = False
     if allow or not missing or len(missing) <= indexed * REMOVAL_HOLD_SHARE:
         return gone, []
-    emit("removal_held", f"REMOVAL_HELD {len(missing)}/{indexed}", gone=len(missing), indexed=indexed)
-    return [r for r in gone if r in filtered], missing
+    if tell:
+        emit("removal_held", f"REMOVAL_HELD {len(missing)}/{indexed}", gone=len(missing), indexed=indexed,
+             changed=bool(changed))
+    return [r for r in gone if r in filtered or r in moved], missing
 
 
 def refresh_auto_filtered(path: str, media: str, disk: dict) -> list:
-    rows = filtered_rows(path)
     disk = {name_key(n): p for n, p in disk.items()}
-    kept = []
-    for row in rows:
-        if row["media"] != media or row.get("origin") != "auto":
-            kept.append(row)
-            continue
-        file_path = disk.get(name_key(row["name"]))
-        try:
-            st = os.stat(file_path) if file_path else None
-        except OSError:
-            st = None
-        if (st is not None and str(st.st_size) == row.get("size")
-                and str(st.st_mtime_ns) == row.get("mtime")):
-            kept.append(row)
-    if len(kept) != len(rows):
-        write_filtered_rows(path, kept)
+    with filter_list_lease(path):
+        rows = filtered_rows(path)
+        kept = []
+        for row in rows:
+            if row["media"] != media or row.get("origin") != "auto":
+                kept.append(row)
+                continue
+            file_path = disk.get(name_key(row["name"]))
+            try:
+                st = os.stat(file_path) if file_path else None
+            except OSError:
+                st = None
+            if (st is not None and str(st.st_size) == row.get("size")
+                    and str(st.st_mtime_ns) == row.get("mtime")):
+                kept.append(row)
+        if len(kept) != len(rows):
+            write_filtered_rows(path, kept)
     return kept
 
 
+def filter_list_lease(path: str):
+    import time
+    from aobana.indexing.run_control import WriterLease, writer_active
+    for _ in range(120):
+        if not writer_active(path):
+            break
+        time.sleep(0.5)
+    return WriterLease(path)
+
+
+FILTER_BAD_CHARS = (chr(9), chr(10), chr(13))
+
+
+def filter_row_allowed(row: dict) -> bool:
+    return all(not any(c in str(row.get(col, "")) for c in FILTER_BAD_CHARS) for col in FILTER_COLUMNS)
+
+
+def validate_filtered_rows(rows: list):
+    for r in rows:
+        if not filter_row_allowed(r):
+            raise ValueError("bad_filter_name")
+
+
 def write_filtered_rows(path: str, rows: list):
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write("\t".join(FILTER_COLUMNS) + "\n")
-        for r in rows:
-            fh.write("\t".join(str(r.get(c, "")).replace("\t", " ").replace("\n", " ")
-                               for c in FILTER_COLUMNS) + "\n")
-    os.replace(tmp, path)
+    from aobana import paths
+    validate_filtered_rows(rows)
+    paths.make_dirs(os.path.dirname(os.path.abspath(path)))
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("\t".join(FILTER_COLUMNS) + "\n")
+            for r in rows:
+                fh.write("\t".join(str(r.get(c, "")) for c in FILTER_COLUMNS) + "\n")
+            # On disk before the replace: a list a power cut zeroed would let every file kept out back in
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        paths._remove_quietly(tmp)
+        raise
+    paths.replace_file(tmp, path)
 
 
 def append_filtered_rows(path: str, new_rows: list) -> int:
     if not new_rows:
         return 0
-    rows = filtered_rows(path)
-    have = {(r["media"], name_key(r["name"])) for r in rows}
-    added = 0
-    for r in new_rows:
-        key = (r.get("media", ""), name_key(r.get("name", "")))
-        if key[0] and key[1] and key not in have:
-            rows.append(r)
-            have.add(key)
-            added += 1
-    if added:
-        write_filtered_rows(path, rows)
+    with filter_list_lease(path):
+        rows = filtered_rows(path)
+        have = {(r["media"], name_key(r["name"])) for r in rows}
+        added = 0
+        for r in new_rows:
+            if not filter_row_allowed(r):
+                say(f"FILTER_REFUSED {r.get('name', '')!r}: tab or line break in name")
+                continue
+            key = (r.get("media", ""), name_key(r.get("name", "")))
+            if key[0] and key[1] and key not in have:
+                rows.append(r)
+                have.add(key)
+                added += 1
+        if added:
+            write_filtered_rows(path, rows)
     return added
 
 
@@ -1414,14 +1627,17 @@ def tokenizer_identity(recorded=None) -> dict:
     return ident
 
 
-INDEX_FORMAT = {"subs": 5, "epub": 9, "manga": 2, "custom": 7, "audio": 1}
-FORMAT_SCOPE = {("subs", 3): (".ass", ".ssa"), ("custom", 5): (".json",)}
+INDEX_FORMAT = _widen({"subs": 6, "epub": 9, "manga": 2, "custom": 7, "audio": 2}, "index_format")
+# A scope is the file types a raise touches, or a test of a file's path.
+# Subtitles 6 touches no file by its path: by its lines (speaker_marks.marks_outdated, which the
+# count below and the indexer add)
+FORMAT_SCOPE = {("subs", 3): (".ass", ".ssa"), ("subs", 6): lambda relpath: False, ("custom", 5): (".json",)}
 
 
 def required_format(media, relpath) -> int:
     for n in range(INDEX_FORMAT[media], 1, -1):
         scope = FORMAT_SCOPE.get((media, n))
-        if scope is None or relpath.lower().endswith(scope):
+        if scope is None or (scope(relpath) if callable(scope) else relpath.lower().endswith(scope)):
             return n
     return 1
 
@@ -1472,28 +1688,115 @@ def _rows_key(conn):
     return tuple(conn.execute(f"SELECT count(*), max(rowid){sums} FROM sources").fetchone())
 
 
-def outdated_sources(conn, media) -> int:
+def outdated_sources(conn, media, strict=False) -> int:
     if conn is None:
         return 0
     try:
         path = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), "")
-        key = None
-        # A writer's own changes not yet committed are not in the file: counted afresh
-        if path and not conn.in_transaction:
+        key = saved = switches = None
+        # A writer's own changes not yet committed are not in the file: counted afresh. A reader's
+        # BEGIN (the Library's summary) has none, and takes the answer kept
+        if path and not (conn.in_transaction and conn.total_changes):
             from aobana import paths
-            key = (media, path, _file_key(path), _file_key(path + "-wal"), _rows_key(conn),
-                   (paths.custom_trim(), paths.custom_ruby()) if media == "custom" else None)
+            switches = (paths.custom_trim(), paths.custom_ruby()) if media == "custom" else None
+            key = (media, path, _file_key(path), _file_key(path + "-wal"), _rows_key(conn), switches)
         with _OUTDATED_LOCK:
-            if key is not None and key in _OUTDATED:
-                return _OUTDATED[key]
-            count = _count_outdated(conn, media)
+            if key is not None:
+                if key in _OUTDATED:
+                    return _OUTDATED[key]
+                # Only for the answer on disk: every page load asks for the one in memory
+                saved = _saved_outdated_key(conn, media, switches)
+            count = _read_saved_outdated(media, path, saved)
+            if count is None:
+                count = _count_outdated(conn, media)
+                _save_outdated(media, path, saved, count)
             if key is not None:
                 if len(_OUTDATED) > 16:
                     _OUTDATED.clear()
                 _OUTDATED[key] = count
         return count
     except Exception:
+        # A count that failed is no answer: read as 0, it says nothing is outdated
+        if strict:
+            raise
         return 0
+
+
+# outdated_sources' answers kept across a restart: until the first Index library after an
+# update, a large subtitle library's count reads every line of the files read before it
+OUTDATED_SAVED_FORM = 1
+
+
+def _rules_key(media):
+    scoped = sorted(n for m, n in FORMAT_SCOPE if m == media)
+    marks = None
+    if media == "subs":
+        from aobana.indexing import speaker_marks
+        try:
+            with open(speaker_marks.__file__, "rb") as fh:
+                marks = hashlib.sha256(fh.read()).hexdigest()
+        except OSError:
+            return None
+    return (INDEX_FORMAT[media], scoped, marks)
+
+
+def _saved_outdated_key(conn, media, switches):
+    try:
+        rules = _rules_key(media)
+        table = MEDIA_TABLES.get(media)
+        if rules is None or table is None:
+            return None
+        last = conn.execute(f"SELECT rowid FROM {table} ORDER BY rowid DESC LIMIT 1").fetchone()
+        return repr((OUTDATED_SAVED_FORM, rules, _rows_key(conn), last and last[0], switches))
+    except Exception:
+        return None
+
+
+def _outdated_file(path):
+    # Beside the database counted, not the configured ones
+    from aobana import paths
+    return paths.companion("outdated_cache.json", path)
+
+
+def _read_saved_outdated(media, path, saved):
+    if saved is None:
+        return None
+    try:
+        from aobana import paths
+        data = json.loads(paths.read_text(_outdated_file(path), encoding="utf-8") or "null")
+        entry = data.get(media) if isinstance(data, dict) else None
+        if isinstance(entry, dict) and entry.get("db") == os.path.abspath(path) and entry.get("key") == saved \
+                and isinstance(entry.get("count"), int):
+            return entry["count"]
+    except Exception:
+        pass
+    return None
+
+
+def _save_outdated(media, path, saved, count):
+    if saved is None:
+        return
+    tmp = None
+    try:
+        from aobana import paths
+        target = _outdated_file(path)
+        try:
+            data = json.loads(paths.read_text(target, encoding="utf-8") or "null")
+        except ValueError:
+            data = None
+        data = data if isinstance(data, dict) else {}
+        data[media] = {"db": os.path.abspath(path), "key": saved, "count": count}
+        paths.make_dirs(os.path.dirname(target))
+        tmp = f"{target}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        paths.replace_file(tmp, target)
+    except Exception:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
 
 
 def _count_outdated(conn, media):
@@ -1507,12 +1810,20 @@ def _count_outdated(conn, media):
         return sum(is_outdated(media, relpath, fmt) or trim_outdated(kind, done, trim) or ruby_outdated(kind, read, on)
                    for relpath, fmt, kind, done, read in conn.execute(
                        f"SELECT relpath, index_format, kind, {trimmed}, {ruby} FROM sources"))
-    return sum(is_outdated(media, relpath, fmt) for relpath, fmt in conn.execute(
+    by_lines = 0
+    if media == "subs":
+        from aobana.indexing.speaker_marks import marks_outdated
+        by_lines = len(marks_outdated(conn))
+    return by_lines + sum(is_outdated(media, relpath, fmt) for relpath, fmt in conn.execute(
         "SELECT relpath, index_format FROM sources WHERE index_format < ?", (INDEX_FORMAT[media],)))
 
 
 def report_outdated(conn, media):
-    count = outdated_sources(conn, media)
+    try:
+        count = outdated_sources(conn, media, strict=True)
+    except Exception:
+        say("OUTDATED unknown")
+        return 0
     if count:
         say(f"OUTDATED {count}")
     return count
@@ -1654,6 +1965,24 @@ def sudachi_tokenizer():
     return SudachiTokenizer(sudachi_dictionary().create())
 
 
+def lazy_tokenizer():
+    made = []
+
+    def get_tokenizer():
+        if not made:
+            made.append(sudachi_tokenizer())
+        return made[0]
+    return get_tokenizer
+
+
+def parallel_available():
+    try:
+        import multiprocessing.synchronize
+        return True
+    except ImportError:
+        return False
+
+
 def read_before_fold(text):
     return text.replace('〜', '～') if ('～' in text or '〜' in text) else None
 
@@ -1689,10 +2018,10 @@ def has_readable(text):
 def stored_display_length(line, media):
     if not line:
         return 0
-    if media in ("custom", "audio"):
+    if _shape(media) in ("custom", "audio"):
         processed = line
     elif media == "epub":
-        if BOOK_DISPLAY_RUBY_RE.search(line):
+        if BOOK_KANA_RUBY_RE.search(line):
             return None
         processed = line
     elif media == "manga":
@@ -1700,6 +2029,55 @@ def stored_display_length(line, media):
     else:
         processed = RUBY_RE.sub(r'\1\2', line) if '(' in line else line
     return len(DISPLAY_NONWORD_RE.sub('', DISPLAY_PUNCT_RE.sub('', processed)))
+
+
+_POOLS = weakref.WeakSet()
+_POOLS_HOOKED = [False]
+
+
+def track_pool(pool):
+    with _POOLS_LOCK:
+        _POOLS.add(pool)
+        if not _POOLS_HOOKED[0]:
+            # Python's exit waits for every job a pool was given (concurrent.futures' own hook): this
+            # hook, made after it, runs first and stops the workers where they are
+            register = getattr(threading, "_register_atexit", None)
+            if register is not None:
+                register(stop_pools)
+            _POOLS_HOOKED[0] = True
+    return pool
+
+
+def stop_pools():
+    with _POOLS_LOCK:
+        pools = list(_POOLS)
+        _POOLS.clear()
+    for pool in pools:
+        try:
+            stop = getattr(pool, "terminate_workers", None)
+            if stop is not None:
+                stop()
+                continue
+            for proc in list((getattr(pool, "_processes", None) or {}).values()):
+                proc.terminate()
+            pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+
+_POOLS_LOCK = threading.Lock()
+
+
+def end_with_parent():
+    import multiprocessing
+    parent = multiprocessing.parent_process()
+    if parent is None:
+        return
+
+    def watch():
+        parent.join()
+        os._exit(1)
+    threading.Thread(target=watch, name="parent-watch", daemon=True).start()
 
 
 def reraise_interrupted(error):
@@ -1860,10 +2238,11 @@ def write_tokenizer_meta(conn, tokenized_rows: int) -> dict:
     if tokenized_rows <= 0:
         return dict(conn.execute("select k, v from meta").fetchall())
 
-    prior = {k: v for k, v in conn.execute("select k, v from meta")
-             if k not in ("line_lengths_version", "ruby_lexicon_version", "source_ranges_version")
-             and not k.endswith("_kanji_version")}
-    ident = tokenizer_identity(recorded=prior)
+    # Only what an earlier run's tokenizing wrote: an audiobook index also keeps its passes' notes
+    # there (loudness_method, audio_without_subtitle), which tokenized nothing
+    meta = dict(conn.execute("select k, v from meta").fetchall())
+    ident = tokenizer_identity(recorded=meta)
+    prior = {k: v for k, v in meta.items() if k in ident or k in ("tokenized_at", "mixed_with")}
     was = prior.get("system_dic_sha256")
     if prior and was != ident["system_dic_sha256"]:
         ident["mixed_with"] = (

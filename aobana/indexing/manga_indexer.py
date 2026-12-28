@@ -16,27 +16,22 @@ if hasattr(sys.stderr, 'reconfigure'):
 from sudachipy import tokenizer
 
 from aobana import paths
-from aobana.utils import sudachi_tokenizer
+from aobana.utils import lazy_tokenizer
 BASE_DIR = paths.BASE_DIR
 MANGA_ROOT_DIR = paths.manga_dir()
 DB_PATH = paths.manga_db()
 
-_TOKENIZER = None
 mode = tokenizer.Tokenizer.SplitMode.A
 
 
-def get_tokenizer():
-    global _TOKENIZER
-    if _TOKENIZER is None:
-        _TOKENIZER = sudachi_tokenizer()
-    return _TOKENIZER
+get_tokenizer = lazy_tokenizer()
 
 
 from aobana.utils import (
     BOOK_RUBY_RE, normalize_manga_text, katakana_to_hiragana, sudachi_pieces,
     norm_relpath, INDEX_FORMAT, is_outdated, ensure_format_column, compact_if_worth, stop_requested,
-    write_tokenizer_meta, ruby_index_extras, fold_compat, filtered_names, held_removals, ALLOW_REMOVAL_FLAG,
-    name_key, start_output, emit, say, file_sha256, ensure_stat_columns,
+    write_tokenizer_meta, ruby_index_extras, fold_compat, filtered_names, held_removals, moved_copies, removal_allowed,
+    name_key, skipped_clash, start_output, emit, say, file_sha256, ensure_stat_columns,
     ensure_line_lengths, has_line_lengths, write_line_lengths, drop_orphan_lengths, token_lengths_blob, stored_display_length,
     write_token_lengths,
     ensure_ruby_lexicon, has_ruby_lexicon, write_ruby_lexicon, drop_ruby_lexicon, ruby_table,
@@ -379,7 +374,7 @@ def run_manga_indexer(force=False, outdated=False, allow_removal=False, rebuild=
         emit("root_missing", f"ROOT_MISSING {missing}", folder=missing)
         say("Manga indexing aborted: the manga folder does not exist. Nothing was changed.")
         return
-    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    paths.make_dirs(os.path.dirname(os.path.abspath(DB_PATH)))
     excluded = control.StreamLog(os.path.join(paths.logs_dir(), 'excluded_manga_lines.txt'),
                                  lambda r: f'[{r[0]}] [{r[1]}] {r[2]}')
 
@@ -454,8 +449,12 @@ def run_manga_indexer(force=False, outdated=False, allow_removal=False, rebuild=
                 deleted_rows += conn.execute(f"DELETE FROM {TABLE} WHERE rowid <= ? AND source_id IN ({marks})",
                                              [floor] + replaced).rowcount
                 replaced.clear()
-            if kanji and deleted_rows != swept[0]:
-                kanji_table.drop_orphans(conn, TABLE)
+            # Rows go by source_id, not by rowid: their pages and lengths go in the same commit, so a Stop leaves none behind
+            if deleted_rows != swept[0]:
+                conn.execute(f"DELETE FROM manga_pages WHERE rowid NOT IN (SELECT id FROM {TABLE}_docsize)")
+                drop_orphan_lengths(conn, TABLE)
+                if kanji:
+                    kanji_table.drop_orphans(conn, TABLE)
                 swept[0] = deleted_rows
             conn.commit()
             control.committed(new_or_updated, skipped, removed)
@@ -463,13 +462,15 @@ def run_manga_indexer(force=False, outdated=False, allow_removal=False, rebuild=
         mokuro_paths = []
         roots_by_path = {}
         from aobana.utils import media_walk_roots
-        from aobana.utils import report_unnamed
-        unnamed = []
-        for source_root, dirpath, kept, _ in media_walk_roots(roots, "manga", unnamed=unnamed):
+        from aobana.utils import report_unnamed, report_unreadable, unread_folder
+        unnamed, walk_errors = [], []
+        for source_root, dirpath, kept, _ in media_walk_roots(roots, "manga", unnamed=unnamed, errors=walk_errors):
             control.check_stop()
             mokuro_paths.extend(os.path.join(dirpath, fname) for fname in kept)
             roots_by_path.update({os.path.join(dirpath, fname): source_root for fname in kept})
         report_unnamed(unnamed, roots)
+        unread = report_unreadable(walk_errors, roots)
+        failed_keys.extend(k for k in old_files if unread_folder(k, unread))
         say(f"Found {len(mokuro_paths)} .mokuro file(s) in {MANGA_ROOT_DIR}.")
         emit("total", f"TOTAL {len(mokuro_paths)}", quiet=True, total=len(mokuro_paths))
 
@@ -481,6 +482,9 @@ def run_manga_indexer(force=False, outdated=False, allow_removal=False, rebuild=
             key = name_key(relpath)
             if key in filtered:
                 n_filtered += 1
+                continue
+            if key in current_disk_files:
+                skipped_clash(relpath)
                 continue
             current_disk_files.add(key)
             stat_of[relpath] = file_stat(path)
@@ -557,8 +561,9 @@ def run_manga_indexer(force=False, outdated=False, allow_removal=False, rebuild=
         control.check_stop()
         flush()
 
-        deleted_files, _ = held_removals(len(existing_files), set(existing_files.keys()) - current_disk_files,
-                                         filtered, allow_removal)
+        gone_now = {k for k in set(existing_files.keys()) - current_disk_files if not unread_folder(k, unread)}
+        deleted_files, _ = held_removals(len(existing_files), gone_now, filtered, allow_removal,
+                                         moved_copies(conn, gone_now, current_disk_files, existing_files))
         control.phase('removals', total=len(deleted_files))
         removal_pending, removal_time = 0, time.monotonic()
         for relpath in sorted(deleted_files):
@@ -583,10 +588,6 @@ def run_manga_indexer(force=False, outdated=False, allow_removal=False, rebuild=
             result = 'refused' if why else 'rebuilt'
             if why:
                 say(f"REBUILD_REFUSED {why}: the old index is kept and updated instead.")
-
-        if deleted_rows:
-            conn.execute(f"DELETE FROM manga_pages WHERE rowid NOT IN (SELECT id FROM {TABLE}_docsize)")
-            drop_orphan_lengths(conn, TABLE)
 
         for key, n, rels in conn.execute(
                 "SELECT title || '｜' || volume, COUNT(*), group_concat(relpath, ' | ') FROM sources "
@@ -631,7 +632,7 @@ if __name__ == "__main__":
             run_tables()
         sys.exit(0)
     if rebuilding.FLAG in sys.argv:
-        rebuilding.main(run_manga_indexer, DB_PATH, sys.argv, ALLOW_REMOVAL_FLAG in sys.argv)
+        rebuilding.main(run_manga_indexer, DB_PATH, sys.argv, removal_allowed(sys.argv))
     else:
         run_manga_indexer(force="--force" in sys.argv, outdated="--outdated" in sys.argv,
-                          allow_removal=ALLOW_REMOVAL_FLAG in sys.argv)
+                          allow_removal=removal_allowed(sys.argv))

@@ -1,16 +1,18 @@
-import json
 import os
-import re
 import sqlite3
 import sys
 import time
 from datetime import datetime
 
-from sudachipy import tokenizer
 from aobana import paths, utils
 from aobana.indexing import kanji_table, line_repeats, run_control as control, subtitle_input
-from aobana.custom_source import Catalog, natural_key
-from aobana.indexing.preparation import file_stat, job_hash, known_hash, prepare_changed
+from aobana.custom_source import Catalog
+# The row helpers Custom shares with the media shaped like it; analyze_tokens and get_tokenizer are
+# read through this module too (the analyser, the engine, the checks)
+from aobana.indexing.custom_rows import (GLOSS_SEP, KANA_ONLY, RowRanges, analyze_tokens, build_folders,
+                                         drop_rows, get_tokenizer, marks_json, mode, order_key, row as _row)
+__all__ = ['GLOSS_SEP', 'KANA_ONLY', 'analyze_tokens', 'get_tokenizer', 'mode', 'order_key']
+from aobana.indexing.preparation import Unchanged, file_stat, job_hash, known_hash, prepare_changed
 from aobana.utils import CUSTOM_STR_REPLACEMENTS
 
 if hasattr(sys.stdout, 'reconfigure'):
@@ -19,40 +21,21 @@ if hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
 BASE_DIR = paths.BASE_DIR
-CUSTOM_ROOT_DIR = paths.custom_dir()
-DB_PATH = paths.custom_db()
 TABLE = 'custom'
-_TOKENIZER = None
-mode = tokenizer.Tokenizer.SplitMode.A
-GLOSS_SEP = chr(0x2029)
-KANA_ONLY = re.compile('[ぁ-ゖァ-ヺー・･]+')
 COMMIT_EVERY_FILES = 50
 COMMIT_EVERY_SECONDS = 20
 
 
-def get_tokenizer():
-    global _TOKENIZER
-    if _TOKENIZER is None:
-        _TOKENIZER = utils.sudachi_tokenizer()
-    return _TOKENIZER
+def root_dir():
+    return paths.custom_dir()
+
+
+def db_path():
+    return paths.custom_db()
 
 
 def compute_file_hash(path):
     return utils.file_sha256(path, control.check_stop)
-
-
-def analyze_tokens(clean_text):
-    base_forms, readings = [], []
-    words = [w for piece in utils.sudachi_pieces(clean_text) for w in get_tokenizer().tokenize(piece, mode)]
-    for word in words:
-        base_forms.append(word.normalized_form())
-        kana = word.reading_form()
-        readings.append(utils.katakana_to_hiragana(kana) if kana else word.surface())
-    return ' '.join(base_forms), ' '.join(readings), utils.token_lengths_blob(w.surface() for w in words)
-
-
-def order_key(name):
-    return natural_key(name)
 
 
 def ruby_extra(line, extra, ruby):
@@ -62,7 +45,7 @@ def ruby_extra(line, extra, ruby):
     if not marks:
         return line, extra, ()
     extra = list(extra or (None,) * 3)
-    extra[2] = json.dumps(marks, ensure_ascii=False, separators=(',', ':'))
+    extra[2] = marks_json(marks)
     return text, tuple(extra), readings
 
 
@@ -84,23 +67,6 @@ def txt_rows(text, file_key, trim, ruby=False):
     return rows
 
 
-def _row(file_key, line, gap, extra, glosses=()):
-    if not utils.has_readable(line):
-        return (file_key, line, line, '', '', None, None, None, gap, extra, False)
-    bases, readings, lengths = analyze_tokens(line)
-    for gloss in glosses:
-        if KANA_ONLY.fullmatch(gloss):
-            # A kana reading is a sound, not a word: Sudachi would read こうせいせい as 構成
-            kana = utils.katakana_to_hiragana(gloss)
-            more = (kana, kana)
-        else:
-            more = analyze_tokens(gloss)
-        bases, readings = f'{bases} {more[0]}'.strip(), f'{readings} {more[1]}'.strip()
-    clean = line + ''.join(GLOSS_SEP + g for g in glosses)
-    return (file_key, line, clean, bases, readings, lengths, utils.stored_display_length(line, 'custom'),
-            kanji_table.tokens(line), gap, extra, True)
-
-
 def _md_row(file_key, line, gap, heading, number, ruby):
     line, extra, readings = ruby_extra(line, (heading, number, None), ruby)
     return _row(file_key, line, gap, extra, glosses=readings)
@@ -115,6 +81,9 @@ def _prepare(job):
             return 'same', relpath, file_hash, None
         with open(path, 'rb') as handle:
             raw = handle.read()
+        # What a power cut leaves of a file: its size, all zeros. Damage, not a text with no lines
+        if raw and not raw.strip(b'\0'):
+            raise ValueError('The file holds only zeros')
         parts = utils.name_key(relpath).split('/')
         title = os.path.splitext(parts[-1])[0]
         category = parts[0] if len(parts) > 1 else title
@@ -144,7 +113,7 @@ def _prepare(job):
         if not relpath.lower().endswith('.txt'):
             return 'skip', relpath, file_hash, 'unsupported'
         rows = txt_rows(text, relpath, trim, ruby)
-        return 'rows', relpath, file_hash, (category, title, order_key(relpath), rows, 'txt', [])
+        return 'rows', relpath, file_hash, (category, title, order_key(utils.name_key(relpath)), rows, 'txt', [])
     except Exception as error:
         return 'error', relpath, None, f'{type(error).__name__}: {error}'
 
@@ -182,7 +151,7 @@ def create_schema(conn):
     )''')
     conn.execute('''CREATE TABLE IF NOT EXISTS custom_sections (
         source_id INTEGER NOT NULL, section_no INTEGER NOT NULL, heading TEXT,
-        PRIMARY KEY (source_id, section_no)
+        image_only INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (source_id, section_no)
     )''')
     conn.execute('''CREATE TABLE IF NOT EXISTS custom_quiet (
         rowid INTEGER PRIMARY KEY, source_id INTEGER NOT NULL, file TEXT NOT NULL, line TEXT NOT NULL
@@ -193,73 +162,31 @@ def create_schema(conn):
         conn.execute('ALTER TABLE custom_source_meta ADD COLUMN paired_folder TEXT')
 
 
-class RowRanges:
-    # 613 changed files took 250.8 s that way, 0.33 s a file
-
-    def __init__(self, conn):
-        self.conn = conn
-        self.ranges = None
-
-    def get(self, source_id):
-        if self.ranges is None:
-            self.ranges = {s: (lo, hi) for s, lo, hi in self.conn.execute(
-                f'SELECT source_id, MIN(rowid), MAX(rowid) FROM {TABLE} GROUP BY source_id')}
-        return self.ranges.pop(source_id, None)
-
-
-def drop_rows(conn, source_id, ranges):
-    conn.execute('DELETE FROM custom_quiet WHERE source_id = ?', (source_id,))
-    span = ranges.get(source_id)
-    if span is None:
-        return 0
-    return conn.execute(f'DELETE FROM {TABLE} WHERE rowid BETWEEN ? AND ? AND source_id = ?',
-                        (*span, source_id)).rowcount
-
-
-def build_folders(conn):
-    folders = {'': [None, '', order_key(''), 0, 0]}
-    metadata = {utils.name_key(k): v for k, v in conn.execute('SELECT relpath, path FROM custom_source_meta')}
-    for relpath, category, key, lines in conn.execute('SELECT relpath, category, order_key, lines FROM sources'):
-        norm = utils.name_key(relpath)
-        parts = metadata.get(norm, norm).split('/')
-        parents = [''] + (['/'.join(parts[:n]) for n in range(1, len(parts))] if len(parts) > 1 else [category])
-        for path in parents:
-            parent, _, name = path.rpartition('/')
-            item = folders.setdefault(path, [parent, name, key, 0, 0])
-            item[2] = min(item[2], key) if item[3] else key
-            item[3] += 1
-            item[4] += lines
-    rows = [(path, *item) for path, item in folders.items()]
-    # Rewritten only when it differs: an unchanged library leaves custom.db as it was
-    if {tuple(r) for r in conn.execute('SELECT * FROM custom_folders')} == set(rows):
-        return
-    conn.execute('DELETE FROM custom_folders')
-    conn.executemany('INSERT INTO custom_folders VALUES (?, ?, ?, ?, ?, ?)', rows)
-
-
-def build_tables(conn):
-    utils.ensure_line_lengths(conn, DB_PATH, TABLE, 'custom', paths.index_workers())
+def build_tables(conn, db=None):
+    utils.ensure_line_lengths(conn, db or db_path(), TABLE, 'custom', paths.index_workers())
     control.check_stop()
     utils.ensure_ruby_lexicon(conn, TABLE, 'custom', paths.index_workers())
     control.check_stop()
     kanji_table.build(conn, TABLE)
-    build_folders(conn)
+    build_folders(conn, TABLE)
 
 
-@control.owned(lambda: DB_PATH)
+@control.owned(lambda: db_path())
 def run_tables():
+    DB_PATH = db_path()
     with control.connection(DB_PATH) as conn:
         if conn.execute('SELECT 1 FROM sqlite_master WHERE name = ?', (TABLE,)).fetchone() is None:
             utils.say('Tables ready: no custom index yet.')
             return
-        build_tables(conn)
+        build_tables(conn, DB_PATH)
         conn.commit()
         line_repeats.ensure(conn, 'custom', DB_PATH, paths.index_workers(), show=True)
     utils.say('Tables ready.')
 
 
-@control.owned(lambda: DB_PATH)
+@control.owned(lambda: db_path())
 def run_custom_indexer(force=False, outdated=False, allow_removal=False):
+    CUSTOM_ROOT_DIR, DB_PATH = root_dir(), db_path()
     utils.say(f'Starting custom indexer on {CUSTOM_ROOT_DIR} (force={force}, outdated={outdated})...')
     roots = paths.index_roots('custom', CUSTOM_ROOT_DIR, paths.media_roots('custom'))
     if CUSTOM_ROOT_DIR is None:
@@ -272,7 +199,7 @@ def run_custom_indexer(force=False, outdated=False, allow_removal=False):
         missing = next(root for root in roots if not os.path.isdir(root))
         utils.emit('root_missing', f'ROOT_MISSING {missing}', folder=missing)
         return
-    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    paths.make_dirs(os.path.dirname(os.path.abspath(DB_PATH)))
     excluded = control.StreamLog(os.path.join(paths.logs_dir(), 'excluded_custom_lines.txt'),
                                  lambda row: f'[{row[0]}] {row[1]}')
     with control.connection(DB_PATH) as conn:
@@ -287,15 +214,17 @@ def run_custom_indexer(force=False, outdated=False, allow_removal=False):
         utils.ensure_stat_columns(conn)
         utils.report_outdated(conn, 'custom')
         conn.commit()
-        build_tables(conn)
+        build_tables(conn, DB_PATH)
+        # Written only when built and in step, as the other indexers do (no table on SQLite before 3.43)
+        kanji = kanji_table.ready(conn, TABLE)
         existing = {utils.name_key(row['relpath']): dict(row) for row in conn.execute('SELECT * FROM sources')}
         stat_of = {}
         skipped_before = {utils.name_key(r['relpath']): dict(r) for r in conn.execute('SELECT * FROM custom_skipped')}
         filtered = utils.filtered_names(paths.filtered_list(), 'custom')
         jobs, current, other_count, n_filtered = [], set(), 0, 0
         trim, ruby = paths.custom_trim(), paths.custom_ruby()
-        unnamed = []
-        for source_root, folder, kept, other in utils.media_walk_roots(roots, 'custom', unnamed=unnamed):
+        unnamed, walk_errors = [], []
+        for source_root, folder, kept, other in utils.media_walk_roots(roots, 'custom', unnamed=unnamed, errors=walk_errors):
             control.check_stop()
             other_count += other
             for name in kept:
@@ -305,6 +234,9 @@ def run_custom_indexer(force=False, outdated=False, allow_removal=False):
                 if key in filtered:
                     n_filtered += 1
                     continue
+                if key in current:
+                    utils.skipped_clash(relpath)
+                    continue
                 current.add(key)
                 old = existing.get(key)
                 known = old['file_hash'] if old else (skipped_before[key]['file_hash'] if key in skipped_before else None)
@@ -312,49 +244,51 @@ def run_custom_indexer(force=False, outdated=False, allow_removal=False):
                                          or utils.trim_outdated(old['kind'], old['trimmed'], trim)
                                          or utils.ruby_outdated(old['kind'], old['ruby'], ruby)):
                     known = None
+                # A skipped file records no reader format: --outdated reads it again, as a newer reader may read it
+                if outdated and not old and key in skipped_before:
+                    known = None
+                # A source of a kind Custom does not read (a database another build wrote) is read
+                # again whatever its hash, so it is refused as unsupported and its rows go
                 if old and old['kind'] not in ('txt', 'md'):
                     known = None
                 # The stat before any hash: a file written after it reads as changed next run
                 stat_of[relpath] = file_stat(path)
                 if old:
-                    known = known_hash(known, (old['file_size'], old['file_mtime_ns']), path, current=stat_of[relpath])
+                    known = known_hash(known, (old['file_size'], old['file_mtime_ns']), path, stat_of[relpath])
                 jobs.append((path, relpath, known, trim))
         utils.report_unnamed(unnamed, roots)
-        jobs.sort(key=lambda job: order_key(job[1]))
+        unread = utils.report_unreadable(walk_errors, roots)
+        jobs.sort(key=lambda job: order_key(utils.name_key(job[1])))
         md_jobs = [job for job in jobs if job[1].lower().endswith('.md')]
         # An indexed file not on disk keeps its place until its removal: a held removal (most of the
         # library gone at once) leaves its rows, so its title stays its folder page's too
         missing = set(existing) - current
-        existing_meta = {tuple(r) for r in conn.execute('SELECT * FROM custom_source_meta')}
-        held_meta = {r for r in existing_meta if utils.name_key(r[0]) in missing}
-        if md_jobs and (
-            any(not isinstance(job[2], type(job[2])) or type(job[2]).__name__ != 'Unchanged' for job in md_jobs)
-            or {r[0] for r in existing_meta - held_meta} != {job[1] for job in md_jobs}
-        ):
+        stored_meta = {utils.name_key(r[0]) for r in conn.execute('SELECT relpath FROM custom_source_meta')}
+        md_keys = {utils.name_key(job[1]) for job in md_jobs}
+        if md_jobs and all(isinstance(job[2], Unchanged) for job in md_jobs) and md_keys == stored_meta - missing:
+            jobs = [(*job, None, ruby) for job in jobs]
+        else:
             catalog = Catalog((job[0], job[1]) for job in jobs)
             jobs = [(*job, catalog.get(job[1]), ruby) for job in jobs]
             source_meta = [(job[1], meta['path'], meta['folder_page'], meta['paired_folder']) for job in jobs
                            if (meta := catalog.get(job[1])) is not None]
-            source_meta += list(held_meta)
-            if existing_meta != set(source_meta):
+            source_meta += [tuple(r) for r in conn.execute('SELECT * FROM custom_source_meta')
+                            if utils.name_key(r[0]) in missing]
+            if {tuple(r) for r in conn.execute('SELECT * FROM custom_source_meta')} != set(source_meta):
                 conn.execute('DELETE FROM custom_source_meta')
                 conn.executemany('INSERT INTO custom_source_meta VALUES (?, ?, ?, ?)', source_meta)
             # By id: a WHERE on replace(relpath, ...) read every source once a page (16,000 files: 19 s)
-            ids = {}
-            for k_ex, r_ex in existing.items():
-                ids.setdefault(k_ex, []).append(r_ex['id'])
             conn.executemany('UPDATE sources SET category = ?1, title = ?2, order_key = ?3 WHERE id = ?4 '
                              'AND (category IS NOT ?1 OR title IS NOT ?2 OR order_key IS NOT ?3)',
-                             [(meta['category'], meta['title'], meta['order_key'], source_id)
-                              for relpath, meta in catalog.meta.items() for source_id in ids.get(relpath, ())])
-            n_md = len(catalog.meta)
-        else:
-            jobs = [(*job, None, ruby) for job in jobs]
-            if not md_jobs and existing_meta - held_meta:
-                conn.executemany('DELETE FROM custom_source_meta WHERE relpath = ?',
-                                 [(r[0],) for r in existing_meta - held_meta])
-            n_md = len(md_jobs)
+                             [(meta['category'], meta['title'], meta['order_key'], existing[relpath]['id'])
+                              for relpath, meta in catalog.meta.items() if relpath in existing])
+        # A .txt is placed by its path written with `/`, as a .md is: on Windows its key came from the
+        # path with `\`, which sorts after a letter, so a subfolder's file came before a loose one.
+        # Corrected in place, by id, without reading the file again
+        conn.executemany('UPDATE sources SET order_key = ?1 WHERE id = ?2 AND order_key IS NOT ?1',
+                         [(order_key(key), row['id']) for key, row in existing.items() if row['kind'] == 'txt'])
         n_txt = sum(job[1].lower().endswith('.txt') for job in jobs)
+        n_md = len(md_jobs)
         utils.say(f'Found {n_txt} .txt and {n_md} .md file(s) in {CUSTOM_ROOT_DIR}.')
         utils.say(f'other files: {other_count}')
         reasons = {}
@@ -366,7 +300,7 @@ def run_custom_indexer(force=False, outdated=False, allow_removal=False):
         top = conn.execute('SELECT MAX(COALESCE((SELECT rowid FROM custom ORDER BY rowid DESC LIMIT 1), 0), '
                            'COALESCE((SELECT MAX(rowid) FROM custom_quiet), 0))').fetchone()
         next_rowid = top[0] + 1
-        ranges = RowRanges(conn)
+        ranges = RowRanges(conn, TABLE)
         indexed = skipped = failed = removed = deleted_rows = inserted_rows = pending = 0
         last_commit = time.monotonic()
         meta_written = False
@@ -375,7 +309,7 @@ def run_custom_indexer(force=False, outdated=False, allow_removal=False):
 
         def drop(source_id):
             drops[0] += 1
-            return drop_rows(conn, source_id, ranges)
+            return drop_rows(conn, TABLE, source_id, ranges)
 
         def flush():
             control.check_stop()
@@ -384,9 +318,10 @@ def run_custom_indexer(force=False, outdated=False, allow_removal=False):
                 conn.execute('DELETE FROM custom_lines WHERE rowid NOT IN (SELECT id FROM custom_docsize) '
                              'AND rowid NOT IN (SELECT rowid FROM custom_quiet)')
                 utils.drop_orphan_lengths(conn, TABLE)
-                kanji_table.drop_orphans(conn, TABLE)
+                if kanji:
+                    kanji_table.drop_orphans(conn, TABLE)
                 swept[0] = drops[0]
-            build_folders(conn)
+            build_folders(conn, TABLE)
             conn.commit()
             control.committed(indexed, skipped, removed)
 
@@ -457,7 +392,8 @@ def run_custom_indexer(force=False, outdated=False, allow_removal=False):
                              [(next_rowid + i, r[8], *(tuple(r[9] or ()) + (None,) * 3)[:3]) for i, r in enumerate(rows)])
             utils.write_line_lengths(conn, ((next_rowid + i, r[6]) for i, r in enumerate(rows) if r[10]), 'custom', computed=True)
             utils.write_token_lengths(conn, ((next_rowid + i, r[5]) for i, r in enumerate(rows) if r[10]))
-            kanji_table.write(conn, TABLE, ((next_rowid + i, r[7]) for i, r in enumerate(rows) if r[10]), computed=True)
+            if kanji:
+                kanji_table.write(conn, TABLE, ((next_rowid + i, r[7]) for i, r in enumerate(rows) if r[10]), computed=True)
             next_rowid += len(rows)
             indexed += 1
             pending += 1
@@ -465,7 +401,9 @@ def run_custom_indexer(force=False, outdated=False, allow_removal=False):
             if pending >= COMMIT_EVERY_FILES or time.monotonic() - last_commit >= COMMIT_EVERY_SECONDS:
                 flush()
                 pending, last_commit = 0, time.monotonic()
-        gone, held = utils.held_removals(len(existing), set(existing) - current, filtered, allow_removal)
+        gone_now = {k for k in set(existing) - current if not utils.unread_folder(k, unread)}
+        gone, held = utils.held_removals(len(existing), gone_now, filtered, allow_removal,
+                                         utils.moved_copies(conn, gone_now, current, existing))
         control.phase('removals', total=len(gone))
         for key in sorted(gone):
             control.check_stop()
@@ -484,7 +422,8 @@ def run_custom_indexer(force=False, outdated=False, allow_removal=False):
             conn.executemany('DELETE FROM custom_source_meta WHERE relpath = ?',
                              [(r[0],) for r in conn.execute('SELECT relpath FROM custom_source_meta')
                               if utils.name_key(r[0]) in gone_keys])
-        flush()
+        if indexed or removed or drops[0]:
+            flush()
         if drops[0]:
             conn.execute('DELETE FROM custom_sections WHERE source_id NOT IN (SELECT id FROM sources)')
         # The orphaned custom_lines went at the flush above, the same sweep (a rowid in custom is one in custom_docsize)
@@ -503,8 +442,8 @@ if __name__ == '__main__':
     cli_owner('aobana.indexing.custom_indexer')
     utils.start_output()
     if '--tables' in sys.argv:
-        if os.path.exists(DB_PATH):
+        if os.path.exists(db_path()):
             run_tables()
     else:
         run_custom_indexer(force='--force' in sys.argv, outdated='--outdated' in sys.argv,
-                           allow_removal=utils.ALLOW_REMOVAL_FLAG in sys.argv)
+                           allow_removal=utils.removal_allowed(sys.argv))

@@ -14,9 +14,32 @@ OLD_ROOT_FILES="app.py"
 say() { printf '\n== %s\n' "$1"; }
 
 say "Stopping Aobana"
-pkill -f "[p]root-distro login $DISTRO" 2>/dev/null
-sleep 1
-echo "done"
+PORT="$AOBANA_PORT"
+CONFIG="$AOBANA_DIR/data/config.json"
+if [ -z "$PORT" ] && [ -f "$CONFIG" ]; then
+    PORT=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$CONFIG" | head -n 1)
+fi
+PORT="${PORT:-5000}"
+# What runs in Aobana's Ubuntu. proot-distro replaces itself with proot, so the command line names the
+# container's folder and no longer "proot-distro login"; the server inside it is named too.
+running() { pgrep -f "/([c]ontainers/$DISTRO/rootfs|[i]nstalled-rootfs/$DISTRO)|-m [a]obana\.server\.app" 2>/dev/null; }
+if [ -n "$(running)" ]; then
+    # Asked to quit as the page's ✕ does, so a save under way ends; what is still there is stopped
+    curl -fsS -m 3 -X POST -H 'X-Aobana: 1' -H 'Content-Type: application/json' -d '{}' \
+        "http://127.0.0.1:$PORT/api/quit" >/dev/null 2>&1
+    for _ in $(seq 1 10); do [ -z "$(running)" ] && break; sleep 0.5; done
+    for sig in TERM KILL; do
+        pids="$(running)"
+        [ -z "$pids" ] && break
+        kill -s "$sig" $pids 2>/dev/null
+        sleep 1
+    done
+fi
+if [ -n "$(running)" ]; then
+    echo "Aobana could not be stopped: close Termux after this."
+else
+    echo "done"
+fi
 
 say "Aobana's Ubuntu"
 if [ -d "$PD_DIR/containers/$DISTRO/rootfs" ] && command -v proot-distro >/dev/null; then
@@ -64,6 +87,6 @@ fi
 cat <<EOF
 
 Aobana is uninstalled.
-Your databases, media and settings in $AOBANA_DIR (if there were any) were kept;
-delete them with a file manager if you no longer want them.
+Your databases, media, settings, reading places, bookmarks and notes in $AOBANA_DIR
+(if there were any) were kept; delete them with a file manager if you no longer want them.
 EOF

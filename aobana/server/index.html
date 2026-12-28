@@ -9,6 +9,9 @@
   <script type="application/json" id="aobana-media">{{ media_boot|tojson }}</script>
   <script type="application/json" id="aobana-known-words">{{ known_words|tojson }}</script>
   {% if handoff %}<script type="application/json" id="aobana-handoff">{{ handoff|tojson }}</script>{% endif %}
+  <script type="application/json" id="aobana-kept-keys">{{ kept_keys|tojson }}</script>
+  {% if kept_copy %}<script type="application/json" id="aobana-kept-copy">{{ kept_copy|tojson }}</script>{% endif %}
+  <meta name="aobana-kept-exists" content="{{ '1' if kept_copy_exists else '' }}">
   <script>
     (function () {
       var el = document.getElementById('aobana-handoff');
@@ -39,12 +42,43 @@
         fetch('/api/profile-handoff', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Aobana': '1' }, body: JSON.stringify({ applied: doc.written_at }) }).catch(function () {});
       } catch (e) {}
     })();
+    // A browser's own settings kept on the server too (browser_handoff.BROWSER_KEPT_KEYS): a browser with
+    // none of them takes the server's copy, before the theme below is read, and one that never held a
+    // list of favorites takes the copy's (a list its user emptied is there, empty). The cookie, one per
+    // port as localStorage is, tells the server this browser has its list: no copy sent with the page.
+    // A browser that lost its storage but not its cookie asks for the copy here, before anything is
+    // written: the first favorite saved next would take the copy's place.
+    (function () {
+      try {
+        var keys = JSON.parse(document.getElementById('aobana-kept-keys').textContent), own = false;
+        for (var i = 0; i < keys.length && !own; i++) own = localStorage.getItem(keys[i]) !== null;
+        var favs = localStorage.getItem('savedSentences') !== null;
+        var el = document.getElementById('aobana-kept-copy'), copy = null;
+        var cookie = 'aobana_kept_' + (location.port || '80') + '=';
+        if (!favs && el) copy = JSON.parse(el.textContent);
+        else if (!favs && document.cookie.indexOf(cookie + '1') >= 0 && document.querySelector('meta[name="aobana-kept-exists"]').content === '1') {
+          try {
+            var ask = new XMLHttpRequest();
+            ask.open('GET', '/api/browser-settings', false);
+            ask.setRequestHeader('X-Aobana', '1');
+            ask.send();
+            if (ask.status === 200) copy = JSON.parse(ask.responseText).items;
+          } catch (e) {}
+        }
+        for (var k in copy || {}) {
+          if (own && k !== 'savedSentences' && k !== 'fav_stamp') continue;
+          if (Object.prototype.hasOwnProperty.call(copy, k) && keys.indexOf(k) >= 0 && typeof copy[k] === 'string') localStorage.setItem(k, copy[k]);
+        }
+        favs = localStorage.getItem('savedSentences') !== null;
+        document.cookie = cookie + (favs ? '1; max-age=315360000' : '; max-age=0') + '; path=/; SameSite=Strict';
+      } catch (e) {}
+    })();
     (function () {
       var get = function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } };
       var put = function (k, v) { try { localStorage.setItem(k, v); } catch (e) {} };
       var theme = get('theme');
       if (theme === 'dark') theme = 'night';
-      var light = ['haze', 'paper'], dark = ['night', 'midnight'];
+      var light = ['haze', 'paper', 'sepia'], dark = ['night', 'midnight'];
       var mode = get('theme_mode');
       if (mode !== 'device' && mode !== 'light' && mode !== 'dark') {
         if (light.indexOf(theme) >= 0 && !get('theme_light')) put('theme_light', theme);
@@ -57,7 +91,8 @@
       theme = fam.indexOf(slot) >= 0 ? slot : (isLight ? 'paper' : 'night');
       put('theme', theme);
       var bar = document.querySelector('meta[name="theme-color"]');
-      if (bar) bar.setAttribute('content', { paper: '#f7f7f5', haze: '#e4eaf1', night: '#181a1b', midnight: '#000000' }[theme]);
+      var pages = { paper: '#f7f7f5', haze: '#e4eaf1', sepia: '#f4ecd8', night: '#181a1b', midnight: '#000000' };
+      if (bar) bar.setAttribute('content', pages[theme]);
       document.documentElement.setAttribute('data-theme', theme);
       document.documentElement.classList.add('preload');
       var accent = get('accent');
@@ -79,10 +114,13 @@
       try {
         var nav = (performance.getEntriesByType('navigation')[0] || {}).type;
         var rmReopen = (nav === 'reload' || nav === 'back_forward') && sessionStorage.getItem('aobana_rm_open') === '1';
-        if ((rmReopen || sessionStorage.getItem('aobana_rm_jump'))
+        if ((rmReopen || sessionStorage.getItem('aobana_rm_jump') || /[?&]read=1\b/.test(location.search))
             && /[?&]tab=media\b/.test(location.search) && /[?&]folder=[^&]/.test(location.search)) {
           document.documentElement.classList.add('rm-booting');
           setTimeout(function () { document.documentElement.classList.remove('rm-booting'); }, 3000);
+          var kind = new URLSearchParams(location.search).get('media');
+          var own = (JSON.parse(get('aobana_reader_prefs_' + kind) || 'null') || {}).theme;
+          if (pages[own]) document.documentElement.style.setProperty('--rm-boot', pages[own]);
         }
       } catch (e) {}
       try {
@@ -99,9 +137,9 @@
       } catch (e) {}
     })();
   </script>
-  <meta name="darkreader" content="NO-DARKREADER-PLUGIN">
+  <meta name="darkreader-lock">
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, interactive-widget=resizes-visual">
   <title>露草</title>
   <link rel="expect" href="#first-frame" blocking="render">
   <link rel="icon" type="image/svg+xml" href="/static/aobana.svg?v={{ asset_v }}">
@@ -114,30 +152,47 @@
     }
   </style>
   <link rel="stylesheet" href="/static/app.css?v={{ asset_v }}">
+  <link rel="stylesheet" href="/static/search/search.css?v={{ asset_v }}">
+  <link rel="stylesheet" href="/static/media/media.css?v={{ asset_v }}">
+  <link rel="stylesheet" href="/static/saved/saved.css?v={{ asset_v }}">
+  <link rel="stylesheet" href="/static/library/library.css?v={{ asset_v }}">
+  <link rel="stylesheet" href="/static/windows.css?v={{ asset_v }}">
+  <link rel="stylesheet" href="/static/layouts.css?v={{ asset_v }}">
+  <link rel="stylesheet" href="/static/search/learn.css?v={{ asset_v }}">
+  <link rel="stylesheet" href="/static/reader/reader.css?v={{ asset_v }}">
   <script src="/static/i18n.js?v={{ asset_v }}"></script>
   <script src="/static/core.js?v={{ asset_v }}"></script>
-  <script src="/static/search.js?v={{ asset_v }}"></script>
-  <script src="/static/cards.js?v={{ asset_v }}"></script>
-  <script src="/static/media.js?v={{ asset_v }}"></script>
-  <script src="/static/reader_prefs.js?v={{ asset_v }}"></script>
-  <script src="/static/reader_anchors.js?v={{ asset_v }}"></script>
-  <script src="/static/reader_core.js?v={{ asset_v }}"></script>
-  <script src="/static/reader_layout.js?v={{ asset_v }}"></script>
-  <script src="/static/reader_ui.js?v={{ asset_v }}"></script>
-  <script src="/static/reader_manga.js?v={{ asset_v }}"></script>
-  <script src="/static/reader_notes.js?v={{ asset_v }}"></script>
-  <script src="/static/saved.js?v={{ asset_v }}"></script>
-  <script src="/static/exports.js?v={{ asset_v }}"></script>
-  <script src="/static/custom.js?v={{ asset_v }}"></script>
-  <script src="/static/settings.js?v={{ asset_v }}"></script>
-  <script src="/static/library.js?v={{ asset_v }}"></script>
+  <script src="/static/saved/favorites.js?v={{ asset_v }}"></script>
+  <script src="/static/theme.js?v={{ asset_v }}"></script>
+  <script src="/static/search/search.js?v={{ asset_v }}"></script>
+  <script src="/static/search/sidebar.js?v={{ asset_v }}"></script>
+  <script src="/static/search/search_bar.js?v={{ asset_v }}"></script>
+  <script src="/static/search/cards.js?v={{ asset_v }}"></script>
+  <script src="/static/media/media.js?v={{ asset_v }}"></script>
+  <script src="/static/media/media_title.js?v={{ asset_v }}"></script>
+  <script src="/static/reader/reader_prefs.js?v={{ asset_v }}"></script>
+  <script src="/static/reader/reader_anchors.js?v={{ asset_v }}"></script>
+  <script src="/static/reader/reader_core.js?v={{ asset_v }}"></script>
+  <script src="/static/reader/reader_audio.js?v={{ asset_v }}"></script>
+  <script src="/static/reader/reader_layout.js?v={{ asset_v }}"></script>
+  <script src="/static/reader/reader_ui.js?v={{ asset_v }}"></script>
+  <script src="/static/reader/reader_search.js?v={{ asset_v }}"></script>
+  <script src="/static/reader/reader_manga.js?v={{ asset_v }}"></script>
+  <script src="/static/reader/reader_notes.js?v={{ asset_v }}"></script>
+  <script src="/static/saved/saved.js?v={{ asset_v }}"></script>
+  <script src="/static/saved/exports.js?v={{ asset_v }}"></script>
+  <script src="/static/media/custom.js?v={{ asset_v }}"></script>
+  <script src="/static/settings/settings.js?v={{ asset_v }}"></script>
+  <script src="/static/settings/backup.js?v={{ asset_v }}"></script>
+  <script src="/static/library/library.js?v={{ asset_v }}"></script>
+  <script src="/static/library/library_check.js?v={{ asset_v }}"></script>
   <script src="/static/guide.js?v={{ asset_v }}"></script>
   <script src="/static/notices.js?v={{ asset_v }}"></script>
-  <script src="/static/learn.js?v={{ asset_v }}"></script>
+  <script src="/static/search/learn.js?v={{ asset_v }}"></script>
   <script src="/static/app.js?v={{ asset_v }}"></script>
-  <link rel="stylesheet" href="/static/player.css?v={{ asset_v }}">
-  <script src="/static/player.js?v={{ asset_v }}"></script>
-  <script src="/static/player-ui.js?v={{ asset_v }}"></script>
+  <link rel="stylesheet" href="/static/player/player.css?v={{ asset_v }}">
+  <script src="/static/player/player.js?v={{ asset_v }}"></script>
+  <script src="/static/player/player-ui.js?v={{ asset_v }}"></script>
 </head>
 <body>
   <header class="topbar">
@@ -192,8 +247,9 @@
     <div class="topbar-menu" id="topbar-menu"><nav class="menu-tabs"></nav><div class="topbar-right menu-right"></div></div>
     <div class="topbar-path" id="topbar-path"></div>
   </header>
+  <script>try { earlyTabDots(); } catch (e) {}</script>
   <script>try { bootFirstFrame(); } catch (e) {}</script>
-  <template id="first-frame"></template>
+  <script>if (TAB !== 'search') document.write('<template id="first-frame"></template>');</script>
 
   <div class="flex-row" data-tab-panel="search">
     <div class="sidebar">
@@ -201,12 +257,13 @@
         <div class="seg" id="media-seg-side"></div>
         <script>try { renderSideSeg(); } catch (e) {}</script>
         <div class="side-row">
-          <input id="folder-filter" class="folder-filter" type="text" data-i18n-placeholder="filter_folders" placeholder="作品を検索" spellcheck="false" autocomplete="off">
+          <input id="folder-filter" class="folder-filter" type="search" data-i18n-placeholder="filter_folders" placeholder="作品を検索" spellcheck="false" autocomplete="off">
           <button type="button" class="sq-btn audio-only-btn" onclick="toggleAudioOnly()" data-i18n-title="audio_only" title="音声のある文のみ" data-i18n-aria="audio_only" aria-label="音声のある文のみ" aria-pressed="false">♪</button>
           <button type="button" class="sq-btn furi-btn" onclick="toggleFurigana()" data-i18n-title="furigana" title="ふりがな" data-i18n-aria="sc_furigana" aria-label="ふりがなの表示 / 非表示">ふ</button>
           <div class="media-dd" id="media-dd-side"></div>
-          <button type="button" class="sq-btn sheet-close" onclick="closeTitleSheet()" data-i18n-aria="close" aria-label="閉じる">✕</button>
+          <button type="button" class="sq-btn sheet-close" onclick="closeTitleSheet()" data-i18n-aria="close" aria-label="閉じる"><svg class="x-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
         </div>
+        <div class="sb-multi" id="multi-switch"></div>
       </div>
       <ul class="folder-list" id="folder-list-dynamic">
       </ul>
@@ -216,7 +273,7 @@
       <form method="GET" class="search-bar" autocomplete="off" action="/" onsubmit="handleSearchSubmit(event, this)">
         <span id="hidden-folders" hidden></span>
         <div class="search-input-wrap">
-          <input name="q" class="search-input" data-i18n-placeholder="placeholder" data-i18n-aria="tab_search" placeholder="検索" aria-label="検索" value="" autofocus autocomplete="off" spellcheck="false" />
+          <input name="q" class="search-input" type="search" data-i18n-placeholder="placeholder" data-i18n-aria="tab_search" placeholder="検索" aria-label="検索" value="" autocomplete="off" spellcheck="false" />
           <span class="search-btn-box">
             <button type="submit" class="search-btn" data-i18n-aria="tab_search" aria-label="検索">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
@@ -224,21 +281,8 @@
           </span>
         </div>
         <div class="search-options">
-          <label class="exact-chip" id="multi-chip" data-i18n-title="multi_title">
-            <input type="checkbox" id="multi-check">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7"/></svg>
-            <span data-i18n="multi">絞り込み</span>
-          </label>
-          <label class="exact-chip" id="exact-chip" data-i18n-title="exact_title">
-            <input type="checkbox" name="exact" id="exact-check">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7"/></svg>
-            <span data-i18n="exact">完全一致</span>
-          </label>
-          <label class="exact-chip" id="ruby-only-chip" data-i18n-title="ruby_only_title">
-            <input type="checkbox" name="ruby_only" id="ruby-only-check">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7"/></svg>
-            <span data-i18n="ruby_only">ルビのみ</span>
-          </label>
+          <input type="hidden" name="exact" id="exact-input" value="on" disabled>
+          <input type="hidden" name="ruby_only" id="ruby-only-input" value="on" disabled>
           <input type="hidden" name="media" id="media-input" value="all">
           <div class="sort-dd" id="sort-select"></div>
           <input type="hidden" name="sort" id="sort-input" value="recommended">
@@ -248,6 +292,7 @@
       </form>
       <div class="phone-row">
         <div class="phone-titles dd"><button type="button" class="dd-btn" onclick="openTitleSheet()"><span class="dd-label" id="phone-titles-label"></span><span class="count-badge" hidden></span></button></div>
+        <div class="sb-sortsq" id="sort-select-phone"></div>
         <button type="button" class="sq-btn audio-only-btn" onclick="toggleAudioOnly()" data-i18n-title="audio_only" title="音声のある文のみ" data-i18n-aria="audio_only" aria-label="音声のある文のみ" aria-pressed="false">♪</button>
         <button type="button" class="sq-btn furi-btn" onclick="toggleFurigana()" data-i18n-title="furigana" title="ふりがな" data-i18n-aria="sc_furigana" aria-label="ふりがなの表示 / 非表示">ふ</button>
         <div class="media-dd" id="media-dd-phone"></div>
@@ -294,10 +339,10 @@
         <div class="media-toolbar">
           <div class="seg" id="media-seg"></div>
           <div class="media-find">
-            <input id="media-filter" class="folder-filter" type="text" data-i18n-placeholder="media_filter" data-i18n-aria="media_filter" placeholder="" spellcheck="false" autocomplete="off">
+            <input id="media-filter" class="folder-filter" type="search" data-i18n-placeholder="media_filter" data-i18n-aria="media_filter" placeholder="" spellcheck="false" autocomplete="off">
             <form id="media-form" class="media-detail-form" autocomplete="off" hidden>
               <div class="search-input-wrap">
-                <input id="media-q" class="search-input" type="text" data-i18n-placeholder="placeholder" placeholder="" autocomplete="off" spellcheck="false">
+                <input id="media-q" class="search-input" type="search" data-i18n-placeholder="placeholder" placeholder="" autocomplete="off" spellcheck="false">
                 <span class="search-btn-box">
                   <button type="submit" class="search-btn" data-i18n-aria="tab_search" aria-label="検索">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
@@ -352,20 +397,30 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
               <span data-i18n="lib_run">インデックス作成</span>
             </button>
-            <button class="btn primary" id="lib-optimize" onclick="startIndex('', false, true)" hidden>
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10M15 10v10"/></svg>
-              <span data-i18n="lib_tables_run">最適化する</span>
-            </button>
           </div>
         </div>
         <div class="an-note" id="lib-media-off" hidden></div>
         <div class="notice" id="lib-note" hidden></div>
         <div id="lib-refresh" class="lib-refresh" role="status" hidden></div>
-        <div class="notice" id="lib-outdated" hidden></div>
         <div id="lib-estimate"></div>
         <div id="lib-status"></div>
       </div>
-      <div class="lib-card" id="lib-overview" hidden></div>
+      <div class="lib-card lib-tables-card" id="lib-outdated" hidden>
+        <div class="lib-run-row">
+          <div class="lib-run-text">
+            <div class="lib-state" id="lib-tables-state"></div>
+            <div class="facts" id="lib-tables-lead"></div>
+          </div>
+          <div class="btns lib-run-btns">
+            <button class="btn primary" id="lib-optimize" onclick="startIndex('', false, true)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10M15 10v10"/></svg>
+              <span data-i18n="lib_tables_run">最適化する</span>
+            </button>
+            <div class="notice ok lib-tables-done" id="lib-tables-done" hidden></div>
+          </div>
+        </div>
+      </div>
+      <div class="lib-card" id="lib-overview-box" hidden></div>
       <div class="lib-card" id="lib-pairs"></div>
       <div class="lib-card" id="lib-check-glance" hidden></div>
       <div class="lib-card" id="lib-workers">
@@ -382,7 +437,8 @@
           <button class="btn" onclick="saveWorkers()" data-i18n="workers_save">保存</button>
           <button class="btn" onclick="saveWorkers('auto')" data-i18n="workers_auto">おすすめに戻す</button>
         </div>
-        <div class="notice" id="workers-note" hidden style="margin:0.8em 0 0;"></div>
+        <p class="muted workers-other" data-i18n-html="workers_other"></p>
+        <div class="workers-note-slot"><div class="notice" id="workers-note" hidden></div></div>
       </div>
       </div>
       <div class="lib-pane" data-lib-pane="folders" data-lib-label="lib_tab_folders" hidden>
@@ -390,7 +446,7 @@
         <h3 data-i18n="lib_folders_title">フォルダ</h3>
         <div class="facts lib-folders-lead" data-i18n="lib_folders_lead"></div>
         <div class="an-note" id="lib-folders-off" hidden></div>
-        <div id="lib-folders"></div>
+        <div id="lib-folders-box"></div>
       </div>
       </div>
       <div class="lib-pane" data-lib-pane="check" data-lib-label="lib_tab_check" hidden>
@@ -416,10 +472,11 @@
       <div class="set-tabs" id="set-tabs" role="tablist"></div>
       <div class="set-pane" data-set-pane="general" data-set-label="set_tab_general">
         <div class="lib-card" id="set-look"></div>
+        <div class="lib-card" id="set-search"></div>
         <div class="lib-card" id="set-media"></div>
       </div>
       <div class="set-pane" data-set-pane="reader" data-set-label="set_tab_reader" hidden>
-        <div class="lib-card" id="set-reader"></div>
+        <div class="lib-card" id="set-reader-box"></div>
       </div>
       <div class="set-pane" data-set-pane="data" data-set-label="set_tab_data" hidden>
         <div class="lib-card" id="set-known-words"></div>
@@ -449,6 +506,7 @@
       <div class="set-pane" data-set-pane="advanced" data-set-label="set_tab_advanced" hidden>
         <div class="lib-card" id="lib-data"></div>
         <div class="lib-card" id="lib-awake"></div>
+        <div class="lib-card" id="lib-phone-browser" hidden></div>
         <div class="lib-card" id="search-workers-card">
           <h3 data-i18n="search_workers_title">検索の並列処理</h3>
           <p class="muted" id="search-workers-lead" style="margin:0 0 0.8em; font-size:0.9em;"></p>
@@ -463,7 +521,8 @@
             <button class="btn" onclick="saveSearchWorkers()" data-i18n="workers_save">保存</button>
             <button class="btn" onclick="saveSearchWorkers(true)" data-i18n="workers_auto">おすすめに戻す</button>
           </div>
-          <div class="notice" id="search-workers-note" hidden style="margin:0.8em 0 0;"></div>
+          <p class="muted workers-other" data-i18n-html="search_workers_other"></p>
+          <div class="workers-note-slot"><div class="notice" id="search-workers-note" hidden></div></div>
         </div>
         <div class="lib-card" id="lib-port">
           <h3 data-i18n="port_title">ポート</h3>
@@ -493,7 +552,7 @@
     <div class="modal-card" role="dialog" aria-modal="true">
       <div class="modal-header">
         <h3 class="modal-title" data-i18n="sc_title">ショートカット</h3>
-        <button type="button" class="modal-close" onclick="toggleShortcutsModal()" data-i18n-title="close" data-i18n-aria="close" title="閉じる" aria-label="閉じる">✕</button>
+        <button type="button" class="modal-close" onclick="toggleShortcutsModal()" data-i18n-title="close" data-i18n-aria="close" title="閉じる" aria-label="閉じる"><svg class="x-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
       </div>
       <div class="seg seg-fit sc-tabs" role="tablist">
         <button type="button" class="seg-btn" role="tab" data-sc-tab="app" onclick="showShortcutsTab('app')" data-i18n="sc_tab_app"></button>
@@ -502,8 +561,12 @@
       <div class="sc-pane" data-sc-pane="app">
         <h4 class="sc-group" data-i18n="sc_group_general"></h4>
         <div class="shortcut-row"><span data-i18n="sc_focus"></span><div class="shortcut-keys"><span class="kbd-key">Q</span></div></div>
-        <div class="shortcut-row"><span data-i18n="sc_help"></span><div class="shortcut-keys"><span class="kbd-key">?</span></div></div>
+        <div class="shortcut-row"><span data-i18n="sc_help"></span><div class="shortcut-keys"><span class="kbd-key">?</span> / <span class="kbd-key">7</span></div></div>
         <div class="shortcut-row"><span data-i18n="sc_close"></span><div class="shortcut-keys"><span class="kbd-key">Esc</span></div></div>
+        <h4 class="sc-group" data-i18n="sc_group_bar"></h4>
+        <div class="shortcut-row"><span data-i18n="sc_bar_reading"></span><div class="shortcut-keys"><span class="kbd-key">=</span></div></div>
+        <div class="shortcut-row"><span data-i18n="sc_bar_chips"></span><div class="shortcut-keys"><span class="kbd-key">←</span> / <span class="kbd-key">→</span></div></div>
+        <div class="shortcut-row"><span data-i18n="sc_bar_chip_text"></span><div class="shortcut-keys"><span class="kbd-key">Backspace</span></div></div>
         <h4 class="sc-group" data-i18n="sc_group_cards"></h4>
         <div class="shortcut-row"><span data-i18n="sc_next"></span><div class="shortcut-keys"><span class="kbd-key">D</span> / <span class="kbd-key">↓</span></div></div>
         <div class="shortcut-row"><span data-i18n="sc_prev"></span><div class="shortcut-keys"><span class="kbd-key">A</span> / <span class="kbd-key">↑</span></div></div>
@@ -511,6 +574,15 @@
         <div class="shortcut-row"><span data-i18n="sc_save"></span><div class="shortcut-keys"><span class="kbd-key">S</span></div></div>
         <div class="shortcut-row"><span data-i18n="open_in_media"></span><div class="shortcut-keys"><span class="kbd-key">Enter</span></div></div>
         <div class="shortcut-row"><span data-i18n="sc_furigana"></span><div class="shortcut-keys"><span class="kbd-key">F</span></div></div>
+        <h4 class="sc-group" data-i18n="sc_group_tabs"></h4>
+        <div class="shortcut-row"><span data-i18n="sc_home"></span><div class="shortcut-keys"><span class="kbd-key">0</span></div></div>
+        <div class="shortcut-row"><span data-i18n="tab_search"></span><div class="shortcut-keys"><span class="kbd-key">1</span></div></div>
+        <div class="shortcut-row"><span data-i18n="tab_media"></span><div class="shortcut-keys"><span class="kbd-key">2</span></div></div>
+        <div class="shortcut-row"><span data-i18n="tab_saved"></span><div class="shortcut-keys"><span class="kbd-key">3</span></div></div>
+        <div class="shortcut-row"><span data-i18n="tab_library"></span><div class="shortcut-keys"><span class="kbd-key">4</span></div></div>
+        <div class="shortcut-row"><span data-i18n="tab_settings"></span><div class="shortcut-keys"><span class="kbd-key">5</span></div></div>
+        <div class="shortcut-row"><span data-i18n="tab_guide"></span><div class="shortcut-keys"><span class="kbd-key">6</span></div></div>
+        <div class="shortcut-row"><span data-i18n="sc_quit_menu"></span><div class="shortcut-keys"><span class="kbd-key">8</span></div></div>
       </div>
       <div class="sc-pane" data-sc-pane="reader" hidden>
         <h4 class="sc-group" data-i18n="sc_group_move"></h4>
@@ -544,7 +616,7 @@
     <div class="modal-card welcome anki-card" role="dialog" aria-modal="true" aria-labelledby="anki-title">
       <div class="modal-header">
         <h3 class="modal-title" id="anki-title" data-i18n="anki_title">Anki から取り込む</h3>
-        <button type="button" class="modal-close" onclick="closeAnkiDialog()" data-i18n-aria="close" aria-label="閉じる">✕</button>
+        <button type="button" class="modal-close" onclick="closeAnkiDialog()" data-i18n-aria="close" aria-label="閉じる"><svg class="x-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
       </div>
       <div id="anki-body"></div>
     </div>
@@ -583,29 +655,6 @@
         <button class="btn primary setup-finish setup-first" onclick="finishSetup(false)" data-i18n="welcome_start">はじめる</button>
       </div>
     </div>
-    </div>
-  </div>
-
-  <div class="modal-overlay" id="reindex-modal">
-    <div class="modal-card welcome" role="dialog" aria-modal="true">
-      <img src="/static/aobana.svg?v={{ asset_v }}" alt="" draggable="false">
-      <h2 data-i18n="reindex_title">再インデックスをおすすめします</h2>
-      <p id="reindex-body"></p>
-      <div class="btns">
-        <button class="btn" onclick="closeReindex(false)" data-i18n="reindex_later">あとで</button>
-        <button class="btn primary" onclick="closeReindex(true)" data-i18n="reindex_go">ライブラリを開く</button>
-      </div>
-    </div>
-  </div>
-  <div class="modal-overlay" id="tables-modal">
-    <div class="modal-card welcome" role="dialog" aria-modal="true">
-      <img src="/static/aobana.svg?v={{ asset_v }}" alt="" draggable="false">
-      <h2 data-i18n="tables_title">検索用の表を最適化できます</h2>
-      <p id="tables-body"></p>
-      <div class="btns">
-        <button class="btn" onclick="closeTables(false)" data-i18n="reindex_later">あとで</button>
-        <button class="btn primary" onclick="closeTables(true)" data-i18n="reindex_go">ライブラリを開く</button>
-      </div>
     </div>
   </div>
 
@@ -679,14 +728,15 @@
   </div>
 
   <div class="modal-overlay" id="whatsnew-modal">
-    <div class="modal-card welcome big" role="dialog" aria-modal="true">
+    <div class="modal-card welcome big changelog-card" role="dialog" aria-modal="true" aria-labelledby="whatsnew-title">
       <img src="/static/aobana.svg?v={{ asset_v }}" alt="" draggable="false">
       <h2 id="whatsnew-title"></h2>
-      <h3 class="whatsnew-sub" id="whatsnew-sub" data-i18n="whatsnew_sub">主な変更点</h3>
-      <ul class="whatsnew-list" id="whatsnew-list"></ul>
-      <p id="whatsnew-none" data-i18n="whatsnew_none" hidden></p>
+      <div class="changelog-scroll">
+        <h3 class="whatsnew-sub" data-i18n="whatsnew_sub">主な変更点</h3>
+        <ul class="whatsnew-list" id="whatsnew-list"></ul>
+      </div>
       <div class="btns">
-        <button class="btn" type="button" id="whatsnew-more" onclick="whatsNewToChangelog()" data-i18n="whatsnew_more">詳しく見る</button>
+        <button class="btn" type="button" onclick="whatsNewToChangelog()" data-i18n="whatsnew_more">詳しく見る</button>
         <button class="btn primary" type="button" onclick="closeWhatsNew()" data-i18n="close">閉じる</button>
       </div>
     </div>

@@ -33,7 +33,7 @@ SPAN_MARGIN = 0.05
 # Looked for by its reading where no book says an audiobook's sentences as written (an edition in
 # another spelling: 御三 and おさん): a sentence of this many kana or more, said where each of its three
 # stretches of PAIR_READING_PART kana is in a book's row. Two of three paired books whose sentences
-# differ only at their start (test_pairing.py); all three still pair the Mac's one such edition, 8 of 19
+# differ only at their start; all three still pair the Mac's one such edition, 8 of 19
 PAIR_READING_KEY = 18
 PAIR_READING_PART = 12
 
@@ -55,28 +55,35 @@ def load():
         return None
     key = (path, stat.st_mtime_ns, stat.st_size)
     if _KEPT.get("key") != key:
+        # A read that fails (FileBusy) raises and is not kept as "never matched"
         try:
-            with open(path, encoding="utf-8") as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
+            data = json.loads(paths.read_text(path, encoding="utf-8") or "null")
+        except ValueError:
             data = None
         if not isinstance(data, dict) or data.get("version") != VERSION:
             data = None
-        _KEPT.clear()
         _KEPT.update(key=key, data=data)
-    return _KEPT["data"]
+    return _KEPT.get("data")
 
 
 def save(data):
     path = store_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=1)
-        fh.write("\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    paths.replace_file(tmp, path)
+    paths.make_dirs(os.path.dirname(path))
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    # A write that fails (a full disk) takes its part-written copy with it
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=1)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        paths.replace_file(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def stamp(conn):
@@ -195,40 +202,120 @@ def decide(tried, books):
     return [(book, said, lo, hi) for book, (said, lo, hi) in ranked if said >= need and said >= PAIR_EDITION * top]
 
 
-def run(stop=lambda: False, progress=lambda done, total: None):
-    from aobana.indexing import kanji_table
-    audio = paths.open_index(paths.audio_db(), "audio")
-    epub = paths.open_index(paths.epub_db(), "epubs")
+def _pair_one(audio, epub, source_id, relpath, stretches, kanji_ready, books):
+    tried, said = match_audiobook(audio, epub, source_id, stretches, kanji_ready)
+    paired = decide(tried, said)
+    by = "text"
+    if not paired:
+        tried_read, said_read = match_audiobook(audio, epub, source_id, stretches, kanji_ready, by_reading=True)
+        paired_read = decide(tried_read, said_read)
+        if paired_read:
+            tried, paired, by = tried_read, paired_read, "reading"
+    return tried, [{"audio": relpath, "book": books[book], "said": n, "tried": tried,
+                    "span": [round(lo, 4), round(hi, 4)], "by": by}
+                   for book, n, lo, hi in paired if book in books]
+
+
+def _open_pair(audio_path=None, epub_path=None):
+    audio = paths.open_index(audio_path or paths.audio_db(), "audio")
+    epub = paths.open_index(epub_path or paths.epub_db(), "epubs")
     if audio is None or epub is None:
         for conn in (audio, epub):
             if conn is not None:
                 conn.close()
         raise RuntimeError("empty")
+    return audio, epub
+
+
+_PAIR_WORKER = {}
+
+
+def _init_pair_worker(audio_path, epub_path, stretches, kanji_ready, books):
+    from aobana.utils import end_with_parent
+    end_with_parent()
+    _PAIR_WORKER.update(paths=(audio_path, epub_path), conns=None, stretches=stretches,
+                        kanji_ready=kanji_ready, books=books)
+
+
+def _pair_in_worker(source_id, relpath):
+    w = _PAIR_WORKER
+    if w["conns"] is None:
+        w["conns"] = _open_pair(*w["paths"])
+    audio, epub = w["conns"]
+    return _pair_one(audio, epub, source_id, relpath, w["stretches"], w["kanji_ready"], w["books"])
+
+
+def run(stop=lambda: False, progress=lambda done, total: None, workers=None):
+    import concurrent.futures
+    import multiprocessing
+    from aobana.indexing import kanji_table
+    audio_path, epub_path = paths.audio_db(), paths.epub_db()
+    audio, epub = _open_pair(audio_path, epub_path)
     try:
         before = {"books": stamp(epub), "audio": stamp(audio)}
         kanji_ready = kanji_table.ready(epub, "epubs")
         books = {source_id: relpath for source_id, relpath in epub.execute("SELECT id, relpath FROM sources")}
         stretches = book_stretches(epub)
         audiobooks = audio.execute("SELECT id, relpath FROM sources ORDER BY id").fetchall()
-        tried_by, found = {}, []
-        for done, (source_id, relpath) in enumerate(audiobooks):
-            if stop():
-                return None
-            progress(done, len(audiobooks))
-            tried, said = match_audiobook(audio, epub, source_id, stretches, kanji_ready)
-            paired = decide(tried, said)
-            by = "text"
-            if not paired:
-                tried_read, said_read = match_audiobook(audio, epub, source_id, stretches, kanji_ready, by_reading=True)
-                paired_read = decide(tried_read, said_read)
-                if paired_read:
-                    tried, paired, by = tried_read, paired_read, "reading"
-            tried_by[relpath] = tried
-            for book, n, lo, hi in paired:
-                if book in books:
-                    found.append({"audio": relpath, "book": books[book], "said": n, "tried": tried,
-                                  "span": [round(lo, 4), round(hi, 4)], "by": by})
-        progress(len(audiobooks), len(audiobooks))
+        workers = max(1, min(workers or paths.index_workers(), len(audiobooks) or 1))
+        results = [None] * len(audiobooks)
+        progress(0, len(audiobooks))
+        pool = None
+        if workers > 1:
+            # Where no process pool can be made (Termux), one process, as preparation.bounded_map does
+            try:
+                from aobana.utils import track_pool
+                pool = track_pool(concurrent.futures.ProcessPoolExecutor(
+                    max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
+                    initializer=_init_pair_worker, initargs=(audio_path, epub_path, stretches, kanji_ready, books)))
+            except (ImportError, OSError, NotImplementedError):
+                workers = 1
+        if workers == 1:
+            for i, (source_id, relpath) in enumerate(audiobooks):
+                if stop():
+                    return None
+                results[i] = _pair_one(audio, epub, source_id, relpath, stretches, kanji_ready, books)
+                progress(i + 1, len(audiobooks))
+    finally:
+        audio.close()
+        epub.close()
+    if pool is not None:
+        done = 0
+        try:
+            futures = {pool.submit(_pair_in_worker, source_id, relpath): i
+                       for i, (source_id, relpath) in enumerate(audiobooks)}
+            pending = set(futures)
+            while pending and not stop():
+                got, pending = concurrent.futures.wait(pending, timeout=0.5,
+                                                       return_when=concurrent.futures.FIRST_COMPLETED)
+                for future in got:
+                    results[futures[future]] = future.result()
+                    done += 1
+                    progress(done, len(audiobooks))
+        except concurrent.futures.process.BrokenProcessPool:
+            # A worker that cannot start (a caller's script with no main guard): the rest here
+            audio, epub = _open_pair(audio_path, epub_path)
+            try:
+                for i, (source_id, relpath) in enumerate(audiobooks):
+                    if stop():
+                        return None
+                    if results[i] is None:
+                        results[i] = _pair_one(audio, epub, source_id, relpath, stretches, kanji_ready, books)
+                        done += 1
+                        progress(done, len(audiobooks))
+            finally:
+                audio.close()
+                epub.close()
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+    if stop() or any(result is None for result in results):
+        return None
+    tried_by, found = {}, []
+    for (_, relpath), (tried, rows) in zip(audiobooks, results):
+        tried_by[relpath] = tried
+        found.extend(rows)
+    audio, epub = _open_pair(audio_path, epub_path)
+    try:
         after = {"books": stamp(epub), "audio": stamp(audio)}
     finally:
         audio.close()
@@ -254,6 +341,7 @@ def _worker():
 
 
 def blocked(busy=None):
+    from aobana import utils
     if _STATE["running"]:
         return "running"
     reason = busy() if busy else None
@@ -269,6 +357,9 @@ def blocked(busy=None):
         try:
             if not stamp(conn)[0]:
                 return "empty"
+            # book_stretches reads the books' chapters
+            if table == "epubs" and not utils.has_chapters(conn):
+                return "tables"
         except sqlite3.Error:
             return "index"
         finally:

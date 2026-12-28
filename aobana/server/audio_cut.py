@@ -29,8 +29,9 @@ def cut_ogg(path, start, end, timeout=30, gain_db=0.0):
     return _run(['-ss', f'{start:.3f}', '-i', str(path), '-t', f'{end - start:.3f}'], gain_db, '64k', timeout)
 
 
-def level_ogg(path, gain_db, timeout=30):
-    return _run(['-i', str(path)], gain_db, '96k', timeout)
+def level_ogg(path, gain_db, timeout=30, start=None, end=None):
+    source = [*(['-ss', f'{start:.3f}'] if start else []), '-i', str(path)]
+    return _run(source + (['-t', f'{end - (start or 0):.3f}'] if end else []), gain_db, '96k', timeout)
 
 
 # An export's audio (routes_export): MP3, which every browser and mail program plays, at 64 kbps
@@ -49,6 +50,18 @@ def level_mp3(path, gain_db, timeout=30):
     return _run(['-i', str(path)], gain_db, None, timeout, MP3)
 
 
+def _ogg_samples(data):
+    at, skip, last = 0, 0, 0
+    while data[at:at + 4] == b'OggS' and at + 27 <= len(data):
+        position = int.from_bytes(data[at + 6:at + 14], 'little', signed=True)
+        body = at + 27 + data[at + 26]
+        if data[body:body + 8] == b'OpusHead':
+            skip = int.from_bytes(data[body + 10:body + 12], 'little')
+        last = max(last, position)
+        at = body + sum(data[at + 27:body])
+    return max(0, last - skip)
+
+
 def _is_mp3(data):
     return len(data) > 4 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0
 
@@ -65,7 +78,8 @@ def _run(source, gain_db, bitrate, timeout, codec=None):
     with SLOTS:
         done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, creationflags=flags)
     data = done.stdout
-    whole = _is_mp3(data) if codec else data.startswith(b'OggS')
+    # A file half copied, or cut short, has nothing at its later lines: that is no clip
+    whole = _is_mp3(data) if codec else _ogg_samples(data) > 0
     if done.returncode != 0 or not whole or len(data) > LIMIT:
         raise ValueError('Cut failed')
     return data

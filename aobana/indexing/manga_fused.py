@@ -161,7 +161,8 @@ def _sets(text, m, bounds, dicts):
         start = m.start() + pos[i]
         f = dict(LIST_FOLDS)[fold]
         sud_r = None
-        for o in {"", okuri}:
+        # a tuple, not a set: a fixed order, so the reading with the okurigana wins when both fit
+        for o in (("", okuri) if okuri else ("",)):
             r = katakana_to_hiragana(_sudachi_reading(K + o))
             if f(ruby_merge_key(r)) == f(S + o):
                 sud_r = r[:len(r) - len(o)] if o and r.endswith(o) else r

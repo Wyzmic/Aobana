@@ -12,21 +12,16 @@ BASE_DIR = paths.BASE_DIR
 ROOT_DIR = paths.subs_dir()
 DB_PATH = paths.subs_db()
 
-_TOKENIZER = None
 mode = tokenizer.Tokenizer.SplitMode.A
-from aobana.utils import SUDACHI_MAX_BYTES, sudachi_tokenizer
+from aobana.utils import SUDACHI_MAX_BYTES, lazy_tokenizer
 
 
-def get_tokenizer():
-    global _TOKENIZER
-    if _TOKENIZER is None:
-        _TOKENIZER = sudachi_tokenizer()
-    return _TOKENIZER
+get_tokenizer = lazy_tokenizer()
 
 from aobana.utils import (
     RUBY_RE,
-    INDEX_FORMAT, is_outdated, ensure_format_column, compact_if_worth, stop_requested, sub_relpath, write_tokenizer_meta, ruby_index_extras, fold_compat,
-    strip_chinese_chunks, is_chinese_text, filtered_names, held_removals, ALLOW_REMOVAL_FLAG, name_key,
+    INDEX_FORMAT, is_outdated, ensure_format_column, compact_if_worth, stop_requested, norm_relpath, sub_relpath, write_tokenizer_meta, ruby_index_extras, fold_compat,
+    strip_chinese_chunks, is_chinese_text, filtered_names, held_removals, moved_copies, removal_allowed, name_key, skipped_clash,
     MEDIA_EXTS, file_sha256, ensure_stat_columns,
     start_output, emit, say,
     ensure_line_lengths, has_line_lengths, write_line_lengths, token_lengths_blob,
@@ -131,7 +126,7 @@ def _zh_only_count(text):
 
 
 PROMO_URL_RE = re.compile(r'(?:https?://|www\.|(?:\.com|\.cc|\.net|\.org)(?:\b|/))', re.IGNORECASE)
-JAPANESE_CHARS_RE = re.compile(r'[\u3040-\u30FF\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF\U00020000-\U0003347F\U0002F800-\U0002FA1F]')
+JAPANESE_CHARS_RE = re.compile(r'[\u3040-\u30FF\uFF66-\uFF9D\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF\U00020000-\U0003347F\U0002F800-\U0002FA1F]')
 
 _EXCLUDED_LOG = []
 _WAKATI_LOG = []
@@ -232,6 +227,10 @@ def smart_join(lines):
         if tail:
             last = tail[-1].group(1)[-1]
         first = curr.lstrip('｜')[:1]
+        # A ≫ that starts a line opens the next voice: a space keeps the word above it from being read as
+        # the name of 名前≫ (どうぞ ごゆっくり / ≫(めぐみ)はい; speaker_marks.speaker_arrows)
+        if first == '≫' and curr != '≫':
+            first = 'あ'
         if (re.match(r'[\u3040-\u30FF\u4E00-\u9FFF\w]', last)
                 and re.match(r'[\u3040-\u30FF\u4E00-\u9FFF\w]', first)
                 and last  not in '・―…、。！？）」'
@@ -283,8 +282,9 @@ def clean_line(line, relpath, native_aliases=None):
     line = re.sub(r'^-\s*(?=[（\(])', '', line)
     result = []
     skip = 0
-    for char in line:
-        if char == '{': skip += 1
+    for i, char in enumerate(line):
+        if char == '{':
+            if '}' in line[i + 1:] or line[i + 1:i + 2] == '\\': skip += 1
         elif char == '}':
             if skip > 0: skip -= 1
         elif skip == 0: result.append(char)
@@ -298,7 +298,22 @@ def is_music_only_line(line):
     return bool(re.fullmatch(r'[♪♬♫♩🎵〽〜～]+', s))
 
 def is_line_number(line): return line.strip().isdigit()
-def is_timecode(line): return bool(TIMECODE_RE.fullmatch(line.strip())) or bool(TIMECODE_RE.search(line))
+SIGNED_SRT_TIME = r'(-?\d+)\s*:\s*(-?\d+)\s*:\s*(-?\d+)\s*[,.]\s*(-?)(\d+)'
+SIGNED_TIMECODE_RE = re.compile(SIGNED_SRT_TIME + r'\s*-->\s*' + SIGNED_SRT_TIME)
+# A line of digits, colons, commas, dots, minus signs and spaces around a `-->` is a timecode a tool
+# broke (a space inside the fraction, `01:08:48,75 1`; a cut-off end, `00:15:22,673 --> 00:15:`), never a caption.
+BROKEN_TIMECODE_RE = re.compile(r'[\d\s:,.\-]*\d[\d\s:,.\-]*-->[\d\s:,.\-]*')
+def is_timecode(line): return bool(TIMECODE_RE.search(line)) or bool(SIGNED_TIMECODE_RE.search(line)) or ('-->' in line and bool(BROKEN_TIMECODE_RE.fullmatch(line.strip())))
+
+
+def _cue_shown(line):
+    if TIMECODE_RE.search(line):
+        return True
+    m = SIGNED_TIMECODE_RE.search(line)
+    if m is None:
+        return True
+    g = m.groups()
+    return _ass_shown(_signed_ms(*g[:5]), _signed_ms(*g[5:]))
 
 def is_punctuation_line(line):
     s = line.strip()
@@ -358,6 +373,9 @@ def bracket_wrapped(srt_content):
     return wrapped >= 20 and wrapped >= 0.8 * total
 
 
+ASS_BREAKS_ONLY_RE = re.compile(r'(?:\\[Nnh]|\s)+')
+
+
 def _timecode_follows(lines, i):
     for k in range(i + 1, len(lines)):
         if lines[k]:
@@ -383,14 +401,14 @@ def extract_lines_grouped_by_timecode(srt_content, relpath):
                 else:
                     lines.append(joined)
 
-    stripped = [raw.strip() for raw in srt_content.splitlines()]
+    stripped = ['' if ASS_BREAKS_ONLY_RE.fullmatch(s) else s for s in (raw.strip() for raw in srt_content.splitlines())]
     for i, line in enumerate(stripped):
         if not line: continue
         if is_line_number(line) and _timecode_follows(stripped, i):
             continue
         if is_timecode(line):
             flush()
-            current_timecode = line
+            current_timecode = line if _cue_shown(line) else None
             group_texts = []
             continue
         
@@ -421,8 +439,12 @@ ASS_RESET_RE = re.compile(r'\\r([^\\}]*)')
 ASS_SEG_RE = re.compile(r'(\{[^}]*\})|([^{]+)')
 ASS_RUBY_STYLE_RE = re.compile(r'rubi|ruby|furigana', re.IGNORECASE)
 ASS_RUBY_STYLE_SHARE = 0.75
+ASS_SMALL_SHARE = 0.75
+ASS_CONDENSED_MIN = 3
+ASS_FRAME_GAP = 100
+ASS_ANIM_RE = re.compile(r'\\t\((?:[^()]|\([^()]*\))*\)')
 ASS_CREDIT_STYLE_RE = re.compile(r'staff|credit|製作|制作|注釋|注释|^cmt', re.IGNORECASE)
-KANA_RE_ASS = re.compile(r'[ぁ-ゖァ-ヺー]')
+KANA_RE_ASS = re.compile(r'[ぁ-ゖァ-ヺー\uFF66-\uFF9D]')
 ASS_KANJI_RE = re.compile(r'[一-鿿々]')
 KANA_ONLY_RE = re.compile(r'[ぁ-ゖァ-ヺー\s　]+')
 ASS_GLOSS_RE = re.compile(r'[ぁ-ゖァ-ヺー一-鿿々〆]{1,20}(?:\[[^\]]*\])?\s*[:：][\s(\-…~.]*[A-Za-z0-9]')
@@ -438,7 +460,10 @@ def _ass_time(s):
     m = ASS_TIME_RE.match(s.strip())
     if not m:
         return None
-    h, mi, se, neg, frac = m.groups()
+    return _signed_ms(*m.groups())
+
+
+def _signed_ms(h, mi, se, neg, frac):
     ms = int(frac.ljust(3, '0')[:3]) * (-1 if neg else 1)
     return ((int(h) * 60 + int(mi)) * 60 + int(se)) * 1000 + ms
 
@@ -474,20 +499,39 @@ def _ass_expand_resets(raw, style, style_geom):
     return ASS_TAG_RE.sub(lambda b: ASS_RESET_RE.sub(expand, b[0]), raw)
 
 
-def _ass_text_small(raw, base):
+def _ass_stretch_sizes(raw, animated):
     fs = fscy = None
-    seen = False
     for tag, text in ASS_SEG_RE.findall(raw):
         if tag:
+            if not animated:
+                tag = ASS_ANIM_RE.sub('', tag)
             fs = _ass_last_tag(tag, 'fs') if _ass_last_tag(tag, 'fs') is not None else fs
             fscy = _ass_last_tag(tag, 'fscy') if _ass_last_tag(tag, 'fscy') is not None else fscy
             continue
-        if not re.sub(r'\\[Nnh]|\s', '', text):
-            continue
-        seen = True
-        if not ((fscy is not None and fscy < 100) or (fs is not None and base and fs < base * 0.75)):
-            return False
-    return seen
+        if re.sub(r'\\[Nnh]|\s', '', text):
+            yield fs, fscy
+
+
+def _ass_text_small(raw, base, scaley=100):
+    def small(fs, fscy):
+        return ((fscy is not None and fscy < (scaley or 100) * ASS_SMALL_SHARE)
+                or (fs is not None and base and fs < base * ASS_SMALL_SHARE))
+    drawn = list(_ass_stretch_sizes(raw, animated=False))
+    settled = list(_ass_stretch_sizes(raw, animated=True))
+    return bool(drawn) and all(small(*s) for s in drawn) and all(small(*s) for s in settled)
+
+
+def _ass_text_condensed(raw, base):
+    sizes = list(_ass_stretch_sizes(raw, animated=True))
+    return bool(sizes) and all((fscy is not None and fscy < 100)
+                               or (fs is not None and base and fs < base * ASS_SMALL_SHARE) for fs, fscy in sizes)
+
+
+def _ass_event_fields(value):
+    fields = [f.strip().lower() for f in value.split(',')]
+    if len(fields) > 1 and fields[-1] == '' and 'text' not in fields:
+        fields[-1] = 'text'
+    return fields
 
 
 def _ass_event_lines(content, stats=None):
@@ -499,7 +543,7 @@ def _ass_event_lines(content, stats=None):
         if section == '[events]' and s.lower().startswith('format:'):
             header, marker, value = s.partition('Dialogue:')
             if marker:
-                fields = [f.strip().lower() for f in header.partition(':')[2].split(',')]
+                fields = _ass_event_fields(header.partition(':')[2])
                 standard = fields in (ASS_V4_FIELDS, ['marked'] + ASS_V4_FIELDS[1:])
                 parts = value.split(',', len(fields) - 1)
                 if standard and len(parts) == len(fields):
@@ -546,7 +590,7 @@ def parse_ass_events(content, stats=None):
                 except ValueError:
                     pass
         elif section == '[events]' and key == 'format':
-            fields = [f.strip().lower() for f in value.split(',')]
+            fields = _ass_event_fields(value)
         elif key == 'dialogue' and (section == '[events]' or not fields):
             use = fields or ASS_V4_FIELDS
             parts = value.split(',', len(use) - 1)
@@ -590,7 +634,10 @@ def parse_ass_events(content, stats=None):
         st, text, tags = ev['style'].lower(), ev['text'], ev['tags']
         p = _ass_last_tag(tags, 'p')
         base = style_size.get(st) or style_size.get('*' + st) or style_size.get('default')
-        small = _ass_text_small(ev['raw'], base)
+        geom = style_geom.get(st) or style_geom.get('*' + st) or style_geom.get('default')
+        small = _ass_text_small(ev['raw'], base, geom[2] if geom else 100)
+        ev['condensed'] = (not small and KANA_ONLY_RE.fullmatch(text) is not None
+                           and _ass_text_condensed(ev['raw'], base))
         if p:
             ev['drop'] = 'drawing'
         elif not text:
@@ -608,7 +655,20 @@ def parse_ass_events(content, stats=None):
             ev['drop'] = 'no-japanese'
         elif ASS_GLOSS_RE.match(text) and _gloss_side(text):
             ev['drop'] = 'gloss'
-        if stats is not None:
+    shown = collections.defaultdict(list)
+    for ev in events:
+        if not ev['drop'] and not ev['condensed']:
+            shown[ev['text']].append(ev)
+    for ev in events:
+        if ev['drop'] or not ev['condensed']:
+            continue
+        if len(ev['text']) < ASS_CONDENSED_MIN or any(o['start'] < ev['end'] + ASS_FRAME_GAP
+                                                      and ev['start'] < o['end'] + ASS_FRAME_GAP
+                                                      for o in shown[ev['text']]):
+            ev['drop'] = 'ruby-small'
+        shown[ev['text']].append(ev)
+    if stats is not None:
+        for ev in events:
             stats[ev['drop'] or 'kept'] += 1
     if any(ev['drop'] == 'ruby-style' and ev['raw'].count('\\pos(') > 1 for ev in events):
         from aobana.indexing import ass_ruby
@@ -667,6 +727,9 @@ def kept_lines(path, relpath):
     return parse_subtitle(path, relpath)[0]
 
 
+from aobana.indexing.speaker_marks import caption_marks, marks_outdated, promote_unmarked, speaker_arrows
+
+
 def parse_subtitle(path, relpath):
     info = subtitle_input.read(path)
     content = info['text']
@@ -674,7 +737,7 @@ def parse_subtitle(path, relpath):
     if info['format'] == 'ass':
         content = ass_to_srt(content)
     note_start = len(_NOTES)
-    lines = [finish_caption(line) for line in extract_lines_grouped_by_timecode(content, relpath)]
+    lines = caption_marks(speaker_arrows([finish_caption(line) for line in extract_lines_grouped_by_timecode(content, relpath)]))
     info['native_ruby_unresolved'] = sum(note.startswith('NATIVE_RUBY_') and not note.startswith('NATIVE_RUBY_LEFT_RB')
                                          for note in _NOTES[note_start:])
     if not any(JAPANESE_CHARS_RE.search(line) for line in lines):
@@ -781,7 +844,7 @@ def run_indexer(force=False, outdated=False, allow_removal=False, rebuild=False)
         emit("root_missing", f"ROOT_MISSING {missing}", folder=missing)
         say("Indexing aborted: the subtitle folder does not exist. Nothing was changed.")
         return
-    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    paths.make_dirs(os.path.dirname(os.path.abspath(DB_PATH)))
     excluded = control.StreamLog(os.path.join(paths.logs_dir(), 'excluded_lines.txt'),
                                  lambda r: f'[{r[0]}] [{r[1]}] {r[2]}')
     wakati = control.StreamLog(os.path.join(paths.logs_dir(), 'wakati_normalized.txt'),
@@ -840,11 +903,15 @@ def run_indexer(force=False, outdated=False, allow_removal=False, rebuild=False)
 
         ensure_format_column(conn)
         ensure_stat_columns(conn)
+        # Subtitles 6 (speaker_marks): a file read by 5 that the caption marks leave as it is is current,
+        # marked 6 without reading it; the others are read again by --outdated, as a file that changed
+        marked = marks_outdated(conn)
+        promote_unmarked(conn, marked)
         from aobana.utils import report_outdated
         report_outdated(conn, 'subs')
         conn.commit()
         cur = conn.execute("SELECT id, relpath, file_hash, index_format, file_size, file_mtime_ns FROM sources")
-        existing_files = {name_key(row['relpath']): {'id': row['id'], 'name': row['relpath'], 'hash': None if outdated and is_outdated('subs', row['relpath'], row['index_format']) else row['file_hash'],
+        existing_files = {name_key(row['relpath']): {'id': row['id'], 'name': row['relpath'], 'hash': None if outdated and (is_outdated('subs', row['relpath'], row['index_format']) or row['id'] in marked) else row['file_hash'],
                                                      'stat': (row['file_size'], row['file_mtime_ns'])}
                           for row in cur}
         stat_of = {}
@@ -890,14 +957,16 @@ def run_indexer(force=False, outdated=False, allow_removal=False, rebuild=False)
         srt_paths, ignored = [], 0
         control.phase('traversal')
         roots_by_path = {}
-        from aobana.utils import media_walk_roots, report_unnamed
-        unnamed = []
-        for source_root, dirpath, kept, other in media_walk_roots(roots, "subs", unnamed=unnamed):
+        from aobana.utils import media_walk_roots, report_unnamed, report_unreadable, unread_folder
+        unnamed, walk_errors = [], []
+        for source_root, dirpath, kept, other in media_walk_roots(roots, "subs", unnamed=unnamed, errors=walk_errors):
             control.check_stop()
             ignored += other
             srt_paths.extend((dirpath, fname) for fname in kept)
             roots_by_path.update({os.path.join(dirpath, fname): source_root for fname in kept})
         report_unnamed(unnamed, roots)
+        unread = report_unreadable(walk_errors, roots)
+        failed_keys.extend(k for k in old_files if unread_folder(k, unread))
         if ignored:
             emit("ignored_other", f"IGNORED_OTHER {ignored}", count=ignored)
         emit("total", f"TOTAL {len(srt_paths)}", quiet=True, total=len(srt_paths))
@@ -913,7 +982,7 @@ def run_indexer(force=False, outdated=False, allow_removal=False, rebuild=False)
                 n_filtered += 1
                 continue
             if key in current_disk_files:
-                emit("skipped_clash", f"SKIPPED_CLASH {fname}", file=fname)
+                skipped_clash(norm_relpath(path, roots_by_path[path]))
                 continue
             current_disk_files.add(key)
             stat_of[relpath] = file_stat(path)
@@ -1001,8 +1070,9 @@ def run_indexer(force=False, outdated=False, allow_removal=False, rebuild=False)
         control.check_stop()
         flush()
 
-        deleted_files, _ = held_removals(len(existing_files), set(existing_files.keys()) - current_disk_files,
-                                         filtered, allow_removal)
+        gone_now = {k for k in set(existing_files.keys()) - current_disk_files if not unread_folder(k, unread)}
+        deleted_files, _ = held_removals(len(existing_files), gone_now, filtered, allow_removal,
+                                         moved_copies(conn, gone_now, current_disk_files, existing_files))
         control.phase('removals', total=len(deleted_files))
         removal_pending, removal_time = 0, time.monotonic()
         for relpath in sorted(deleted_files):
@@ -1052,8 +1122,8 @@ def run_indexer(force=False, outdated=False, allow_removal=False, rebuild=False)
         conn.close()
         if result == 'rebuilt':
             from aobana.indexing import pending_reindex
-            doc = pending_reindex.load()
-            pending_reindex.committed(doc, {i['name'] for i in doc['items']})
+            # The queue as this run read it, emptied only once the new index is in place
+            _REBUILT_QUEUE["doc"] = pending_reindex.load()
             open(rebuilding.done_path(DB_PATH), 'w').close()
         else:
             rebuilding.discard(DB_PATH)
@@ -1064,6 +1134,17 @@ def run_indexer(force=False, outdated=False, allow_removal=False, rebuild=False)
          + (f" Failed {failed}." if failed else ""),
          unchanged=skipped, indexed=new_or_updated, removed=removed, failed=failed)
     return result
+
+
+_REBUILT_QUEUE = {}
+
+
+def commit_rebuilt_queue():
+    doc = _REBUILT_QUEUE.pop("doc", None)
+    if doc:
+        from aobana.indexing import pending_reindex
+        pending_reindex.committed(doc, {i['name'] for i in doc['items']})
+
 
 if __name__ == "__main__":
     import sys
@@ -1076,6 +1157,6 @@ if __name__ == "__main__":
             build_tables()
         sys.exit(0)
     if rebuilding.FLAG in sys.argv:
-        rebuilding.main(run_indexer, DB_PATH, sys.argv, ALLOW_REMOVAL_FLAG in sys.argv)
+        rebuilding.main(run_indexer, DB_PATH, sys.argv, removal_allowed(sys.argv), after_swap=commit_rebuilt_queue)
     else:
-        run_indexer(force=force_rebuild, outdated="--outdated" in sys.argv, allow_removal=ALLOW_REMOVAL_FLAG in sys.argv)
+        run_indexer(force=force_rebuild, outdated="--outdated" in sys.argv, allow_removal=removal_allowed(sys.argv))

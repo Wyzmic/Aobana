@@ -1,13 +1,18 @@
 
 import bisect
+import dataclasses
 import functools
+import itertools
 import re
 import sqlite3
 import unicodedata
 from dataclasses import dataclass
+from operator import itemgetter
 
+from aobana import paths
 from aobana.utils import (
-    KANJI_CHARS, _SPACED_EQ_RE, load_kanji_readings, ruby_merge_key,
+    KANJI_CHARS, _SPACED_EQ_RE, load_kanji_readings, quoted_split, ruby_merge_key, ruby_reads, ruby_table,
+    sic_ruby,
 )
 
 
@@ -113,8 +118,43 @@ def split_tries(base: str, furi: str, min_families: int = SEARCH_MIN_FAMILIES):
     return splits
 
 
+@functools.lru_cache(maxsize=1)
+def frozen_splits() -> dict:
+    out = {}
+    for _, (base, said, cut) in ruby_table(paths.RUBY_TABLES_PATH, 'reading_splits'):
+        found = []
+        for part in cut.split(';'):
+            where, _, piece = part.partition(':')
+            lo, _, hi = where.partition('-')
+            found.append((int(lo), int(hi or lo) + 1, piece))
+        out[(base, said)] = tuple(sorted(found))
+    return out
+
+
+def _frozen_split(base: str, furi: str, i: int, j: int):
+    cut = frozen_splits().get((base, furi))
+    if cut is None:
+        return False, None
+    starts = {lo: (hi, piece) for lo, hi, piece in cut}
+    inside = {k for lo, hi, _ in cut for k in range(lo + 1, hi)}
+    out, k = [], i
+    while k < j:
+        if k in starts and starts[k][0] <= j:
+            out.append(starts[k][1])
+            k = starts[k][0]
+        elif k in inside or k in starts or not is_kana(base[k]):
+            return True, None
+        else:
+            out.append(fold(base[k]))
+            k += 1
+    return True, ''.join(out)
+
+
 def split_reading(base: str, furi: str, i: int, j: int):
     furi = fold(furi)
+    held, answer = _frozen_split(base, furi, i, j)
+    if held:
+        return answer
     splits = None
     for families in (SEARCH_MIN_FAMILIES, 1):
         splits = split_tries(base, furi, families)
@@ -172,10 +212,43 @@ class ReadingTerm:
     conjugates: bool
     i_adj: bool
     lemmas: tuple
+    start_edge: bool = False
+    end_edge: bool = False
+    lead: bool = False
+    trail: bool = False
+    old_forms: object = None
 
     @property
     def kanji(self) -> str:
         return ''.join(c for c in self.word if is_kanji(c))
+
+    @functools.cached_property
+    def all_kanji(self) -> frozenset:
+        return frozenset(f for c in self.kanji for f in self.forms_of(c))
+
+    def fold(self, text: str) -> str:
+        table = self._fold_table
+        return text.translate(table) if table and text else text
+
+    @functools.cached_property
+    def _fold_table(self):
+        if self.old_forms is None:
+            return None
+        from aobana.search import kanji_forms
+        return kanji_forms.fold_table(self.old_forms)
+
+    @functools.cached_property
+    def spellings(self) -> tuple:
+        if self.old_forms is None:
+            return (self.word,)
+        from aobana.search import kanji_forms
+        return (self.word, *kanji_forms.spellings(self.word, self.old_forms))
+
+    def forms_of(self, char: str) -> set:
+        if self.old_forms is None:
+            return {char}
+        from aobana.search import kanji_forms
+        return set(kanji_forms.twins(self.old_forms).get(char) or {char})
 
 
 def _term(word: str, reading: str):
@@ -204,7 +277,9 @@ def _term(word: str, reading: str):
         pos = t.part_of_speech()[0]
         surface = t.surface()
         is_symbol = pos == '補助記号' and not re.search(rf'[{KANJI_CHARS}぀-ヿ]', surface)
-        if pos not in ('助動詞', '助詞') and not is_symbol:
+        # A particle inside the word stays: 気に入る is 気, に, 入る, so 気に入った is found by its reading too
+        inside = pos == '助詞' and lemmas and any(is_kanji(c) for c in word[t.end():])
+        if (pos not in ('助動詞', '助詞') or inside) and not is_symbol:
             base = t.normalized_form()
             if surface == 'いい' and base == '言う':
                 base = '良い'
@@ -215,21 +290,7 @@ def _term(word: str, reading: str):
     return ReadingTerm(word, r, stem, last_pos in ('動詞', '形容詞', '助動詞'), i_adj, tuple(lemmas))
 
 
-def _chunks(q: str):
-    out, current, in_quotes = [], '', False
-    for ch in q:
-        if ch in _QUOTES:
-            in_quotes = not in_quotes
-            current += ch
-        elif not in_quotes and ch.isspace():
-            if current:
-                out.append(current)
-            current = ''
-        else:
-            current += ch
-    if current:
-        out.append(current)
-    return out
+_chunks = quoted_split
 
 
 _READING_MARKS = str.maketrans('', '', '↓↑・／＼/\\')
@@ -280,23 +341,84 @@ def resolve_term(word: str, reading: str):
     return term
 
 
-def _chunk_term(chunk: str):
+def _starred(word: str):
+    plain = word.replace('＊', '*')
+    bare = plain.strip('*')
+    if not bare or '*' in bare:
+        return None
+    return bare, plain.startswith('*'), plain.endswith('*')
+
+
+def _chunk_term(chunk: str, exact: bool = False):
     m = None if any(c in chunk for c in _QUOTES) else _TERM_RE.match(chunk)
-    term = m and resolve_term(m.group(2), m.group(3))
+    if exact and m and any(s in m.group(2) for s in '*＊'):
+        return None
+    starred = m and _starred(m.group(2))
+    if not starred:
+        return None
+    bare, lead, trail = starred
+    term = resolve_term(bare, m.group(3))
+    if term and bare != m.group(2):
+        one = lead != trail
+        term = dataclasses.replace(term, start_edge=not lead and trail, end_edge=lead and not trail,
+                                   lead=lead and one, trail=trail and one)
     return (m.group(1), term) if term else None
 
 
-def _fallback_word(chunk):
+def _fallback_word(chunk, exact=False):
     match = None if any(c in chunk for c in _QUOTES) else _TERM_RE.match(chunk)
-    if (match and _is_term_shape(match[2], match[3].translate(_READING_MARKS))
-            and resolve_term(match[2], match[3]) is None):
+    if exact and match and any(s in match[2] for s in '*＊'):
+        return None
+    starred = match and _starred(match[2])
+    if (starred and _is_term_shape(starred[0], match[3].translate(_READING_MARKS))
+            and resolve_term(starred[0], match[3]) is None):
         return match[1] + match[2]
     return None
 
 
-def reading_fallback_words(q):
+def reading_star_inside(q):
+    if not q or ('=' not in q and '＝' not in q) or not any(s in q for s in '*＊'):
+        return []
+    out = []
+    for chunk in _chunks(_join_spaced(q)):
+        m = None if any(c in chunk for c in _QUOTES) else _TERM_RE.match(chunk)
+        if (m and _KANJI_RE.search(m.group(2))
+                and _READING_RE.fullmatch(m.group(3).translate(_READING_MARKS))
+                and any(s in m.group(2) for s in '*＊') and _starred(m.group(2)) is None
+                and m.group(2).replace('＊', '*').strip('*')):
+            out.append(m.group(2))
+    return out
+
+
+def _reading_star_terms(q, alone):
+    if not q or ('=' not in q and '＝' not in q) or not any(s in q for s in '*＊'):
+        return []
+    out = []
+    for chunk in _chunks(_join_spaced(q)):
+        m = None if any(c in chunk for c in _QUOTES) else _TERM_RE.match(chunk)
+        if not m:
+            continue
+        word, reading = m.group(2).replace('＊', '*'), m.group(3).replace('＊', '*')
+        kana = reading.replace('*', '').translate(_READING_MARKS)
+        if not kana or not _READING_RE.fullmatch(kana):
+            continue
+        stars_alone = not word.strip('*') and '*' in word
+        if stars_alone if alone else (not stars_alone and '*' in reading and _KANJI_RE.search(word)):
+            out.append(chunk.lstrip('-－'))
+    return out
+
+
+def reading_star_reading(q):
+    return _reading_star_terms(q, False)
+
+
+def reading_star_alone(q):
+    return _reading_star_terms(q, True)
+
+
+def reading_fallback_words(q, exact=False):
     return [word.lstrip('-－') for chunk in _chunks(_join_spaced(q))
-            if (word := _fallback_word(chunk)) is not None]
+            if (word := _fallback_word(chunk, exact)) is not None]
 
 
 def _join_spaced(q: str) -> str:
@@ -315,22 +437,34 @@ def _join_spaced(q: str) -> str:
     return ''.join(parts)
 
 
-def literal_equal_terms(q):
+def literal_equal_terms(q, exact=False):
     return tuple(chunk.strip('"“”') for chunk in _chunks(_join_spaced(q))
-                 if not chunk.startswith(('-', '－')) and not _chunk_term(chunk)
+                 if not chunk.startswith(('-', '－')) and not _chunk_term(chunk, exact)
                  and re.search(r'[^=＝\s][=＝][^=＝\s]', chunk))
 
 
-@functools.lru_cache(maxsize=256)
-def parse_reading_terms(q: str):
+def parse_reading_terms(q: str, exact: bool = False):
     if not q or ('=' not in q and '＝' not in q):
         return q, (), (), q
+    # 旧字体・異体字 is part of the key: a term parsed with it off kept it off after it was turned on
+    from aobana.search import kanji_forms
+    return _parse_reading_terms(q, exact, None if exact else kanji_forms.old_forms_on())
+
+
+def _lemma_forms(lemmas, on):
+    from aobana.search import kanji_forms
+    return tuple(frozenset(f for lemma in group for f in (lemma, *kanji_forms.spellings(lemma, on)))
+                 for group in lemmas)
+
+
+@functools.lru_cache(maxsize=256)
+def _parse_reading_terms(q, exact, on):
     joined = _join_spaced(q)
     plain, rest, terms, neg = [], [], [], []
     for chunk in _chunks(joined):
-        found = _chunk_term(chunk)
+        found = _chunk_term(chunk, exact)
         if not found:
-            chunk = _fallback_word(chunk) or chunk
+            chunk = _fallback_word(chunk, exact) or chunk
             plain.append(chunk)
             rest.append(chunk)
             continue
@@ -341,24 +475,24 @@ def parse_reading_terms(q: str):
             terms.append(term)
             plain.append(term.word)
     if not terms and not neg:
-        if reading_fallback_words(joined):
+        if reading_fallback_words(joined, exact):
             return ' '.join(plain), (), (), ' '.join(rest)
         return joined, (), (), joined
+    if not exact:
+        # A term finds each form of its kanji, as the plain search does; an excluded one drops only its own
+        # and its kana spellings by either form's lemma (澤＝さわ finds サワ, whose lemma is 沢)
+        terms = [dataclasses.replace(t, old_forms=on, lemmas=_lemma_forms(t.lemmas, on)) for t in terms]
     return ' '.join(plain), tuple(terms), tuple(neg), ' '.join(rest)
 
 
 class Overlaps:
 
     def __init__(self, items):
-        def bounds(x):
-            return (x['start'], x['end']) if isinstance(x, dict) else (x[0], x[1])
-        self.items = sorted(items, key=lambda x: bounds(x)[0])
-        self.bounds = [bounds(x) for x in self.items]
+        named = bool(items) and isinstance(items[0], dict)
+        self.items = sorted(items, key=itemgetter('start') if named else itemgetter(0))
+        self.bounds = [(x['start'], x['end']) if named else (x[0], x[1]) for x in self.items]
         self.starts = [s for s, _ in self.bounds]
-        self.reach, top = [], None
-        for _, e in self.bounds:
-            top = e if top is None or e > top else top
-            self.reach.append(top)
+        self.reach = list(itertools.accumulate((e for _, e in self.bounds), max))
 
     def over(self, a: int, b: int):
         k = bisect.bisect_right(self.reach, a)
@@ -410,6 +544,9 @@ def _align(w):
     return segs
 
 
+_NO_READINGS = (frozenset(), frozenset())
+
+
 def own_work_readings(work, word: str) -> set:
     if not work:
         return set()
@@ -419,8 +556,8 @@ def own_work_readings(work, word: str) -> set:
         by_work, _, _ = furigana.get_ruby_lexicon()
         own = by_work.get((work, word), set())
     else:
-        own, _ = furigana._lexicon_lookup(conns, work[0], work[1], word)
-    return {fold(r) for r in own}
+        own, _ = furigana.lexicon_works(conns, work[0], word).get(work[1], _NO_READINGS)
+    return {fold(r) for r in own if not sic_ruby(word, r)}
 
 
 _RUBY_WORKS_MEMO = {}
@@ -482,9 +619,30 @@ def ruby_only_cannot_match(terms, line: str, media: str, work) -> bool:
     for term in terms:
         if not term.kanji:
             return False
-        if work and work_has_ruby_on(work, term.kanji[0]) is not False:
+        if (work and any(work_has_ruby_on(work, k) is not False for k in sorted(term.forms_of(term.kanji[0])))
+                and _work_may_read(work, term)):
             continue
         return True
+    return False
+
+
+def _work_may_read(work, term) -> bool:
+    # 入り口 is 入口 in a line too, whose ruby may read it: a word with kana between its kanji
+    if len(term.lemmas) > 1 or any(re.search(rf'[{KANJI_CHARS}][ぁ-ゖァ-ヺー]+[{KANJI_CHARS}]', w)
+                                   for w in {term.word}.union(*term.lemmas)):
+        return True
+    # The word's letters, and an inflected form of its lemma up to the last kanji (見た: 見)
+    lemmas = [l for some in term.lemmas for l in some if any(map(is_kanji, l))]
+    for word in {term.word, *(w[:max(k for k, c in enumerate(w) if is_kanji(c)) + 1] for w in [term.word, *lemmas])}:
+        ways = ['']
+        for c in word:
+            ways = [w + f for w in ways for f in sorted(term.forms_of(c))]
+            if len(ways) > 64:
+                return True
+        for written in ways:
+            own = own_work_readings(work, written)
+            if len(own) == 1 and work_ruby_counts(work, written, next(iter(own))):
+                return True
     return False
 
 
@@ -497,8 +655,8 @@ def own_work_alone(work, word: str) -> set:
         _, _, alone = furigana.get_ruby_lexicon()
         own = alone.get((work, word), set())
     else:
-        own = furigana._lexicon_alone(conns, work[0], work[1], word)
-    return {fold(r) for r in own}
+        _, own = furigana.lexicon_works(conns, work[0], word).get(work[1], _NO_READINGS)
+    return {fold(r) for r in own if not sic_ruby(word, r)}
 
 
 @functools.lru_cache(maxsize=65536)
@@ -544,6 +702,9 @@ def span_reading(analysis, a: int, b: int, work=None, why: list = None):
             why.append(source)
 
     for sp in _index(analysis, 'ruby_spans').over(a, b):
+        # Nor is a sic mark, `｜勤(ママ)` (utils.sic_ruby)
+        if not ruby_reads(sp['furi']) or sic_ruby(text[sp['start']:sp['end']], sp['furi']):
+            continue
         s, e = sp['start'], sp['end']
         lo, hi = max(s, a), min(e, b)
         if s >= a and e <= b:
@@ -644,38 +805,99 @@ def _stem_counts(seq, j: int, stem: str) -> bool:
     return False
 
 
-def occurrences(analysis, term: ReadingTerm, work=None, exact=False, ruby_only=False):
-    from aobana.search.furigana import token_base
+def occurrences(analysis, term: ReadingTerm, work=None, exact=False, ruby_only=False, second=True):
+    spots = _occurrences(analysis, term, work, exact, ruby_only, second)
+    if not (term.start_edge or term.end_edge or term.lead or term.trail):
+        yield from spots
+        return
+    from aobana.search.wildcard import is_text
     text = analysis['clean_text']
+    line_end = len(text.rstrip())
+    words = analysis['words']
+    starts, ends = {w['start'] for w in words}, {w['end'] for w in words}
+    for spot in spots:
+        if ((not term.start_edge or spot[0] in starts)
+                and (not term.end_edge or spot[1] in ends)
+                and (not term.lead or (0 < spot[0] <= line_end and is_text(text[spot[0] - 1])))
+                and (not term.trail or (spot[1] < line_end and is_text(text[spot[1]])))):
+            yield spot
+
+
+_ALSO_AT_ONCE = 4
+
+
+def _read_also(analysis, pick: int) -> dict:
+    kept = analysis.setdefault('_also', {})
+    if pick not in kept:
+        n, words = -1, []
+        for w in analysis['words']:
+            if 'also' in w:
+                n += 1
+                if pick >> n % _ALSO_AT_ONCE & 1:
+                    # Without what a word (`align`, _align) and the line keep of the first reading
+                    w = {**{k: v for k, v in w.items() if k != 'align'}, 'reading': w['also']}
+            words.append(w)
+        other = dict(analysis, words=words)
+        other.pop('_overlaps', None)
+        kept[pick] = other
+    return kept[pick]
+
+
+def _also_read(analysis, a: int, b: int, work, wanted: str) -> bool:
+    # 本 in 日本 is not read by the second reading of the whole word
+    two = [w for w in _index(analysis, 'words').over(a, b)
+           if 'also' in w and not ('also_to' in w and (w['start'] < a or w['also_to'] > b))]
+    if not two:
+        return False
+    if '_also_at' not in analysis:
+        analysis['_also_at'] = {w['start']: n for n, w in enumerate(w for w in analysis['words'] if 'also' in w)}
+    # 私の日本: わたしのにほん, わたしのにっぽん, わたくしのにほん. Past four such words, all of them at once
+    bits = [1 << analysis['_also_at'][w['start']] % _ALSO_AT_ONCE for w in two]
+    picks = ({sum(bit for n, bit in enumerate(bits) if some >> n & 1) for some in range(1, 2 ** len(bits))}
+             if len(bits) <= _ALSO_AT_ONCE else {2 ** _ALSO_AT_ONCE - 1})
+    for pick in sorted(picks):
+        r = span_reading(_read_also(analysis, pick), a, b, work)
+        if r is not None and same_reading(r, wanted):
+            return True
+    return False
+
+
+def _occurrences(analysis, term: ReadingTerm, work=None, exact=False, ruby_only=False, second=True):
+    from aobana.search.furigana import may_be_stem, token_base
+    text = analysis['clean_text']
+    seek, word = term.fold(text), term.fold(term.word)
 
     def doubted(why):
         return bool(_GUESSED.intersection(why)) or (ruby_only and not _AUTHORED.intersection(why))
-    i = text.find(term.word)
+    i = seek.find(word)
     while i != -1:
         why = []
-        r = span_reading(analysis, i, i + len(term.word), work, why)
-        yield (i, i + len(term.word), r is not None and same_reading(r, term.reading), doubted(why))
-        i = text.find(term.word, i + 1)
+        r = span_reading(analysis, i, i + len(word), work, why)
+        ok = r is not None and same_reading(r, term.reading) or second and _also_read(analysis, i, i + len(word), work, term.reading)
+        yield (i, i + len(word), ok, doubted(why))
+        i = seek.find(word, i + 1)
     n = 0 if exact else len(term.lemmas)
     if n:
         seq = [w for w in analysis['words'] if w['pos'] != '空白']
         for k in range(len(seq) - n + 1):
+            if token_base(seq[k]) not in term.lemmas[0]:
+                continue
             run = seq[k:k + n]
-            if any(token_base(w) not in lemmas for w, lemmas in zip(run, term.lemmas)):
+            if n > 1 and any(token_base(w) not in lemmas for w, lemmas in zip(run, term.lemmas)):
                 continue
             a, b = run[0]['start'], run[-1]['end']
             run_text = text[a:b]
             kanji = [p for p, c in enumerate(run_text) if is_kanji(c)]
             spelled = ''.join(run_text[p] for p in kanji) if kanji else ''.join(
                 c for w in run for c in token_base(w) if is_kanji(c))
-            if spelled != term.kanji:
+            if term.fold(spelled) != term.fold(term.kanji):
                 continue
             why = []
             if kanji:
                 last = kanji[-1] + 1
                 r = span_reading(analysis, a, a + last, work, why)
                 slang = term.i_adj and _ends_e_row(run_text[last:])
-                ok = r is not None and same_reading(r, term.stem, slang)
+                ok = r is not None and same_reading(r, term.stem, slang) or second and _also_read(analysis, a, a + last, work, term.stem)
             else:
                 r = fold(run_text)
                 if (term.i_adj and str(run[-1].get('pos_full', ('',) * 6)[5]).startswith('語幹')
@@ -686,13 +908,31 @@ def occurrences(analysis, term: ReadingTerm, work=None, exact=False, ruby_only=F
                     ok = same_reading(r[:len(term.stem)], term.stem, slang)
                 else:
                     ok = same_reading(r, term.reading)
+                if ok and term.i_adj and 'pos_full' not in run[-1] and may_be_stem(run[-1]['surface']):
+                    # The index does not say which form a word is in (engine.stored_matches)
+                    analysis['unsettled'], ok = True, False
             yield (a, b, ok, doubted(why))
 
 
-def matched_spans(analysis, terms, work=None):
+def whole_words_read(term: ReadingTerm, clean_text: str, ends: list, reads: list, work) -> bool:
+    if term.start_edge or term.end_edge or term.lead or term.trail:
+        return False
+    a = term.fold(clean_text).find(term.fold(term.word))
+    b = a + len(term.word)
+    first = 0 if a == 0 else bisect.bisect_left(ends, a) + 1
+    last = bisect.bisect_left(ends, b)
+    if a < 0 or first and ends[first - 1] != a or ends[last] != b:
+        return False
+    parts = [fold(r) for r in reads[first:last + 1]]
+    return (all(map(_READING_RE.fullmatch, parts)) and same_reading(''.join(parts), term.reading)
+            and not own_work_readings(work, clean_text[a:b]))
+
+
+def matched_spans(analysis, terms, work=None, exact=False, ruby_only=False):
     matched, unmatched, guessed = [], [], []
     for term in terms:
-        for a, b, ok, guess in occurrences(analysis, term, work):
+        for a, b, ok, guess in occurrences(analysis, term, work, exact, ruby_only):
+            ok = ok and not (ruby_only and guess)
             (matched if ok else unmatched).append((a, b))
             if ok and guess:
                 guessed.append((a, b))
@@ -705,21 +945,23 @@ def row_matches(analysis, terms, neg_terms, work=None, exact=False, ruby_only=Fa
                    for _, _, ok, guess in occurrences(analysis, term, work, exact, ruby_only)):
             return False
     for term in neg_terms:
-        if any(ok for _, _, ok, _ in occurrences(analysis, term, work, exact)):
+        # By the first reading alone: 日本 -日本＝にほん would drop every line, no text says which one it is
+        if any(ok for _, _, ok, _ in occurrences(analysis, term, work, exact, second=False)):
             return False
     return True
 
 
 def prefilter_keys(term: ReadingTerm) -> tuple:
-    s = term.stem
-    lasts = {s[-1]}
-    if s[-1] in _SOKUON_FROM:
-        lasts.add('っ')
-    if term.i_adj and s[-1] in _ROW_OF:
-        lasts |= set(_ROWS[_ROW_OF[s[-1]]])
     out = set()
-    for last in lasts:
-        key = s[:-1] + last
-        out.add(key)
-        out |= {v + key[1:] for v in _VOICED.get(key[0], '')}
+    # Full size too: 一＝いっ is what 同一人物 is stored with, いつ
+    for s in {term.stem, fold_small(term.stem)}:
+        lasts = {s[-1]}
+        if s[-1] in _SOKUON_FROM:
+            lasts.add('っ')
+        if term.i_adj and s[-1] in _ROW_OF:
+            lasts |= set(_ROWS[_ROW_OF[s[-1]]])
+        for last in lasts:
+            key = s[:-1] + last
+            out.add(key)
+            out |= {v + key[1:] for v in _VOICED.get(key[0], '')}
     return tuple(sorted(out))

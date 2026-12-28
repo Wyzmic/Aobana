@@ -49,26 +49,21 @@ if hasattr(sys.stderr, 'reconfigure'):
 from sudachipy import tokenizer
 from datetime import datetime
 
-from aobana import paths
+from aobana import media, paths
 BASE_DIR = paths.BASE_DIR
 EPUB_ROOT_DIR = paths.books_dir()
 DB_PATH = paths.epub_db()
 
-_TOKENIZER = None
 mode = tokenizer.Tokenizer.SplitMode.A
-from aobana.utils import sudachi_tokenizer, sudachi_pieces as _sudachi_pieces
+from aobana.utils import lazy_tokenizer, sudachi_pieces as _sudachi_pieces
 
 
-def get_tokenizer():
-    global _TOKENIZER
-    if _TOKENIZER is None:
-        _TOKENIZER = sudachi_tokenizer()
-    return _TOKENIZER
+get_tokenizer = lazy_tokenizer()
 
 from aobana.utils import (
-    BOOK_RUBY_RE, BOOK_BAR_RUBY_RE,
+    BOOK_RUBY_RE, BOOK_BAR_RUBY_RE, BOOK_RUBY_BASE, BOOK_DISPLAY_RUBY_RE,
     norm_relpath, INDEX_FORMAT, is_outdated, ensure_format_column, compact_if_worth, stop_requested, write_tokenizer_meta, ruby_index_extras, fold_compat, append_filtered_rows, refresh_auto_filtered,
-    held_removals, ALLOW_REMOVAL_FLAG, name_key, start_output, emit, say, file_sha256, ensure_stat_columns,
+    held_removals, moved_copies, removal_allowed, name_key, skipped_clash, start_output, emit, say, file_sha256, ensure_stat_columns,
 )
 
 TIMESTAMP_SCENE_RE = re.compile(
@@ -84,7 +79,7 @@ from aobana.utils import convert_hw_katakana, EPUB_STR_REPLACEMENTS, katakana_to
 from aobana.utils import normalize_cjk_spacing, book_title_and_author, _BOOK_BRACKET
 from aobana.utils import ensure_chapters, chapter_spans, has_chapters, ensure_chapter_folder
 from aobana.utils import ensure_line_lengths, has_line_lengths, write_line_lengths, stored_display_length
-from aobana.utils import has_token_lengths, token_lengths_blob, write_token_lengths
+from aobana.utils import has_token_lengths, write_token_lengths
 from aobana.utils import ensure_ruby_lexicon, has_ruby_lexicon, write_ruby_lexicon, drop_ruby_lexicon
 
 _RE_REPLACEMENTS = [
@@ -367,9 +362,22 @@ def _has_text_before(img) -> bool:
             return True
     return False
 
+# A note's back-link: the arrow, and a link's whole text of an arrow, maybe after a note number
+BACK_LINK_ARROW_RE = re.compile('[\u23ce\u21a9][\ufe0e\ufe0f]?')
+BACK_LINK_RE = re.compile('(?:[（(〔\\[［]?[※*＊注]?[0-9０-９]{1,4}[)）〕\\]］]?)?\\s*(?:[\u23ce\u21a9][\ufe0e\ufe0f]?)+')
+
+
 def clean_html_ruby_and_tags(soup, image_size=None):
     for tag in soup.find_all(['script', 'style', 'svg', 'audio', 'video']):
         tag.decompose()
+
+    # 1b. A note's link back to the text is a button, not text: a link of only ⏎ or ↩, or of a note
+    # number and the arrow, loses the arrow. A ⏎ outside a link stays (code books)
+    for a in soup.find_all('a'):
+        text = a.get_text()
+        if BACK_LINK_ARROW_RE.search(text) and BACK_LINK_RE.fullmatch(text.strip()):
+            for s in a.find_all(string=True):
+                s.replace_with(BACK_LINK_ARROW_RE.sub('', s))
 
     for img in soup.find_all('img'):
         alt = img.get('alt', '').strip()
@@ -399,6 +407,8 @@ def clean_html_ruby_and_tags(soup, image_size=None):
             rp.decompose()
         base_text = ruby.get_text(strip=True)
         if furi_text and base_text:
+            base_text = base_text.translate(_ASCII_PARENS)
+            furi_text = furi_text.translate(_ASCII_PARENS)
             ruby.replace_with(f'｜{base_text}({furi_text})')
         elif base_text:
             ruby.replace_with(base_text)
@@ -430,9 +440,21 @@ _BODY_BLOCK_TAGS = {
 
 
 _HEADS = ('p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6')
+_BOX_HEADS = ('pre', 'figcaption')
 _LEAF_TAGS = ('li', 'dt', 'dd', 'blockquote', 'div')
-_NESTED_TAGS = ['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'div', 'ul', 'ol', 'blockquote', 'li', 'dt', 'dd']
+_NESTED_TAGS = ['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'div', 'ul', 'ol', 'blockquote', 'li', 'dt', 'dd',
+                'pre', 'figcaption']
+_LOOSE_TEXT_TAGS = ('li', 'dt', 'dd', 'blockquote')
 _SECTION_TAGS = ('article', 'section', 'aside')
+
+
+def _unnest_paragraphs(soup):
+    # A book whose pages nest <p> twenty deep read every line about twenty times. An empty block
+    # inside, a converter's page-break <div>, leaves the paragraph a paragraph
+    nested = set(_NESTED_TAGS) | set(_SECTION_TAGS)
+    for tag in soup.find_all(_HEADS):
+        if any(getattr(d, 'name', None) in nested and d.get_text(strip=True) for d in tag.descendants):
+            tag.name = 'div'
 
 
 def _page_block_test(read_tables, skip_tables=(), sections=True):
@@ -440,6 +462,8 @@ def _page_block_test(read_tables, skip_tables=(), sections=True):
     nested = _NESTED_TAGS + (list(_SECTION_TAGS) if sections else [])
 
     def block(tag):
+        if tag.name in _BOX_HEADS:
+            return not tag.find(nested) and not any(p.name in _HEADS for p in tag.parents)
         return tag.name in _HEADS or (tag.name in leaf and not tag.find(nested))
 
     def test(tag):
@@ -462,7 +486,7 @@ def _wrap_body_inline_runs(soup):
         if sp.find('br') is not None:
             sp.unwrap()
     changed = False
-    for container in [body] + list(body.find_all(('div',) + _SECTION_TAGS)):
+    for container in [body] + list(body.find_all(('div',) + _SECTION_TAGS + _LOOSE_TEXT_TAGS)):
         if container is not body and not container.find(_BODY_BLOCK_TAGS):
             continue
         has_inline_text = any(
@@ -500,13 +524,36 @@ def _wrap_body_inline_runs(soup):
 
 SPEECH_END = '。！？!?…‥―─'
 SPACES_RE = re.compile('[ ' + chr(0x3000) + ']*')
+SENTENCE_TAIL = '」』）)〉》〕〟】］｣”⏎↩'
+MARK_RUN = '！？!?'
+# A mark that is a ruby's whole base or its last character (`｜。(う。)`): the sentence ends after the
+# reading's `)`, not at the mark, so the ruby is not cut in two rows.
+RUBY_BASE_OPEN_RE = re.compile(rf'｜{BOOK_RUBY_BASE}*$')
 
 
-def sentence_pieces(text: str):
+_HELD_OPEN = {'「': '」', '『': '』', '（': '）', '(': ')'}
+_HELD_CLOSE = {v: k for k, v in _HELD_OPEN.items()}
+
+
+def _untrusted_brackets(line):
+    if '。' not in line:
+        return ''
+    stack = []
+    for i, c in enumerate(line):
+        if c in _HELD_OPEN:
+            stack.append(i)
+        elif c in _HELD_CLOSE and stack:
+            stack.pop()
+    kinds = {line[i] for i in stack if line.count(line[i]) >= 2}
+    return ''.join(kinds) + ''.join(_HELD_OPEN[k] for k in kinds)
+
+
+def sentence_pieces(text: str, plain: str = ''):
     sentences = []
     buf = []
     quote_depth = 0
     speech = False
+    ruby_flush = False
     bracket_map = {'「': '」', '『': '』', '（': '）', '(': ')'}
     reverse_map = {v: k for k, v in bracket_map.items()}
 
@@ -518,21 +565,45 @@ def sentence_pieces(text: str):
         buf, speech = [], next_speech
 
     for i, char in enumerate(text):
+        tail = (sentences and not ''.join(buf).strip()
+                and (char in SENTENCE_TAIL or (char in MARK_RUN and sentences[-1][0][-1] in MARK_RUN)))
+        if tail:
+            s, speech = sentences.pop()
+            buf = list(s) + buf
         buf.append(char)
-        if char in bracket_map:
+        if char in plain:
+            pass
+        elif char in bracket_map:
             quote_depth += 1
         elif char in reverse_map:
-            if quote_depth > 0:
-                quote_depth -= 1
+            if quote_depth > 0 or tail:
+                quote_depth -= quote_depth > 0
                 if quote_depth == 0 and char in '」』' and len(buf) > 1 and buf[-2] in SPEECH_END:
                     j = SPACES_RE.match(text, i + 1).end()
                     if j < len(text) and text[j] in '「『':
                         flush(True)
+            if ruby_flush and char == ')' and quote_depth == 0:
+                ruby_flush = False
+                flush(False)
         elif char in ('。', '！', '？', '!', '?') and quote_depth == 0:
-            flush(False)
+            if text[i + 1:i + 2] == '(' and RUBY_BASE_OPEN_RE.search(text, max(0, i - 80), i + 1):
+                ruby_flush = True
+            else:
+                flush(False)
 
     flush(False)
-    return sentences
+    if plain:
+        return sentences
+    out = []
+    for s, speech in sentences:
+        untrusted = _untrusted_brackets(s)
+        cut = sentence_pieces(s, untrusted) if untrusted else []
+        if len(cut) > 1:
+            out.append((cut[0][0], speech))
+            out.extend(cut[1:])
+        else:
+            out.append((s, speech))
+    return out
 
 
 def split_japanese_sentences(text: str):
@@ -656,12 +727,20 @@ def _br_lines(block, block_text: str, kana_index_page: bool = False):
 
 
 def get_clean_text_for_mecab(line: str) -> str:
-    return BOOK_RUBY_RE.sub(r'\1\2', line)
+    line = BOOK_RUBY_RE.sub(r'\1\2', line)
+    return BOOK_DISPLAY_RUBY_RE.sub(_ruby_base, line) if '｜' in line else line
+
+
+def _ruby_base(m):
+    return m.group(1) if m.group(1) is not None and m.group(0).endswith(')') else m.group(0)
 
 def analyze_with_sudachi(clean_text: str):
     return analyze_tokens(clean_text)[:2]
 
-def analyze_tokens(clean_text: str):
+GLOSS_FORM = '（）'
+
+
+def analyze_tokens(clean_text: str, glosses=()):
     base_forms = []
     readings = []
     words = [w for piece in _sudachi_pieces(clean_text) for w in get_tokenizer().tokenize(piece, mode)]
@@ -672,7 +751,22 @@ def analyze_tokens(clean_text: str):
             readings.append(katakana_to_hiragana(kana))
         else:
             readings.append(word.surface())
-    return " ".join(base_forms), " ".join(readings), token_lengths_blob(w.surface() for w in words)
+    lens = [len(w.surface()) for w in words]
+    if glosses:
+        starts, at = [], 0
+        for n in lens:
+            starts.append(at)
+            at += n
+        for place, length in reversed(glosses):
+            i = next((k for k in range(len(starts) - 1, -1, -1) if starts[k] <= place), 0)
+            if starts and starts[i] < place < starts[i] + lens[i]:
+                lens[i] += length
+                continue
+            i = len(starts) if place >= at else i
+            lens.insert(i, length)
+            base_forms.insert(i, GLOSS_FORM)
+            readings.insert(i, GLOSS_FORM)
+    return " ".join(base_forms), " ".join(readings), bytes(min(n, 255) for n in lens)
 
 def compute_file_hash(path):
     return file_sha256(path, control.check_stop)
@@ -909,8 +1003,8 @@ def extract_toc_map(zf, opf, content_dir):
 
     if opf is None:
         nav_candidates = (
-            [n for n in zf.namelist() if n.endswith(('navigation-documents.xhtml', 'nav.xhtml'))]
-            or [n for n in zf.namelist() if n.endswith(('toc.xhtml', 'toc.ncx'))]
+            [n for n in zf.namelist() if n.lower().endswith(('navigation-documents.xhtml', 'nav.xhtml'))]
+            or [n for n in zf.namelist() if n.lower().endswith(('toc.xhtml', 'toc.ncx'))]
         )
         if nav_candidates:
             nav_full = nav_candidates[0]
@@ -1015,10 +1109,10 @@ def _toc_chains(zf, opf, content_dir):
         nav_path = posixpath.normpath(posixpath.join(content_dir, unquote(nav['href']))) if nav else None
         ncx_path = posixpath.normpath(posixpath.join(content_dir, unquote(ncx['href']))) if ncx else None
     else:
-        found = ([n for n in names if n.endswith(('navigation-documents.xhtml', 'nav.xhtml'))]
-                 or [n for n in names if n.endswith(('toc.xhtml', 'toc.ncx'))])
-        nav_path = found[0] if found and not found[0].endswith('.ncx') else None
-        ncx_path = found[0] if found and found[0].endswith('.ncx') else None
+        found = ([n for n in names if n.lower().endswith(('navigation-documents.xhtml', 'nav.xhtml'))]
+                 or [n for n in names if n.lower().endswith(('toc.xhtml', 'toc.ncx'))])
+        nav_path = found[0] if found and not found[0].lower().endswith('.ncx') else None
+        ncx_path = found[0] if found and found[0].lower().endswith('.ncx') else None
 
     def target(href, directory):
         return posixpath.normpath(posixpath.join(directory, unquote(href.split('#')[0])))
@@ -1364,12 +1458,16 @@ def extract_epub_content(epub_path):
             opf = ET.fromstring(opf_data)
             content_dir = posixpath.dirname(rootfile_path)
         except Exception:
-            opf_files = [n for n in zf.namelist() if n.endswith('.opf')]
+            opf_files = [n for n in zf.namelist() if n.lower().endswith('.opf')]
             if opf_files:
-                rootfile_path = opf_files[0]
-                opf_data = zf.read(rootfile_path)
-                opf = ET.fromstring(opf_data)
-                content_dir = posixpath.dirname(rootfile_path)
+                try:
+                    rootfile_path = opf_files[0]
+                    opf_data = zf.read(rootfile_path)
+                    opf = ET.fromstring(opf_data)
+                    content_dir = posixpath.dirname(rootfile_path)
+                except Exception:
+                    opf = None
+                    content_dir = ""
 
         if opf is not None:
             title_elem = opf.find('.//{*}title')
@@ -1386,7 +1484,9 @@ def extract_epub_content(epub_path):
         else:
             author, title = book_title_and_author(epub_path, "", "")
             not_pages = set()
-            spine_files = [n for n in zf.namelist() if n.endswith(('.xhtml', '.html')) and not n.endswith(('navigation-documents.xhtml', 'nav.xhtml', 'toc.xhtml'))]
+            # Page names in any case, .htm too, as the OPF branch reads them
+            spine_files = [n for n in zf.namelist() if n.lower().endswith(('.xhtml', '.html', '.htm'))
+                           and not n.lower().endswith(('navigation-documents.xhtml', 'nav.xhtml', 'toc.xhtml'))]
             def spine_sort_key(p):
                 base = posixpath.basename(p).lower()
                 if 'cover' in base: return (0, 0)
@@ -1501,7 +1601,7 @@ def extract_epub_content(epub_path):
                     pass_excluded.append((title, "MISSING_PAGE", href))
                     continue
                 try:
-                    raw_xhtml = zf.read(full_path)
+                    raw_xhtml = media.page_pictures(zf.read(full_path), full_path, zf)
                 except (zipfile.BadZipFile, EOFError, OSError, RuntimeError, KeyError) as exc:
                     raise zipfile.BadZipFile(f"Unreadable EPUB chapter {full_path}: {exc}") from exc
 
@@ -1515,6 +1615,7 @@ def extract_epub_content(epub_path):
                     s = parse_page(raw_xhtml)
                     clean_html_ruby_and_tags(s, image_size)
                     drop_template_placeholders(s, raw_xhtml)
+                    _unnest_paragraphs(s)
                     return s
                 soup = page_soup()
                 label_key = re.sub(r'[\s　]+', '', clean_heading_label(matched_toc_label)) if matched_toc_label else ''
@@ -1606,7 +1707,7 @@ def extract_epub_content(epub_path):
 
                     pieces = _br_lines(b, block_text, kana_index_page)
                     first_own = kana_index_page and len(pieces) > 1 and _index_block(pieces)
-                    for s, own_line, repeat in ((s, pi > 0 and si == 0, speech or (si == 0 and (pi > 0 or first_own)))
+                    for s, own_line, repeat in ((s, pi > 0 and si == 0, speech or si > 0 or pi > 0 or first_own)
                                                 for pi, piece in enumerate(pieces)
                                                 for si, (s, speech) in enumerate(sentence_pieces(piece))):
                         s_clean = _postprocess_sentence(s)
@@ -1692,6 +1793,7 @@ def chapter_file(title, ch):
 
 
 _ASCII_BRACKETS = str.maketrans("()[]", "（）［］")
+_ASCII_PARENS = str.maketrans("()", "（）")
 
 
 class _HeldTitles:
@@ -1700,6 +1802,13 @@ class _HeldTitles:
 
     def __contains__(self, title):
         return bool(self.title_ids.get(title, set()) - {self.own})
+
+
+def _quiet_hash(path):
+    try:
+        return compute_file_hash(path)
+    except OSError:
+        return None
 
 
 def distinct_book_title(title, relpath, author, taken):
@@ -1711,8 +1820,10 @@ def distinct_book_title(title, relpath, author, taken):
              if re.sub(r"[\s_　]", "", b[1:-1]) and re.sub(r"[\s_　]", "", b[1:-1]) not in plain]
     folder = os.path.basename(os.path.dirname(relpath.replace("\\", "/")))
     for extra in ("".join(marks), f"（{author}）" if author else "", f"（{folder}）" if folder else ""):
-        if extra and f"{title}{extra}" not in taken:
-            return f"{title}{extra}".replace("_", " ")
+        shown = f"{title}{extra}".replace("_", " ")
+        # The title returned is tested too: its underscores as spaces can be another book's title
+        if extra and f"{title}{extra}" not in taken and shown not in taken:
+            return shown
     n = 2
     while f"{title}（{n}）" in taken:
         n += 1
@@ -1729,7 +1840,8 @@ def book_rows(title, chapters_data):
                 control.check_stop()
             clean_text = fold_compat(get_clean_text_for_mecab(line))
             spans = _drawn_glosses(clean_text)
-            base_forms, readings, lens = analyze_tokens(_strip_drawn_gloss_spans(clean_text, spans))
+            base_forms, readings, lens = analyze_tokens(_strip_drawn_gloss_spans(clean_text, spans),
+                                                        _gloss_places(spans))
 
             base_forms, readings = ruby_index_extras(line, BOOK_RUBY_RE, base_forms, readings)
             if spans:
@@ -1762,6 +1874,16 @@ def _strip_drawn_gloss_spans(clean_text, spans):
         at = end
     out.append(clean_text[at:])
     return ''.join(out)
+
+
+def _gloss_places(spans):
+    if any(re.search(r'\s', kana) for _, _, _, kana in spans):
+        return []
+    out, cut = [], 0
+    for start, end, _, _ in spans:
+        out.append((start - cut, end - start))
+        cut += end - start
+    return out
 
 
 def _format_drawn_gloss_ruby(spans):
@@ -1843,30 +1965,57 @@ def _auto_filter_journal():
 def _write_auto_filter_journal(rows):
     path = _auto_filter_journal()
     tmp = path + ".tmp"
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(rows, fh, ensure_ascii=False)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    paths.make_dirs(os.path.dirname(os.path.abspath(path)))
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(rows, fh, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        # A short hold (an antivirus scan) waited out, as every other save does
+        paths.replace_file(tmp, path)
+    except BaseException:
+        paths.discard(tmp)
+        raise
+
+
+def _bad_name(path):
+    bad, n = path + ".bad", 2
+    while os.path.lexists(bad):
+        bad, n = f"{path}.bad.{n}", n + 1
+    return bad
 
 
 def _recover_auto_filter_journal(conn):
     path = _auto_filter_journal()
     if not os.path.isfile(path):
         return
+    journal_name = os.path.basename(path)
+    # A journal that cannot be read (locked, no permission) is reported, never raised: it would stop every later run
     try:
-        with open(path, encoding="utf-8") as fh:
-            rows = json.load(fh)
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except OSError as error:
+        say(f"PENDING_EPUB_FILTER_KEPT {journal_name}: unreadable ({error})")
+        return
+    damage = None
+    try:
+        rows = json.loads(raw.decode("utf-8"))
         if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
             raise ValueError("Invalid pending EPUB filter journal")
     except (ValueError, TypeError) as error:
-        try:
-            os.replace(path, path + ".bad")
-        except OSError:
-            pass
-        say(f"PENDING_EPUB_FILTER_DROPPED {os.path.basename(path)}: unreadable ({error})")
-        return
+        damage = error
+    if damage is not None:
+        # A damaged journal keeps every row read whole, its bytes in a .bad of their own, said once
+        rows = [r for r in paths.salvage_list(raw.decode("utf-8", errors="replace")) if isinstance(r, dict)]
+        bad = _bad_name(path)
+        kept = paths._write_store(bad, raw)
+        paths._said_repaired(path, bad if kept else "", "text" if rows else "none")
+        say(f"PENDING_EPUB_FILTER_REPAIRED {journal_name}: damaged ({damage}); {len(rows)} row(s) taken back, "
+            + (f"its bytes in {os.path.basename(bad)}" if kept else "its bytes left where they are"))
+        if not kept:
+            # No .bad, no change: the damaged file is then the only copy of its bytes
+            return
+        paths._write_store(path, json.dumps(rows, ensure_ascii=False).encode("utf-8"))
     committed = []
     for row in rows:
         name = row.get("name", "")
@@ -1882,8 +2031,11 @@ def _recover_auto_filter_journal(conn):
             continue
         if str(st.st_size) == row.get("size") and str(st.st_mtime_ns) == row.get("mtime"):
             committed.append(row)
-    append_filtered_rows(paths.filtered_list(), committed)
-    os.remove(path)
+    try:
+        append_filtered_rows(paths.filtered_list(), committed)
+        os.remove(path)
+    except OSError as error:
+        say(f"PENDING_EPUB_FILTER_KEPT {os.path.basename(path)}: not finished ({error})")
 
 
 @control.owned(lambda: DB_PATH)
@@ -1903,7 +2055,7 @@ def run_epub_indexer(force=False, outdated=False, allow_removal=False, rebuild=F
         emit("root_missing", f"ROOT_MISSING {missing}", folder=missing)
         say("EPUB indexing aborted: the books folder does not exist. Nothing was changed.")
         return
-    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    paths.make_dirs(os.path.dirname(os.path.abspath(DB_PATH)))
     excluded = control.StreamLog(os.path.join(paths.logs_dir(), 'excluded_epub_lines.txt'),
                                  lambda r: f'[{r[0]}] [{r[1]}] {r[2]}')
 
@@ -1970,11 +2122,7 @@ def run_epub_indexer(force=False, outdated=False, allow_removal=False, rebuild=F
                                                      'stat': (row['file_size'], row['file_mtime_ns'])}
                           for row in cur}
         stat_of = {}
-        title_ids = collections.defaultdict(set)
-        id_title = {}
-        for sid, t in conn.execute("SELECT id, title FROM sources"):
-            title_ids[t].add(sid)
-            id_title[sid] = t
+
         conn.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
         row_checked = conn.execute("SELECT v FROM meta WHERE k = 'epub_spine_checked'").fetchone()
         recheck_empty = (row_checked is None or row_checked[0] != '3')
@@ -2026,8 +2174,11 @@ def run_epub_indexer(force=False, outdated=False, allow_removal=False, rebuild=F
             control.committed(new_or_updated, skipped, removed + auto_removed)
             if auto_filtered:
                 append_filtered_rows(paths.filtered_list(), auto_filtered)
-                os.remove(_auto_filter_journal())
                 auto_filtered.clear()
+                try:
+                    os.remove(_auto_filter_journal())
+                except OSError as error:
+                    say(f"PENDING_EPUB_FILTER_KEPT {os.path.basename(_auto_filter_journal())}: not removed ({error})")
 
         current_disk_files = set()
         new_or_updated = 0
@@ -2039,21 +2190,25 @@ def run_epub_indexer(force=False, outdated=False, allow_removal=False, rebuild=F
         failed = 0
         roots_by_path = {}
         from aobana.utils import media_walk_roots
-        from aobana.utils import report_unnamed
-        unnamed = []
-        for source_root, root, kept, other in media_walk_roots(roots, "epub", unnamed=unnamed):
+        from aobana.utils import report_unnamed, report_unreadable, unread_folder
+        unnamed, walk_errors = [], []
+        for source_root, root, kept, other in media_walk_roots(roots, "epub", unnamed=unnamed, errors=walk_errors):
             control.check_stop()
             epub_files.extend(os.path.join(root, f) for f in kept)
             roots_by_path.update({os.path.join(root, f): source_root for f in kept})
             ignored += other
         report_unnamed(unnamed, roots)
+        unread = report_unreadable(walk_errors, roots)
+        failed_keys.extend(k for k in old_files if unread_folder(k, unread))
 
         say(f"Found {len(epub_files)} .epub file(s) in {EPUB_ROOT_DIR}.")
         if ignored:
             emit("ignored_other", f"IGNORED_OTHER {ignored}", count=ignored)
         emit("total", f"TOTAL {len(epub_files)}", quiet=True, total=len(epub_files))
 
-        epub_by_name = {norm_relpath(p, roots_by_path[p]): p for p in epub_files}
+        epub_by_name = {}
+        for p in epub_files:
+            epub_by_name.setdefault(norm_relpath(p, roots_by_path[p]), p)
         filtered = {name_key(r["name"]) for r in refresh_auto_filtered(
             paths.filtered_list(), "epub", epub_by_name
         ) if r["media"] == "epub"}
@@ -2064,11 +2219,32 @@ def run_epub_indexer(force=False, outdated=False, allow_removal=False, rebuild=F
             if key in filtered:
                 n_filtered += 1
                 continue
+            if key in current_disk_files:
+                skipped_clash(relpath)
+                continue
             current_disk_files.add(key)
             stat_of[relpath] = file_stat(epub_path)
             jobs.append((epub_path, relpath, known_hash(existing_files.get(key, {}).get('hash'), existing_files.get(key, {}).get('stat'), epub_path, stat_of[relpath])))
         if n_filtered:
             emit("filtered", f"FILTERED {n_filtered}", count=n_filtered)
+
+        # A row this run removes holds none: a book moved or renamed keeps its title. One the removal
+        # question will hold back does
+        gone_now = {k for k in set(existing_files) - current_disk_files if not unread_folder(k, unread)}
+        going, held = held_removals(len(existing_files), gone_now, filtered, allow_removal, tell=False)
+        if held:
+            hashes = {digest for path, relpath, _ in jobs if name_key(relpath) not in existing_files
+                      for digest in [_quiet_hash(path)] if digest}
+            moved = {name_key(rel) for rel, digest in conn.execute("SELECT relpath, file_hash FROM sources")
+                     if digest in hashes} & gone_now
+            going, held = held_removals(len(existing_files), gone_now, filtered, allow_removal, moved, tell=False)
+        going_ids = {existing_files[k]['id'] for k in going}
+        title_ids = collections.defaultdict(set)
+        id_title = {}
+        for sid, t in conn.execute("SELECT id, title FROM sources"):
+            if sid not in going_ids:
+                title_ids[t].add(sid)
+            id_title[sid] = t
 
         workers = paths.index_workers() if len(jobs) > 1 else 1
         if workers > 1:
@@ -2177,8 +2353,8 @@ def run_epub_indexer(force=False, outdated=False, allow_removal=False, rebuild=F
         control.check_stop()
         flush()
 
-        deleted_files, _ = held_removals(len(existing_files), set(existing_files.keys()) - current_disk_files,
-                                         filtered, allow_removal)
+        deleted_files, _ = held_removals(len(existing_files), gone_now, filtered, allow_removal,
+                                         moved_copies(conn, gone_now, current_disk_files, existing_files))
         control.phase('removals', total=len(deleted_files))
         removal_pending, removal_time = 0, time.monotonic()
         for relpath in sorted(deleted_files):
@@ -2249,6 +2425,6 @@ if __name__ == "__main__":
             run_tables()
         sys.exit(0)
     if rebuilding.FLAG in sys.argv:
-        rebuilding.main(run_epub_indexer, DB_PATH, sys.argv, ALLOW_REMOVAL_FLAG in sys.argv)
+        rebuilding.main(run_epub_indexer, DB_PATH, sys.argv, removal_allowed(sys.argv))
     else:
-        run_epub_indexer(force=force_flag, outdated="--outdated" in sys.argv, allow_removal=ALLOW_REMOVAL_FLAG in sys.argv)
+        run_epub_indexer(force=force_flag, outdated="--outdated" in sys.argv, allow_removal=removal_allowed(sys.argv))

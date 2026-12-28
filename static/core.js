@@ -1,13 +1,61 @@
     const PAGE_BOOT = (document.querySelector('meta[name="aobana-boot"]') || {}).content || '';
     const RUN_KEYS = new Set(['aobana_last_search', 'aobana_last_media']);
+    // A browser's own settings kept on the server too (browser_handoff.BROWSER_KEPT_KEYS, index.html): a
+    // change of a kept key is sent a moment later, the keys changed since the last send only, and
+    // at once when the page is hidden. Settings' Reset empties the copy (keptDrop).
+    const kept = (() => {
+      let keys = [];
+      try { keys = JSON.parse((document.getElementById('aobana-kept-keys') || {}).textContent || '[]'); } catch (e) {}
+      return { keys: new Set(keys), queue: {}, timer: null };
+    })();
+    function keptChange(k, v) {
+      if (!kept.keys.has(k)) return;
+      kept.queue[k] = v;
+      clearTimeout(kept.timer);
+      kept.timer = setTimeout(keptSend, 1500);
+    }
+    function keptSend() {
+      clearTimeout(kept.timer);
+      kept.timer = null;
+      const items = kept.queue;
+      if (!Object.keys(items).length) return;
+      kept.queue = {};
+      const body = JSON.stringify({ items });
+      // keepalive outlives a closed tab, but browsers cap its body at 64 KB, counted in bytes as sent:
+      // a kana is 3 of them. A larger body goes as an ordinary request, so it is never refused again and again
+      fetch('/api/browser-settings', { method: 'POST', keepalive: new TextEncoder().encode(body).length < 60000,
+                                       headers: { 'Content-Type': 'application/json', 'X-Aobana': '1' }, body })
+        .then(r => { if (!r.ok) throw new Error(String(r.status)); })
+        // Not kept this time (the server away, its folder not writable): sent again with the next change
+        .catch(() => { kept.queue = { ...items, ...kept.queue }; });
+    }
+    function keptDrop() {
+      clearTimeout(kept.timer);
+      kept.queue = {};
+      return fetch('/api/browser-settings', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Aobana': '1' },
+                                              body: JSON.stringify({ drop: true }) }).catch(() => null);
+    }
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') keptSend(); });
     const store = {
       get(k, d = null) { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } },
       set(k, v) {
-        if (RUN_KEYS.has(k) && PAGE_BOOT && store.get('aobana_boot') !== PAGE_BOOT) return;
-        try { localStorage.setItem(k, v); } catch (e) {}
+        if (RUN_KEYS.has(k) && PAGE_BOOT && store.get('aobana_boot') !== PAGE_BOOT) return false;
+        // Only a real change reaches the server's copy: syncTheme writes 'theme' at every load, and
+        // another browser's load must not put its own theme over the copy
+        const was = store.get(k);
+        try { localStorage.setItem(k, v); } catch (e) { return false; }
+        if (was !== String(v)) keptChange(k, String(v));
+        // Every change of the favourites: Saved's yellow dot follows (notices.js savedDotUpdate)
+        if (k === 'savedSentences' && typeof savedDotUpdate === 'function') setTimeout(savedDotUpdate);
+        return true;
       },
-      del(k) { try { localStorage.removeItem(k); } catch (e) {} },
+      del(k) { const was = store.get(k); try { localStorage.removeItem(k); } catch (e) { return; } if (was !== null) keptChange(k, null); },
     };
+    // No copy on the server yet (the first start with this version): this browser's kept keys
+    // start it
+    if ((document.querySelector('meta[name="aobana-kept-exists"]') || {}).content !== '1') {
+      for (const k of kept.keys) { const v = store.get(k); if (v !== null) keptChange(k, v); }
+    }
     (function () {
       const boot = PAGE_BOOT;
       if (boot && store.get('aobana_boot') !== boot) {
@@ -27,6 +75,18 @@
     let pageLeavingAt = 0;
     function pageLeaving() { return pageLeavingAt > 0 && Date.now() - pageLeavingAt < 10000; }
     function markPageLeaving() { pageLeavingAt = Date.now(); }
+
+    // On a phone a drag on a dim behind a dialog or the ★ card, or on the card where nothing scrolls,
+    // moves nothing behind it: a touchmove listener (passive: false) on the dim and the card. A box that
+    // can scroll still does. Not touch-action: none, after which Edge dropped the first drag once the
+    // dim was gone; not the page's overflow, which let the card slide under the keyboard
+    function noDragBehind(e) {
+      if (!e.cancelable || !matchMedia('(max-width: 720px)').matches) return;
+      for (let el = e.target; el && el !== e.currentTarget; el = el.parentElement) {
+        if (el.scrollHeight > el.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(el).overflowY)) return;
+      }
+      e.preventDefault();
+    }
     if (window.navigation && typeof window.navigation.addEventListener === 'function') {
       window.navigation.addEventListener('navigate', e => {
         if (e.destination && !e.destination.sameDocument && !e.downloadRequest) markPageLeaving();
@@ -82,7 +142,7 @@
       parts.push({ text: text.slice(at) });
       return parts.filter(p => p.base || p.text);
     }
-    // The reading sits over its word, and the line grows above the word to hold it (app.css ruby.name-ruby)
+    // The reading sits over its word, and the line grows above the word to hold it (search.css ruby.name-ruby)
     function nameRubyHtml(baseHtml, reading) {
       return `<ruby class="name-ruby"><span class="name-rb">${baseHtml}</span><rt>${esc(reading)}</rt></ruby>`;
     }
@@ -120,6 +180,20 @@
     }
     const svgIcon = (paths, attrs = 'aria-hidden="true"') =>
       `<svg ${attrs} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`;
+    // The icons a result card and an audiobook's line repeat, drawn whole each time: a <use> of one in the page is
+    // a page of its own to the browser, and a chapter's 1,700 took it four times as long to style as these
+    const LINE_ICONS = {
+      media: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M8 4v5M16 4v5"/>',
+      book: '<path d="M2 5.5A2.5 2.5 0 0 1 4.5 3H11v17H4.5A2.5 2.5 0 0 0 2 22z"/><path d="M22 5.5A2.5 2.5 0 0 0 19.5 3H13v17h6.5a2.5 2.5 0 0 1 2.5 2z"/>',
+      copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>',
+      'audio-copy': '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+      done: '<path d="M20 6 9 17l-5-5"/>',
+      play: '<path d="m9 5 11 7-11 7z"/>',
+      pause: '<path d="M8 5v14M16 5v14"/>',
+    };
+    const spriteIcon = name => svgIcon(LINE_ICONS[name], 'class="ico" aria-hidden="true"');
+    // A close or remove button's ✕, the audio bar's own: the font's ✕ and × sat off the middle of a button
+    const CLOSE_SVG = '<svg class="x-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>';
 
     let LANG = document.documentElement.getAttribute('lang') === 'en' ? 'en' : 'ja';
     function t(key, vars) {
@@ -128,6 +202,16 @@
         k in vars ? (Number(String(vars[k]).replace(/[^\d.-]/g, '')) === 1 ? one : many) : m);
       if (vars) for (const [k, v] of Object.entries(vars)) s = s.split(`{${k}}`).join(v);
       return s;
+    }
+    // A gesture's words for the screen they are read on: the key's _touch sibling on a touch screen, where it has one
+    function tTouch(key, vars) {
+      const touch = key + '_touch';
+      return t(TOUCH_ONLY && I18N[LANG] && touch in I18N[LANG] ? touch : key, vars);
+    }
+    // A season's number as the titles under it write theirs: full-width in Japanese (「２期」 over
+    // 「２期０１話」), as it is in English
+    function seasonNumber(n) {
+      return LANG === 'ja' ? String(n).replace(/\d/g, d => String.fromCharCode(d.charCodeAt(0) + 0xFEE0)) : String(n);
     }
     function applyI18n(root = document) {
       root.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
@@ -138,11 +222,13 @@
     }
 
     const TOUCH_ONLY = !!(window.matchMedia && matchMedia('(hover: none) and (pointer: coarse)').matches);
+    // How long a phone's visible height must hold before a sheet follows it (kb-up, Reading mode's notes)
+    const KB_SETTLE_MS = 90;
     const LABEL_CONTROLS = '.brand, .nav-tab, .seg-btn, .dd-btn, .dd-item, .exact-chip, .sq-btn, .btn, .icon-btn, '
       + '.search-btn, .reveal-btn, .path-back, .path-crumbs, .modal-close, .menu-btn, .sidebar-more, .media-kind, summary, label[for], '
       + '.rm-topbar-title, .rm-drawer-head, .rm-set-label, .rm-range-val, .rm-footer, .rm-toc-bm-item, '
-      + '.rm-bm-where, .rm-bm-name, .rm-toast, .rm-sub-ts, .rm-font-btn, .rm-font-opt, .rm-note-place, .rm-fallback-banner, '
-      + '.anki-check, .anki-deck, .known-cols label, .an-keeper-label, .audio-volume, .history-chip button, .filter-chip button, .guide-toc-list a, .quit-note, .lib-ov-row'
+      + '.rm-bm-where, .rm-bm-name, .rm-toast, .rm-peek-note, .rm-sub-ts, .rm-font-btn, .rm-font-opt, .rm-note-place, .rm-fallback-banner, '
+      + '.anki-check, .anki-deck, .known-cols label, .an-keeper-label, .audio-volume, .history-chip button, .history-more, .help-fold, .filter-chip button, .guide-toc-list a, .quit-note, .lib-ov-row, .an-dot, .sb-head, .sb-note-row, .sb-note-under, .saved-undo'
       + (TOUCH_ONLY ? ', .folder-link, .media-row, .filter-chip, .history-chip a, .rm-search-row, .episode-header, .rm-toc-group, .rm-toc-item' : '');
     function hideLabelText(node) {
       const parent = node.parentElement;
@@ -225,7 +311,8 @@
       }
       const clientH = isWindowScroller(sc) ? window.innerHeight : sc.clientHeight;
       const maxNow = Math.max(0, sc.scrollHeight - clientH);
-      const slack = Math.floor(maxNow - curScroll);
+      // Both heights are rounded, and a zoomed window's is a fraction: one pixel stays, or the page moves by one
+      const slack = Math.floor(maxNow - curScroll) - 1;
       if (slack > 0) {
         state.extra = Math.max(0, state.extra - slack);
         if (state.extra <= 0) { state.el.remove(); state.extra = 0; }
@@ -244,7 +331,9 @@
         FOLD_SPACERS.set(sc, state);
         (isWindowScroller(sc) ? window : sc).addEventListener('scroll', () => reclaimFoldSpacer(sc), { passive: true });
       }
-      const host = isWindowScroller(sc) ? document.body : sc;
+      // Beside the list of titles the room goes into the column, so the list, which sticks beside it, stays too
+      const column = isWindowScroller(sc) && [...document.querySelectorAll('.flex-row > .main-content')].find(el => el.offsetParent);
+      const host = column || (isWindowScroller(sc) ? document.body : sc);
       if (!host) return;
       if (!state.el.isConnected) { state.extra = 0; host.appendChild(state.el); }
       const next = Math.max(0, Math.ceil(height));
@@ -264,16 +353,21 @@
       if (details.closest('.rm-paginated')) return;
       const sc = findFoldScroller(details, false);
       if (!sc || getComputedStyle(sc).writingMode.startsWith('vertical')) return;
-      const beforeScroll = getFoldScrollPos(sc);
-      const beforeTop = summary.getBoundingClientRect().top;
-      const beforeDetH = details.getBoundingClientRect().height;
       e.preventDefault();
-      details.open = false;
-      const dy = summary.getBoundingClientRect().top - beforeTop;
+      closeInPlace(sc, summary, details, () => { details.open = false; });
+    }
+    // `line` stays where it is on the screen while `box` gets smaller, also at the very end of the page: room is kept
+    // under it, and goes again as the reader scrolls up
+    function closeInPlace(sc, line, box, change) {
+      const beforeScroll = getFoldScrollPos(sc);
+      const beforeTop = line.getBoundingClientRect().top;
+      const beforeH = box.getBoundingClientRect().height;
+      change();
+      const dy = line.getBoundingClientRect().top - beforeTop;
       if (dy > 0.5) {
         const prevState = FOLD_SPACERS.get(sc);
         const curExtra = prevState && prevState.el.isConnected ? prevState.extra : 0;
-        const collapsed = Math.max(dy, beforeDetH - details.getBoundingClientRect().height);
+        const collapsed = Math.max(dy, beforeH - box.getBoundingClientRect().height);
         setFoldSpacer(sc, curExtra + collapsed);
         setFoldScrollPos(sc, beforeScroll);
         reclaimFoldSpacer(sc);
@@ -310,6 +404,8 @@
     // finger lifts, before the click, so the point is covered from the touch on; the click is then
     // sent to the cover, where each menu's own outside-click rule closes it, and the page under
     // the finger gets nothing. A mouse is left alone. The font list closes on pointerdown itself.
+    // A third field: the menu is covered only for a tap on text, so a button or a link under it acts
+    // at once. The search menus of the pages, not Reading mode's, whose tap outside closes its whole window.
     const OPEN_POPUPS = [
       ['.dd.open', '.dd'],
       ['#rm-font-popup', '#rm-font-popup, .rm-font-btn'],
@@ -317,7 +413,10 @@
       ['.topbar.open', '.topbar'],
       ['.guide-toc-list:not([hidden])', '.guide-toc'],
       ['.audio-speed.open', '.audio-speed'],
+      ['.sb-wrap.sb-open:not(#rm-search-panel .sb-wrap)', '.sb-wrap', true],
     ];
+    const ACTS_AT_ONCE = 'a[href], button, input, select, textarea, summary, label, [role="button"], [role="link"], '
+      + '[role="tab"], [role="option"], [role="checkbox"], [role="switch"], [contenteditable=""], [contenteditable="true"]';
     let outsideShield = null;
     function clearOutsideShield() {
       if (!outsideShield) return;
@@ -330,9 +429,10 @@
       if (e.pointerType !== 'touch' && e.pointerType !== 'pen') return;
       if (!e.isPrimary || !e.target || !e.target.closest || !document.body) return;
       let host = null;
-      for (const [open, inside] of OPEN_POPUPS) {
+      for (const [open, inside, textOnly] of OPEN_POPUPS) {
         const menu = document.querySelector(open);
         if (!menu || e.target.closest(inside)) continue;
+        if (textOnly && e.target.closest(ACTS_AT_ONCE + ', ' + LABEL_CONTROLS)) continue;
         host = menu.closest('.rm-dialog') || document.body;
         break;
       }
@@ -363,6 +463,116 @@
         hit.done = true;
         shieldTapPoint(hit.x, hit.y);
       }
+    }
+    // The page's own width, in parts of a pixel. Never documentElement.clientWidth: it rounds, and at a zoom where the
+    // page ends between two pixels a strip as wide as that stuck out, with a sideways scrollbar at every few widths; and
+    // on a page too short to scroll it counts the room kept for the scrollbar, so a menu placed by it ended under there
+    function pageWidthNow() { return document.documentElement.getBoundingClientRect().width; }
+    // Heights the css reads, each on the elements that read it and not on the page: there a change styles every
+    // element of the page again, 0.4 s on a phone with a long file open, at each move of the browser's own bar, each
+    // row docked in the top bar and each size of the player's bar. A new var() of one of these names goes on this list.
+    // One rule each, so an element drawn later has it too; not inherited, so what stands in them is left alone
+    const PAGE_VARS = {
+      '--kb-full-h': '#task-stack, .sidebar, .audio-bar, .rm-drawer-list',
+      '--kb-vh': '.sidebar, .rm-drawer-panel, .rm-drawer-list, .rm-notes-card',
+      '--sheet-row': '.sidebar',
+      '--topbar-h': '.sidebar, #main-loading, form.search-bar',
+      '--bar-h': '.sidebar, form.search-bar, .dock-watch, .landed-line, .guide-toc-list, #guide-body h2, #lib-silence-scan, '
+        + '#lib-workers, #set-reader-box, .set-reader-media, .set-reader-sub',
+      '--audio-bar-height': 'body, #task-stack, .sidebar, .audio-bar, .audio-study, .rm-main',
+    };
+    const pageVars = {};
+    let pageVarRules = null;
+    // The value as it is now, '' before the first; with `value`, written when it is another
+    function pageVar(name, value) {
+      if (value === undefined || value === pageVars[name]) return pageVars[name] || '';
+      if (!pageVarRules) {
+        const sheet = document.createElement('style'), names = Object.keys(PAGE_VARS);
+        sheet.id = 'page-vars';
+        sheet.textContent = names.map(n => `${PAGE_VARS[n]} { }`).join('\n')
+          + names.map(n => `\n@property ${n} { syntax: '*'; inherits: false; }`).join('');
+        document.head.appendChild(sheet);
+        pageVarRules = Object.fromEntries(names.map((n, i) => [n, sheet.sheet.cssRules[i].style]));
+      }
+      pageVarRules[name].setProperty(name, value);
+      return pageVars[name] = value;
+    }
+    // A phone's keyboard is up: a text field has the focus and the window is under three quarters of
+    // the tallest it was at this width. The keyboard covers the page (index.html's
+    // interactive-widget=resizes-visual), and Edge hides its bottom bar while it is up, so innerHeight
+    // grows then: it is measured against itself, not against innerHeight. html.kb-up and --kb-vh (the
+    // height above the keyboard) let a sheet with a box in it fill that height instead of its usual share
+    // of it (app.css, reader.css)
+    if (window.visualViewport && window.matchMedia && matchMedia('(pointer: coarse)').matches) {
+      const TYPED = 'input[type=text], input[type=search], input:not([type]), textarea';
+      let width = 0, tallest = 0, wasUp = false, pinRelease = 0;
+      // The full height is kept per width: a phone turned and back while a box is typed in finds its own
+      // again, and a width not seen yet starts from the window's, never from the keyboard-open height
+      const tallestAt = new Map();
+      const atWidth = (h, typing) => {
+        if (window.innerWidth === width) return;
+        if (width) tallestAt.set(width, tallest);
+        width = window.innerWidth;
+        tallest = typing ? (tallestAt.get(width) || Math.max(h, Math.round(window.innerHeight))) : 0;
+      };
+      const inTitleSheet = el => el?.id === 'folder-filter' && document.documentElement.classList.contains('sheet-open');
+      const kbSync = () => {
+        const h = Math.round(visualViewport.height);
+        const rotated = width !== 0 && window.innerWidth !== width;
+        const active = document.activeElement;
+        const typing = !!active?.matches?.(TYPED);
+        atWidth(h, typing);
+        // The full height follows the window while nothing is typed in (not down to a closing keyboard's),
+        // and is held while a box is: the tallest ever seen stayed after a moment taller (Edge's screenshot
+        // hides its bars), and the sheet and its room were taller than the screen from then on
+        if (!tallest || (!typing && h >= tallest * 0.85)) tallest = h;
+        const up = typing && h < tallest * 0.75;
+        const root = document.documentElement;
+        pageVar('--kb-full-h', tallest + 'px');
+        root.classList.toggle('kb-up', up);
+        // --kb-vh is left as it was otherwise: only html.kb-up reads it
+        if (up) pageVar('--kb-vh', h + 'px');
+        if (wasUp && !up) root.classList.remove('kb-pin');
+        else if (!typing && h >= tallest * 0.85) root.classList.remove('kb-pin');
+        // A phone keyboard hidden while a search box keeps focus leaves the box and shuts its menu;
+        // ignores keyboard height changes (h stays below 0.85 * tallest) and rotation (width changed)
+        if (!rotated && wasUp && !up && typing && h >= tallest * 0.85) {
+          const sb = active.closest?.('.sb-wrap');
+          if (sb) { sb.dispatchEvent(new Event('sb-close')); active.blur(); }
+        }
+        wasUp = up;
+      };
+      // Followed once the height holds: a keyboard can open a bar taller and settle a frame later
+      // (Edge on Android: 55 px for about 35 ms), and a sheet that followed both sizes jumped up and back
+      let settle = 0;
+      visualViewport.addEventListener('resize', () => {
+        clearTimeout(settle);
+        settle = setTimeout(kbSync, KB_SETTLE_MS);
+      });
+      const typedIn = el => {
+        if (el?.matches?.(TYPED)) {
+          clearTimeout(pinRelease);
+          const h = Math.round(visualViewport.height);
+          atWidth(h, true);
+          if (!tallest || h >= tallest * 0.85) tallest = h;
+          pageVar('--kb-full-h', tallest + 'px');
+          document.documentElement.classList.add('kb-pin');
+        }
+        setTimeout(kbSync, 350);
+      };
+      document.addEventListener('focusin', e => typedIn(e.target));
+      // Back hides the keyboard and leaves the box its focus: the next tap brings the keyboard with no focusin
+      document.addEventListener('click', e => { if (inTitleSheet(e.target)) typedIn(e.target); });
+      document.addEventListener('focusout', e => {
+        clearTimeout(pinRelease);
+        pinRelease = setTimeout(() => {
+          if (!document.activeElement?.matches?.(TYPED) && Math.round(visualViewport.height) >= tallest * 0.85) {
+            document.documentElement.classList.remove('kb-pin');
+          }
+        }, 700);
+        setTimeout(kbSync, 350);
+      });
+      kbSync();
     }
     const FIELD_GROUPS = '.lib-edit, .fav-box, .fav-note, .rm-notes-composer, .rm-note-item';
     document.addEventListener('mousedown', e => {
@@ -419,6 +629,8 @@
     let clickFocused = null, pointerLast = false;
     document.addEventListener('pointerdown', () => { pointerLast = true; }, true);
     document.addEventListener('keydown', () => { pointerLast = false; }, true);
+    // A search box (type="search") is not emptied by the browser on Escape: each box keeps its own Escape
+    document.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229 && e.target?.matches?.('input[type=search]')) e.preventDefault(); }, true);
     document.addEventListener('focusin', e => { clickFocused = pointerLast ? e.target : null; }, true);
     function isClickFocus(el) {
       return !!el && el === clickFocused && el === document.activeElement
@@ -439,240 +651,30 @@
     }
     document.documentElement.style.setProperty('--no-more', JSON.stringify(t('no_more')));
 
-    // Settings, General: a light theme and a dark theme, and which to use: the device's light or
-    // dark, or always one. The device's choice reaches the page through the browser
-    // (prefers-color-scheme), so a browser set to light or dark on its own wins over the system.
-    // index.html paints the same.
-    // In each pair the tinted theme comes first, as shown in Settings; Paper and Night are the defaults.
-    const THEMES_LIGHT = ['haze', 'paper'];
-    const THEMES_DARK = ['night', 'midnight'];
-    // Each theme's page colour, for the phone browser's bar (meta theme-color).
-    const THEME_COLORS = { paper: '#f7f7f5', haze: '#e4eaf1', night: '#181a1b', midnight: '#000000' };
-    function currentTheme() { return document.documentElement.getAttribute('data-theme') || 'night'; }
-    function deviceScheme() {
-      return (window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
-    }
-    function themeChoice() {
-      const mode = store.get('theme_mode'), light = store.get('theme_light'), dark = store.get('theme_dark');
-      return {
-        mode: ['device', 'light', 'dark'].includes(mode) ? mode : 'device',
-        light: THEMES_LIGHT.includes(light) ? light : 'paper',
-        dark: THEMES_DARK.includes(dark) ? dark : 'night',
-      };
-    }
-    function themeFor(choice) {
-      const side = choice.mode === 'device' ? deviceScheme() : choice.mode;
-      return side === 'light' ? choice.light : choice.dark;
-    }
-    function applyTheme(name) {
-      document.documentElement.setAttribute('data-theme', name);
-      updateThemeColorMeta();
-      if (typeof isReadingModeOpen === 'function' && isReadingModeOpen()) rmApplyPrefsToDom(false, false);
-    }
-    function syncTheme() {
-      const name = themeFor(themeChoice());
-      store.set('theme', name);
-      if (name !== currentTheme()) applyTheme(name);
-      if (store.get('accent') === 'device') applyAccent();
-    }
-    // Settings, General: アニメーション off (no_motion, this browser's), or the device asks for less
-    // motion. Fades and slides only: a smooth scroll stays smooth, it shows where the page went.
-    function motionOff() {
-      return document.documentElement.classList.contains('no-motion')
-        || !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
-    }
-    function setNoMotion(off) {
-      if (off) store.set('no_motion', '1'); else store.del('no_motion');
-      document.documentElement.classList.toggle('no-motion', off);
-    }
-    // key: theme_mode (device, light or dark), theme_light or theme_dark.
-    function setThemeChoice(key, value) {
-      store.set(key, value);
-      syncTheme();
-    }
-    // The accent colour, over every theme (app.css, Accent). 'default' is the themes' own blue;
-    // the colour is the dot shown beside each name.
-    const ACCENTS = [['default', '#2b72e7'], ['device', 'AccentColor'], ['cyan', '#217b97'], ['teal', '#0d7f79'],
-      ['green', '#2b8a3e'], ['indigo', '#6863e5'], ['purple', '#6f42c1'], ['pink', '#c2255c'], ['red', '#c92a2a'],
-      ['orange', '#c2540a'], ['gold', '#8b6b1a'], ['gray', '#4f5b69']];
-    const ACCENT_VARS = ['--ac-h', '--ac-k', '--ac-c1', '--ac-c2', '--ac-c3', '--ac-c4', '--ac-c5', '--ac-c6'];
-    // The themes' strong colours by band of lightness: [OKLCH L, hue offset from the blue]
-    // (app.css, Accent), to cap the device's accent where sRGB runs out at its hue.
-    const ACCENT_BANDS = {
-      c1: [[0.435, 1], [0.474, 0], [0.477, 1]],
-      c2: [[0.505, 0], [0.516, 0], [0.533, -10], [0.536, 0], [0.558, 0], [0.569, -2], [0.575, 0], [0.586, -8]],
-      c3: [[0.647, -2]],
-      c4: [[0.723, -2], [0.755, -22], [0.795, -11]],
-      c5: [[0.816, 1], [0.863, -9], [0.876, -34]],
-      c6: [[0.82, 0]],
-    };
-    // The system's accent colour reaches a page only as CSS AccentColor: Firefox and Safari give
-    // it; Chrome and Edge keep it off on every system, Android too, and a Chrome that knows the
-    // word answers its own fixed blue, #0075ff (Chrome 156 on a Mac), which is not the device's.
-    const ACCENT_FIXED = 'rgb(0, 117, 255)';
-    function deviceAccentRgb() {
-      if (!(window.CSS && CSS.supports && CSS.supports('color', 'AccentColor')) || !document.body) return null;
-      const probe = document.createElement('span');
-      probe.style.cssText = 'display:none;color:AccentColor';
-      document.body.appendChild(probe);
-      const color = getComputedStyle(probe).color;
-      probe.remove();
-      const m = (color.match(/[\d.]+/g) || []).map(Number);
-      return color === ACCENT_FIXED || m.length < 3 ? null : m;
-    }
-    function deviceAccentSupported() {
-      return !!deviceAccentRgb();
-    }
-    function rgbToOklch(r, g, b) {
-      const lin = c => { c /= 255; return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
-      const [R, G, B] = [lin(r), lin(g), lin(b)];
-      const l = Math.cbrt(0.4122214708 * R + 0.5363325363 * G + 0.0514459929 * B);
-      const m = Math.cbrt(0.2119034982 * R + 0.6806995451 * G + 0.1073969566 * B);
-      const s = Math.cbrt(0.0883024619 * R + 0.2817188376 * G + 0.6299787005 * B);
-      const a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
-      const bb = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
-      return [0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s, Math.hypot(a, bb), (Math.atan2(bb, a) * 180 / Math.PI + 360) % 360];
-    }
-    function oklchInSrgb(L, C, h) {
-      const a = C * Math.cos(h * Math.PI / 180), b = C * Math.sin(h * Math.PI / 180);
-      const l = Math.pow(L + 0.3963377774 * a + 0.2158037573 * b, 3);
-      const m = Math.pow(L - 0.1055613458 * a - 0.0638541728 * b, 3);
-      const s = Math.pow(L - 0.0894841775 * a - 1.2914855480 * b, 3);
-      return [4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
-        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s].every(x => x >= -1e-4 && x <= 1 + 1e-4);
-    }
-    function oklchMaxChroma(L, h) {
-      let lo = 0, hi = 0.4;
-      for (let i = 0; i < 24; i++) { const mid = (lo + hi) / 2; if (oklchInSrgb(L, mid, h)) lo = mid; else hi = mid; }
-      return lo;
-    }
-    function deviceAccentVars() {
-      const m = deviceAccentRgb();
-      if (!m) return null;
-      const [, C, h] = rgbToOklch(m[0], m[1], m[2]);
-      // A grey accent tints as Gray does.
-      const grey = C < 0.04;
-      const vars = { '--ac-h': h.toFixed(1), '--ac-k': grey ? '0.35' : '1' };
-      for (const [band, pts] of Object.entries(ACCENT_BANDS)) {
-        let cap = Math.min(...pts.map(([l, off]) => oklchMaxChroma(l, h + off))) - 0.002;
-        if (grey) cap = Math.min(cap, 0.033);
-        vars['--ac-' + band] = cap.toFixed(3);
-      }
-      return vars;
-    }
-    function currentAccent() {
-      const v = store.get('accent');
-      if (v === 'device') return deviceAccentSupported() ? v : 'default';
-      return ACCENTS.some(([name]) => name === v) ? v : 'default';
-    }
-    function applyAccent() {
-      const root = document.documentElement;
-      let name = currentAccent();
-      ACCENT_VARS.forEach(v => root.style.removeProperty(v));
-      if (name === 'device') {
-        const vars = deviceAccentVars();
-        if (vars) {
-          Object.entries(vars).forEach(([k, v]) => root.style.setProperty(k, v));
-          store.set('accent_device', JSON.stringify(vars));
-        } else name = 'default';
-      }
-      if (name === 'default') root.removeAttribute('data-accent');
-      else root.setAttribute('data-accent', name);
-      updateThemeColorMeta();
-    }
-    function setAccent(value) {
-      if (value === 'default') store.del('accent');
-      else store.set('accent', value);
-      applyAccent();
-    }
-    // The phone browser's bar takes the page's background, the accent's tint included.
-    function updateThemeColorMeta() {
-      const bar = document.querySelector('meta[name="theme-color"]');
-      if (!bar) return;
-      let color = THEME_COLORS[currentTheme()] || THEME_COLORS.night;
-      if (document.documentElement.hasAttribute('data-accent')) {
-        try {
-          const ctx = document.createElement('canvas').getContext('2d');
-          ctx.fillStyle = '#010203';
-          ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--bg-body').trim();
-          if (ctx.fillStyle !== '#010203') {
-            ctx.fillRect(0, 0, 1, 1);
-            const d = ctx.getImageData(0, 0, 1, 1).data;
-            color = '#' + [d[0], d[1], d[2]].map(x => x.toString(16).padStart(2, '0')).join('');
-          }
-        } catch (e) {}
-      }
-      bar.setAttribute('content', color);
-      updateFavicon();
-    }
-    // The tab's icon is the bar's icon in the accent's colours: aobana.svg when no accent is set,
-    // else the icon on the page with its colours written in, as a data: URL.
-    function updateFavicon() {
-      const link = document.querySelector('link[rel="icon"]');
-      const icon = document.getElementById('brand-icon');
-      if (!link || !icon) return;
-      if (!link.dataset.plain) link.dataset.plain = link.getAttribute('href');
-      if (!document.documentElement.hasAttribute('data-accent')) {
-        if (link.getAttribute('href') !== link.dataset.plain) link.setAttribute('href', link.dataset.plain);
-        return;
-      }
-      try {
-        const ctx = document.createElement('canvas').getContext('2d');
-        const hex = c => {
-          ctx.clearRect(0, 0, 1, 1);
-          ctx.fillStyle = '#000000';
-          ctx.fillStyle = c;
-          ctx.fillRect(0, 0, 1, 1);
-          const d = ctx.getImageData(0, 0, 1, 1).data;
-          return '#' + [d[0], d[1], d[2]].map(x => x.toString(16).padStart(2, '0')).join('');
-        };
-        const svg = icon.cloneNode(true);
-        ['class', 'id', 'aria-hidden'].forEach(a => svg.removeAttribute(a));
-        svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-        const live = icon.querySelectorAll('[class]');
-        svg.querySelectorAll('[class]').forEach((el, i) => {
-          const cs = getComputedStyle(live[i]);
-          if (el.classList.contains('ic-stalk')) el.setAttribute('stroke', hex(cs.stroke));
-          else el.setAttribute('fill', hex(cs.fill));
-          el.removeAttribute('class');
-        });
-        link.setAttribute('href', 'data:image/svg+xml,' + encodeURIComponent(new XMLSerializer().serializeToString(svg)));
-      } catch (e) {}
-    }
-    // Checked again when the page comes back: a switch while it was hidden may not fire 'change'.
-    if (window.matchMedia) {
-      const mq = matchMedia('(prefers-color-scheme: light)');
-      if (mq.addEventListener) mq.addEventListener('change', syncTheme);
-      else if (mq.addListener) mq.addListener(syncTheme);
-    }
-    window.addEventListener('focus', syncTheme);
-    window.addEventListener('pageshow', syncTheme);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) syncTheme(); });
-    if (document.body) applyAccent();
-    else document.addEventListener('DOMContentLoaded', applyAccent);
-    // Chrome on Android can answer AccentColor with another colour for a while after the page
-    // opens, until the first tap. The device's accent is asked again a few times, and at the first
-    // touch or key.
-    // Colours fade again (theme, accent, a chip pressed) once the page is drawn as it opened.
-    function endPreload() { requestAnimationFrame(() => requestAnimationFrame(() => document.documentElement.classList.remove('preload'))); }
-    if (document.readyState === 'complete') endPreload();
-    else { window.addEventListener('load', endPreload); setTimeout(endPreload, 3000); }
-    function recheckDeviceAccent() { if (store.get('accent') === 'device') applyAccent(); }
-    window.addEventListener('load', () => [300, 1000, 3000].forEach(ms => setTimeout(recheckDeviceAccent, ms)));
-    ['pointerdown', 'keydown', 'scroll'].forEach(type =>
-      window.addEventListener(type, recheckDeviceAccent, { once: true, passive: true, capture: true }));
-
     const PARAMS = new URLSearchParams(window.location.search);
     const TAB = PARAMS.get('view') === 'saved' ? 'saved'
               : ['search', 'saved', 'media', 'library', 'settings', 'guide'].includes(PARAMS.get('tab')) ? PARAMS.get('tab') : 'search';
-    const SORTS = ['recommended', 'chrono', 'desc', 'asc', 'random'];
+    // 時系列順 both ways, and 易しい順 / 難しい順 by the known words (shown only with a list)
+    const SORTS = ['recommended', 'desc', 'asc', 'easy', 'hard', 'chrono', 'chrono_desc', 'random'];
+    const DIFFICULTY_SORTS = ['easy', 'hard'];
     const MEDIA_BOOT = (() => {
       try { return JSON.parse(document.getElementById('aobana-media').textContent); }
-      catch (e) { return { on: { subs: true, books: true }, setup: false }; }
+      catch (e) { return { on: { subs: true, books: true }, setup: false, media: { shown: ['subs', 'epub'], coded: ['subs', 'epub'], analysed: ['subs', 'epub'], readable: ['subs', 'epub'], kinds: { subs: 'subs', epub: 'books' } } }; }
     })();
-    const MEDIA_ON = { subs: !!MEDIA_BOOT.on.subs, epub: !!MEDIA_BOOT.on.books, manga: !!MEDIA_BOOT.on.manga, custom: !!MEDIA_BOOT.on.custom, audio: !!MEDIA_BOOT.on.audio };
-    const MEDIAS_ALL = ['all', 'subs', 'epub', 'manga', 'audio', 'custom'];
+    // The media's lists, from the server's one list (aobana/media.py): the order the page shows them
+    // in, the order of their codes in a folder key and a media set, the ones Check's analysis has, the
+    // ones Reading mode opens, and each one's name in Settings (books for epub).
+    const MEDIA_SHOWN = MEDIA_BOOT.media.shown;
+    const MEDIA_CODED = MEDIA_BOOT.media.coded;
+    const MEDIA_ANALYSED = MEDIA_BOOT.media.analysed;
+    const MEDIA_READABLE = MEDIA_BOOT.media.readable;
+    const MEDIA_KIND = MEDIA_BOOT.media.kinds;
+    // A medium read as Custom is read (Custom, and one the registry adds `like` it: its folders, files and pages)
+    // The media the registry adds to the five: Library's cards and lists take them as they come
+    const MEDIA_ADDED = MEDIA_BOOT.media.added || [];
+    const customShaped = m => ((MEDIA_BOOT.media.like || {})[m] || m) === 'custom';
+    const MEDIA_ON = Object.fromEntries(MEDIA_CODED.map(m => [m, !!MEDIA_BOOT.on[MEDIA_KIND[m]]]));
+    const MEDIAS_ALL = ['all', ...MEDIA_SHOWN];
     const MEDIAS_ON = MEDIAS_ALL.slice(1).filter(m => MEDIA_ON[m]);
     const MEDIAS = MEDIAS_ON.length > 1 ? ['all', ...MEDIAS_ON] : MEDIAS_ON.length ? MEDIAS_ON : ['all'];
     // `button`: a media button's label, an audiobook's short (ｵｰﾃﾞｨｵﾌﾞｯｸ, Audio); a menu and a sentence name it in full
@@ -688,7 +690,9 @@
       try { return JSON.parse(document.getElementById('aobana-known-words').textContent); }
       catch (e) { return { available: false, sources: [] }; }
     })();
-    const LEARNS = ['off', 'first', 'only'];
+    // オフ, i+1 を優先, then the exact levels; 'only' is i+1, its old name kept
+    const LEARNS = ['off', 'first', 'lv0', 'only', 'lv2', 'lv3', 'none'];
+    const LEARN_LEVELS = ['lv0', 'only', 'lv2', 'lv3'];
     const LEARN = !KNOWN.available ? 'off' : LEARNS.includes(PARAMS.get('learn')) ? PARAMS.get('learn')
                 : (LEARNS.includes(store.get('learn')) ? store.get('learn') : 'off');
     let currentFolders = TAB === 'search' ? PARAMS.getAll('folder').filter(Boolean) : [];
@@ -728,47 +732,104 @@
     let allResults = [];
     let observer;
     const BATCH_SIZE = 25;
+    // A lone surrogate (a favourites file can hold one) made encodeURIComponent throw, and the page's
+    // script stopped at load: it is keyed as U+FFFD, a surrogate pair as it is
     function lineId(line) {
-      return btoa(unescape(encodeURIComponent(line)));
+      const text = String(line).replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDFFF]/g, m => m.length === 2 ? m : '\uFFFD');
+      return btoa(unescape(encodeURIComponent(text)));
     }
 
     const RUBY_HTML_TAGS = {
       ruby: ['alpha'], rt: [], rp: [], rb: [], mark: ['hl-guess'], b: ['hl-guess'], br: [],
       span: ['hl-tail', 'hl-tail-p'], div: ['spacer'],
     };
-    // A subtitle's （…） with words after it in its line is a speaker tag (Aobana Reibun's rule): wrapped
-    // so Settings can hide it. A line that is only tags, （笑い声）, keeps them; ruby is never a tag
-    const SUB_TAG_RE = /（[^（）]*）/g;
-    function markSubTags(html) {
-      if (typeof html !== 'string' || !html.includes('（')) return html;
-      const doc = new DOMParser().parseFromString(`<!doctype html><body>${html}`, 'text/html');
-      const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
-      const nodes = [];
-      while (walker.nextNode()) nodes.push(walker.currentNode);
-      let changed = false;
-      for (const node of nodes) {
-        if (!node.data.includes('（') || node.parentElement.closest('ruby, rt')) continue;
-        const block = node.parentElement.closest('div, p') || doc.body;
-        const parts = [];
-        let last = 0;
-        for (const m of node.data.matchAll(SUB_TAG_RE)) {
-          const range = doc.createRange();
-          range.setStart(node, m.index + m[0].length);
-          range.setEndAfter(block.lastChild);
-          if (!range.toString().replace(SUB_TAG_RE, '').trim()) continue;
-          parts.push(doc.createTextNode(node.data.slice(last, m.index)));
-          const span = doc.createElement('span');
-          span.className = 'sub-tag';
-          span.textContent = m[0];
-          parts.push(span);
-          last = m.index + m[0].length;
-        }
-        if (!parts.length) continue;
-        parts.push(doc.createTextNode(node.data.slice(last)));
-        node.replaceWith(...parts);
-        changed = true;
+    // A subtitle's speaker and sound tags, （ナミ） or (拍手), by i+1's rule (iplusone._tag_opens; a test
+    // holds the two equal): one pair of brackets, not doubled, no sentence mark in it, on a line with
+    // words outside every bracket. A line that is only （…） keeps it, and so do （（…）） and
+    // （これはうまい！）. Wrapped so Settings can grey or hide them; a reading is not part of the text
+    const SUB_TAG_OPEN = '（(', SUB_TAG_CLOSE = '）)';
+    const SUB_TAG_GROUP = /[（(]([^（()）]*)[）)]/g;
+    const SUB_TAG_MARK = /[。、！？!?…‥「」『』]/;
+    const SUB_TAG_WORD = /[ぁ-ヿ㐀-鿿豈-﫿\u{20000}-\u{3347F}A-Za-zＡ-Ｚａ-ｚ0-9０-９]/u;
+    function subTagSpans(text) {
+      const spans = [];
+      if (typeof text !== 'string' || !/[（(][^（()）]*[）)]/.test(text)) return spans;
+      let depth = 0, outside = '';
+      for (const ch of text) {
+        if (SUB_TAG_OPEN.includes(ch)) depth++;
+        else if (SUB_TAG_CLOSE.includes(ch)) depth = Math.max(0, depth - 1);
+        else if (depth !== 1) outside += ch;
       }
-      return changed ? doc.body.innerHTML : html;
+      if (!SUB_TAG_WORD.test(outside)) return spans;
+      for (const m of text.matchAll(SUB_TAG_GROUP)) {
+        const a = m.index, b = a + m[0].length;
+        if (!m[1].trim() || SUB_TAG_MARK.test(m[1])) continue;
+        if ((a && SUB_TAG_OPEN.includes(text[a - 1])) || (b < text.length && SUB_TAG_CLOSE.includes(text[b]))) continue;
+        spans.push([a, b]);
+      }
+      return spans;
+    }
+    // ⚟ (a voice off screen) and ☎ (one on the phone), on a line with words: grey with the tags under
+    // 表示, and still shown, grey, under 非表示, which hides only the tags: they are no speaker's name
+    // (sub-mark). A small gap follows one, drawn by the page, unless a bracket, a quote or a space
+    // already does; and one comes before it after words, as in した⚟, unless a space, a bracket or 。
+    // already does. Under 非表示 the tags beside it are gone, so the gap is judged past them too:
+    // ⚟（スタッフB）流量 reads ⚟ 流量 (sub-voice-off, sub-voice-before-off)
+    const SUB_VOICE_MARK = /[⚟☎]\uFE0F?/g;
+    const SUB_VOICE_SPACED = /^[\s（(「『《≪｟〈＜“〝⟨⦅♪♬⚟☎]/;
+    const SUB_VOICE_SPACED_BEFORE = /[\s（(「『《≪｟〈＜“〝⟨⦅）」』》≫｠〉＞”〟⟩⦆。、！？♪♬⚟☎\uFE0F]$/;
+    function subVoiceSpans(text, tags) {
+      if (!SUB_TAG_WORD.test(text.replace(SUB_VOICE_MARK, ''))) return [];
+      const spans = [];
+      for (const m of text.matchAll(SUB_VOICE_MARK)) {
+        const a = m.index, b = a + m[0].length;
+        if (tags.some(([x, y]) => a >= x && a < y)) continue;
+        const after = b < text.length && !SUB_VOICE_SPACED.test(text.slice(b)) ? ' sub-voice' : '';
+        const before = a > 0 && !SUB_VOICE_SPACED_BEFORE.test(text.slice(0, a)) ? ' sub-voice-before' : '';
+        let end = b, start = a;
+        for (let t; (t = tags.find(([x]) => x === end));) end = t[1];
+        for (let t; (t = tags.find(([, y]) => y === start));) start = t[0];
+        const afterOff = !after && end > b && end < text.length && !SUB_VOICE_SPACED.test(text.slice(end)) ? ' sub-voice-off' : '';
+        const beforeOff = !before && start < a && start > 0 && !SUB_VOICE_SPACED_BEFORE.test(text.slice(0, start)) ? ' sub-voice-before-off' : '';
+        spans.push([a, b, `sub-tag sub-mark${after}${before}${afterOff}${beforeOff}`]);
+      }
+      return spans;
+    }
+    // One line's tags wrapped in place, across the match's <b> and a name's readings; true when any was
+    function markSubTagLine(doc, root) {
+      const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      const nodes = [];
+      let text = '';
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        if (node.parentElement.closest('rt, rp')) continue;
+        nodes.push([node, text.length]);
+        text += node.data;
+      }
+      const tags = subTagSpans(text);
+      const spans = tags.concat(subVoiceSpans(text, tags)).sort((x, y) => x[0] - y[0]);
+      const at = (pos, end) => nodes.find(([node, from]) => end ? pos > from && pos <= from + node.data.length : pos >= from && pos < from + node.data.length);
+      for (const [a, b, cls] of spans.reverse()) {
+        const first = at(a, false), last = at(b, true);
+        if (!first || !last) continue;
+        const range = doc.createRange();
+        range.setStart(first[0], a - first[1]);
+        range.setEnd(last[0], b - last[1]);
+        const span = doc.createElement('span');
+        span.className = cls || 'sub-tag';
+        span.appendChild(range.extractContents());
+        range.insertNode(span);
+      }
+      return spans.length > 0;
+    }
+    // A search card's line, or a context's lines one by one
+    function markSubTags(html) {
+      if (typeof html !== 'string' || !/[（(⚟☎]/.test(html)) return html;
+      const SPACER = '<div class="spacer"></div>';
+      return html.split(SPACER).map(line => {
+        const doc = new DOMParser().parseFromString(`<!doctype html><body>${line}`, 'text/html');
+        return markSubTagLine(doc, doc.body) ? doc.body.innerHTML : line;
+      }).join(SPACER);
     }
     const RUBY_HTML_DROP = new Set(['script', 'style', 'template', 'noscript', 'iframe', 'object', 'embed',
       'svg', 'math', 'textarea', 'title', 'xmp', 'noembed', 'noframes', 'select', 'head']);
@@ -797,72 +858,6 @@
       };
       return walk(doc.body);
     }
-
-    const FAV_TEXT = new Set(['id', 'legacy_id', 'line', 'file', 'media_type', 'title', 'folder', 'original_q',
-      'readings', 'base_forms', 'clean_text', 'note']);
-    const FAV_INT = new Set(['rowid', 'page', 'char_count', 'note_at', 'exported_at']);
-    const FAV_HTML = new Set(['display_line', 'context']);
-    function cleanFavorite(s) {
-      if (!s || typeof s !== 'object' || typeof s.line !== 'string') return null;
-      const out = {};
-      for (const k of Object.keys(s)) {
-        const v = s[k];
-        if (FAV_TEXT.has(k)) {
-          if (typeof v === 'string') out[k] = v;
-        } else if (FAV_INT.has(k)) {
-          const n = typeof v === 'number' ? v : parseInt(v, 10);
-          if (Number.isSafeInteger(n)) out[k] = n;
-        } else if (k === 'score') {
-          const n = Number(v);
-          if (Number.isFinite(n)) out[k] = n;
-        } else if (FAV_HTML.has(k)) {
-          if (typeof v === 'string') out[k] = sanitizeRubyHtml(v);
-        }
-      }
-      return out;
-    }
-
-    function loadSavedSentences() {
-      let raw, list;
-      try {
-        raw = localStorage.getItem('savedSentences');
-        list = JSON.parse(raw || '[]');
-      } catch (e) {
-        console.error('savedSentences unreadable, left as is:', e);
-        return [];
-      }
-      if (!Array.isArray(list)) return [];
-      const seen = new Set();
-      const out = [];
-      let changed = false;
-      for (const orig of list) {
-        const s = cleanFavorite(orig);
-        if (!s) { changed = true; continue; }
-        if (JSON.stringify(s) !== JSON.stringify(orig)) changed = true;
-        const id = lineId(s.line);
-        if (seen.has(id)) { changed = true; continue; }
-        seen.add(id);
-        if (s.id !== id) {
-          if (s.legacy_id === undefined && typeof orig.id === 'string') s.legacy_id = orig.id;
-          s.id = id;
-          changed = true;
-        }
-        out.push(s);
-      }
-      if (changed) {
-        try {
-          if (localStorage.getItem('savedSentences_backup_v1') === null) {
-            localStorage.setItem('savedSentences_backup_v1', raw);
-          }
-          localStorage.setItem('savedSentences', JSON.stringify(out));
-        } catch (e) {
-          console.error('savedSentences re-key not saved:', e);
-        }
-      }
-      return out;
-    }
-
-    let savedSentences = loadSavedSentences();
 
     const searchSeed = (() => {
       const fresh = Math.floor(Math.random() * 2147483647);
@@ -941,6 +936,35 @@
     window.addEventListener('pagehide', () => {
       if (TAB !== 'search') cancelServerSearch(1);
     });
+    // Safari shows a page it kept whole at its top where the page sets its own place (scrollRestoration manual),
+    // and can put it there once more a frame later: put back where it was left, and held there 0.3 s or until a
+    // scroll, a tap or a key. Another browser leaves it in its place, and nothing moves
+    let keptWholeY = 0;
+    window.addEventListener('pagehide', e => { keptWholeY = e.persisted ? window.scrollY : 0; });
+    window.addEventListener('pageshow', e => {
+      if (!e.persisted || !(keptWholeY > 0) || window.scrollY !== 0 || history.scrollRestoration !== 'manual') return;
+      const until = performance.now() + 300, evs = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
+      let stop = false;
+      const halt = () => { stop = true; };
+      evs.forEach(ev => window.addEventListener(ev, halt, { capture: true, passive: true }));
+      const hold = () => {
+        if (!stop && window.scrollY === 0) window.scrollTo({ top: keptWholeY, behavior: 'instant' });
+        if (!stop && performance.now() < until) requestAnimationFrame(hold);
+        else evs.forEach(ev => window.removeEventListener(ev, halt, true));
+      };
+      hold();
+    });
+
+    // Safari, in a window as narrow as a phone: a frame after the page was put on a line far down it stands at
+    // its top again, and every later scroll ends there too, as long as the bar at the top is sticky. The bar is let
+    // go for two frames while the page is placed. `was` is where it stood; another browser never comes here
+    function placeUnstuck(was, place) {
+      const bar = was > 0 && window.scrollY === 0 && document.querySelector('.topbar');
+      if (!bar || bar.style.position) { place(); return; }
+      bar.style.position = 'static';
+      place();
+      requestAnimationFrame(() => requestAnimationFrame(() => { bar.style.position = ''; }));
+    }
 
     let currentSearchController = null;
     let currentOffset = 0;
@@ -957,7 +981,7 @@
     function setEmptyStateForFolders(folders) {
       const empty = document.getElementById('empty-state');
       if (!empty) return;
-      if (onlyExcludes(PARAMS.get('q') || '')) {
+      if (onlyExcludes(PARAMS.get('q') || '', PARAMS.get('exact') === 'on')) {
         empty.dataset.i18n = 'no_results_only_excluded';
         empty.textContent = t('no_results_only_excluded');
       } else if (folders.length && folders.every(f => outsideMedia.has(f))) {
@@ -966,10 +990,43 @@
       } else if (folders.length) {
         empty.dataset.i18n = 'no_results_chosen';
         empty.textContent = t('no_results_chosen');
+        insideWordsHint(empty);
       } else {
         empty.dataset.i18n = 'no_results';
         empty.textContent = t('no_results');
+        insideWordsHint(empty);
       }
+    }
+    // A search that finds nothing offers its words inside other words, `*word*`, one tap away.
+    // 完全一致 goes off for it: under 完全一致 a star is itself. An exclusion, a reading term and a
+    // quoted phrase stay as they are; a query with a star already gets no offer
+    function insideWordsQuery(q) {
+      const words = [];
+      let current = '', quoted = false;
+      for (const char of normalizeQuery(q, false)) {
+        if ('"“”'.includes(char)) quoted = !quoted;
+        if (char === ' ' && !quoted) { if (current) words.push(current); current = ''; }
+        else current += char;
+      }
+      if (current) words.push(current);
+      if (words.some(w => /[*＊]/u.test(w))) return '';
+      let wrapped = 0;
+      const out = words.map(w => {
+        if ('-－'.includes(w[0]) || /[=＝"“”]/u.test(w)) return w;
+        wrapped++;
+        return `*${w}*`;
+      });
+      return wrapped ? out.join(' ') : '';
+    }
+    function insideWordsHint(empty) {
+      const q = insideWordsQuery(PARAMS.get('q') || '');
+      if (!q) return;
+      const p = new URLSearchParams(location.search);
+      p.set('q', q);
+      p.delete('exact');
+      // The message and the link are drawn here: a language switch's relabel would drop the link
+      empty.dataset.i18n = '';
+      empty.insertAdjacentHTML('beforeend', `<div class="empty-hint">${esc(t('no_results_inside'))}<span class="history-chip"><a href="/?${p.toString()}" draggable="false">${esc(q)}</a></span></div>`);
     }
     // The line playing moves down a still page, and the page moves only when the line leaves the
     // band from a fifth to two thirds of the view, putting it a third of the way down. Centring every
@@ -978,12 +1035,16 @@
     function audioFollowNeeds(line, sc) {
       const box = sc ? sc.getBoundingClientRect() : null;
       const top = box ? box.top : 0;
-      const bar = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--audio-bar-height')) || 0;
+      const bar = parseFloat(pageVar('--audio-bar-height')) || 0;
       const h = box ? box.height : window.innerHeight - (document.documentElement.classList.contains('audio-open') ? bar : 0);
       const r = line.getBoundingClientRect();
       if (r.height <= 0 || h <= 0) return null;
       if (r.top - top >= h * 0.2 && r.bottom - top <= h * 0.66) return null;
       return r.top - (top + h / 3);
+    }
+    // How the page follows the audio: gliding, but at once while a held key runs through the lines
+    function audioScrollHow() {
+      return (typeof pagePlayer !== 'undefined' && pagePlayer?.skimming) || matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
     }
     function audioFollowScroll(line, sc, behavior) {
       const dy = audioFollowNeeds(line, sc);
@@ -994,7 +1055,7 @@
     // The middle of the page the player bar leaves (player-ui.js: a search card playing)
     function audioCentreScroll(el, behavior) {
       const bar = document.documentElement.classList.contains('audio-open')
-        ? parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--audio-bar-height')) || 0 : 0;
+        ? parseFloat(pageVar('--audio-bar-height')) || 0 : 0;
       // Between the top bar (with any row docked in it) and the player's bar; the bar's height, as
       // it stands once stuck to the top: still at the page's start, it floats a gap lower
       const top = document.querySelector('.topbar')?.getBoundingClientRect().height || 0;
@@ -1003,8 +1064,26 @@
       window.scrollBy({ top: (r.top + r.bottom) / 2 - (top + window.innerHeight - bar) / 2, behavior });
     }
 
+    // A waiting line or spinner put in `box`: it takes no room and shows only once the answer has taken 0.4 s, so a
+    // quick one draws its text in one step, as Search's results do
+    function waitHtml(box, html) {
+      // A box already waiting goes on as it is: a second wait would take the shown line away again
+      if (box.firstElementChild?.matches('[data-wait]')) return;
+      box.innerHTML = `<div data-wait hidden>${html}</div>`;
+      const wait = box.firstElementChild;
+      setTimeout(() => { wait.hidden = false; }, 400);
+    }
     function busyLine(pad) {
       return `<div class="status-line" style="padding:${pad};">${esc(t('search_busy'))}</div>`;
+    }
+    // What a search could not use, said where its results go: a reading on a word with a * inside
+    // (`学*生＝がくせい`), a * in the reading (`生＝せい*`), or a word of * alone (`*＝せい`).
+    // Every search box reads its answer through this, so none is left silent
+    function readingStarNote(data) {
+      const sep = LANG === 'ja' ? '・' : ', ';
+      const list = key => (Array.isArray(data?.[key]) ? data[key] : []);
+      return ['reading_star_inside', 'reading_star_reading', 'reading_star_alone'].map(key => [key, list(key)])
+        .filter(([, words]) => words.length).map(([key, words]) => t(key, { word: words.join(sep) })).join(LANG === 'ja' ? '' : ' ');
     }
     async function busyAnswer(res) {
       if (!res || res.status !== 503) return false;
@@ -1054,7 +1133,9 @@
       if (Math.abs(r.right - from.right) > 2 || Math.abs(r.top - from.top) > 2) row.classList.add('asking-tight');
     }
 
-    // Scrolls item fully into view inside strip only, never moving the page.
+    // Scrolls item fully into view inside strip only, never moving the page; with it, as much of the
+    // items beside it as fits, the one on the side it sits nearer first: a tab picked at an edge
+    // shows the one past it
     function scrollStripTo(strip, item) {
       if (!strip || !item || strip.scrollWidth <= strip.clientWidth) return;
       const sr = strip.getBoundingClientRect();
@@ -1062,11 +1143,21 @@
       if (ir.width <= 0 || sr.width <= 0) return;
       const pad = 8;
       const max = Math.max(0, strip.scrollWidth - strip.clientWidth);
-      if (ir.left < sr.left + pad) {
-        strip.scrollLeft = Math.max(0, strip.scrollLeft + (ir.left - sr.left) - pad);
-      } else if (ir.right > sr.right - pad) {
-        strip.scrollLeft = Math.min(max, strip.scrollLeft + (ir.right - sr.right) + pad);
+      const at = r => r.left - sr.left + strip.scrollLeft;
+      let lo = at(ir), hi = lo + ir.width;
+      const nearRight = ir.left + ir.width / 2 > sr.left + sr.width / 2;
+      const sides = nearRight ? [item.nextElementSibling, item.previousElementSibling]
+                              : [item.previousElementSibling, item.nextElementSibling];
+      for (const n of sides) {
+        const nr = n && n.getBoundingClientRect();
+        if (!nr || nr.width <= 0) continue;
+        const nlo = Math.min(lo, at(nr)), nhi = Math.max(hi, at(nr) + nr.width);
+        if (nhi - nlo + 2 * pad <= sr.width) { lo = nlo; hi = nhi; }
       }
+      let left = strip.scrollLeft;
+      if (lo - pad < left) left = lo - pad;
+      else if (hi + pad > left + sr.width) left = hi + pad - sr.width;
+      strip.scrollLeft = Math.max(0, Math.min(max, left));
     }
 
     function bindTabStripKeys(strip, onPick) {
@@ -1117,7 +1208,11 @@
       ['rm-notes', () => shownById('rm-notes-panel'), () => rmToggleNotes(false)],
       ['rm-search', () => shownById('rm-search-panel'), () => rmToggleSearch(false)],
       ['rm-bm', () => shownById('rm-bm-menu'), () => { document.getElementById('rm-bm-menu').hidden = true; rmFocusStage(); }],
+      // The audio's full-screen view (player-ui.js), over the page and Reading mode
+      ['audio-full', () => document.documentElement.classList.contains('audio-fullscreen'), () => typeof audioLeaveFullscreen === 'function' && audioLeaveFullscreen()],
       ['modal', () => !!closableModal(), () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))],
+      // ★'s box (cards.js openFavBox)
+      ['fav-box', () => typeof favBox !== 'undefined' && !!favBox, () => closeFavBox()],
       ['sheet', () => document.documentElement.classList.contains('sheet-open'), () => closeTitleSheet()],
       ['guide-toc', () => !!document.querySelector('.guide-toc-list:not([hidden])'), () => closeGuideToc()],
       ['menu', () => !!document.querySelector('.dd.open, .topbar.open'), closeMenus],
@@ -1153,6 +1248,16 @@
       backFlowTimer = setTimeout(() => { backFlow = ''; }, 1000);
       history[dir]();
     }
+    // Forward onto the entry of a reader left with Back opens it again, at the place it was left (reader_core.js rmCloseFromBack)
+    function backReopenReader(now) {
+      if (!now || backGuard(now) !== 'reader' || backLayerOpen('reader') || typeof openReadingMode !== 'function') return false;
+      const snap = typeof rmReadRestore === 'function' && rmReadRestore(now.aobanaSeq);
+      if (!snap || !snap.media || !snap.folder) return false;
+      backOpen.add('reader');
+      if (typeof rmState !== 'undefined') rmState.guardSeq = now.aobanaSeq;
+      openReadingMode({ ...snap, fromRestore: true });
+      return true;
+    }
     // Registered before every other popstate listener (core.js loads first), so a press that only
     // closes something reaches none of them.
     window.addEventListener('popstate', e => {
@@ -1162,17 +1267,27 @@
         const dir = backFlow;
         backFlow = '';
         clearTimeout(backFlowTimer);
+        if (dir === 'forward' && backReopenReader(now)) { e.stopImmediatePropagation(); return; }
         if (backDead(now)) { e.stopImmediatePropagation(); backStepOver(dir); }
         return;
       }
       const forward = !!(was && now && was.aobanaSeq && now.aobanaSeq && now.aobanaSeq > was.aobanaSeq);
       if (forward) {
+        if (backReopenReader(now)) { e.stopImmediatePropagation(); return; }
         if (backDead(now)) { e.stopImmediatePropagation(); backStepOver('forward'); }
         return;
       }
       const name = backGuard(was);
       if (name) {
         e.stopImmediatePropagation();
+        // A window that opened before the book, as what's new does at a start, stands over it: Back closes
+        // the window, and the book gets its entry again
+        if (name === 'reader' && backLayerOpen('reader') && backLayerOpen('modal')) {
+          backLayer('modal')[2]();
+          backOpen.delete('reader');
+          backSync();
+          return;
+        }
         if (backLayerOpen(name)) { backOpen.delete(name); backLayer(name)[2](); }
         // A dead guard showed what the entry under it shows, so Back goes on from that entry.
         else history.back();
@@ -1188,11 +1303,30 @@
         if (open && !backOpen.has(name)) {
           backOpen.add(name);
           // Its guard may be here already: a reload in Reading mode, or Forward onto it.
-          if (backGuard(history.state) === name) continue;
+          if (backGuard(history.state) === name) {
+            if (name === 'reader' && typeof rmState !== 'undefined') rmState.guardSeq = history.state.aobanaSeq;
+            continue;
+          }
           const seq = backSeq();
           try { historyPush({ ...stateOf(history.state), aobanaSeq: seq, aobanaGuard: seq, aobanaLayer: name }, ''); } catch (e) {}
           backAt = history.state;
+          if (name === 'reader' && typeof rmState !== 'undefined') rmState.guardSeq = seq;
         } else if (!open) backOpen.delete(name);
       }
     }
-    new MutationObserver(backSync).observe(document.documentElement, { attributes: true, subtree: true, attributeFilter: ['class', 'hidden'] });
+    // A class put back as it was opens and closes nothing: each scroll writes several a frame (a tooltip put away
+    // that is not shown, the pinned row's pieces measured), and backSync looks through the whole page
+    const backWatch = new MutationObserver(records => {
+      const seen = { class: new Set(), hidden: new Set() };
+      const changed = r => {
+        if (r.type !== 'attributes') return true;
+        if (seen[r.attributeName].has(r.target)) return false;
+        seen[r.attributeName].add(r.target);
+        return r.target.getAttribute(r.attributeName) !== r.oldValue;
+      };
+      if (records.some(changed)) backSync();
+    });
+    backWatch.observe(document.documentElement, { attributes: true, attributeOldValue: true, subtree: true, attributeFilter: ['class', 'hidden'] });
+    // ★'s box comes and goes as nodes of the body, with no class changing
+    const backWatchBody = () => backWatch.observe(document.body, { childList: true });
+    if (document.body) backWatchBody(); else document.addEventListener('DOMContentLoaded', backWatchBody);

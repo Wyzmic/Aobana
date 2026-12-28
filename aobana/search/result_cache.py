@@ -6,6 +6,8 @@ import sqlite3
 import threading
 from array import array
 from collections import OrderedDict
+from itertools import zip_longest
+from aobana.media import CODED, KIND, SHOWN, shape as _shape
 from aobana import paths
 
 
@@ -38,8 +40,8 @@ RESULT_CACHE_ENABLED = True
 RESULT_CACHE_MAX_ROWS = 4_000_000
 _RESULT_CACHE = OrderedDict()
 _RESULT_CACHE_LOCK = threading.Lock()
-_MEDIA_CODES = {"subs": 0, "epub": 1, "manga": 2, "custom": 3, "audio": 4}
-_MEDIA_NAMES = ("subs", "epub", "manga", "custom", "audio")
+_MEDIA_CODES = {m: i for i, m in enumerate(CODED)}
+_MEDIA_NAMES = CODED
 _FOLDER_KEY_PREFIXES = tuple(f"{m}::" for m in _MEDIA_NAMES)
 
 
@@ -56,12 +58,22 @@ def format_folder_key(m_type, name, colliding):
 
 
 def _result_folder(media_type, file):
-    if media_type == 'custom':
+    if _shape(media_type) == 'custom':
         from pathlib import PurePosixPath
-        parts = file.replace(chr(92), '/').split('/')
-        return parts[0] if len(parts) > 1 else PurePosixPath(file).stem
+        name = file.replace(chr(92), '/')
+        # A Markdown page's folder is named as its source's category: without an export's ids
+        # (Notes 0123…/p 4567….md is Notes), as custom_source.Catalog names it
+        if name.lower().endswith('.md'):
+            from aobana.custom_source import clean_path
+            name = clean_path(name) or name
+        parts = name.split('/')
+        return parts[0] if len(parts) > 1 else PurePosixPath(name).stem
     if media_type == "epub":
         return file.rsplit('\\', 1)[0] if '\\' in file else file.partition("/")[0]
+    # A manga's and an audiobook's key is always title\volume, and a title may hold a /; a path
+    # with no \ is one written with / (the Mac, Linux, or name_key's), cut at its first folder
+    if media_type in ("manga", "audio"):
+        return file.partition("\\")[0] if "\\" in file else file.partition("/")[0]
     return file.partition("\\")[0].partition("/")[0]
 
 
@@ -89,7 +101,7 @@ def _rules_version():
         except OSError:
             state = None
         files.append((path, state))
-    return ('order-2-8', VERSION, _table_hash(tuple(files)))
+    return ('order-2-13', VERSION, _table_hash(tuple(files)))
 
 
 def _result_cache_key(q, sort, seed, media, exact, folder, file, targets, ruby_only=False, learn=''):
@@ -97,11 +109,29 @@ def _result_cache_key(q, sort, seed, media, exact, folder, file, targets, ruby_o
         return None
     key = (_rules_version(), q, sort, seed if sort == "random" else None, media, bool(exact), folder or None,
            file or None, db_fingerprint(*[conn for _, conn, _ in targets])) + (('ruby-only',) if ruby_only else ())
+    # 検索の表記ゆれ: the switches turned off, which drop rows
+    from aobana.search import kanji_forms
+    forms_off = tuple(name for name, on in kanji_forms.switches().items() if not on)
+    if forms_off:
+        key += ('forms-off', forms_off)
+    # The media left out of the turns, which change every order with ties
+    if sort in TURN_SORTS and turn_rule() != PLAIN_TURNS:
+        key += ('turns',) + turn_rule()
     # i+1: its mode and the known words' fingerprint, which names the rules too; 'groups-typed'
     # names おすすめ's i+1 first by unknown words, a known target's i+1 and the reading typed, so an
-    # order saved under an older rule is never served
+    # order saved under an older rule is never served; the coverage form, raised whenever what a
+    # sentence counts changes, so a saved i+1 search goes with it
     if learn:
-        key += ('learn', learn, 'groups-typed')
+        from aobana.search.coverage import COVERAGE_FORM
+        key += ('learn', learn, 'groups-typed-sounds', COVERAGE_FORM)
+        # and the sounds list itself (iplusone.sounds_key): a sound added later needs no bump
+        from aobana.search import iplusone
+        key += ('sounds', iplusone.sounds_key())
+    # 易しい順 and 難しい順 order by the known words with i+1 off too: their fingerprint
+    elif sort in ("easy", "hard"):
+        from aobana.search import iplusone
+        vocab = iplusone.current()
+        key += ('known', vocab.fingerprint if vocab is not None else None)
     # The audiobooks' sentences the speech model wrote, left out while Settings says so
     if any(kind == 'audio' for _, _, kind in targets):
         from aobana.search.audiobook import own_words_out
@@ -117,6 +147,11 @@ def _result_cache_key(q, sort, seed, media, exact, folder, file, targets, ruby_o
                     from aobana.search.audiobook import heard_now
                     key += (tuple(heard_now(conn)[0]),)
     return key
+
+
+def list_name(key):
+    import hashlib
+    return hashlib.sha1(repr(key[9:]).encode('utf-8', 'replace')).hexdigest()[:16] if key else None
 
 
 def _result_cache_get(key):
@@ -155,11 +190,100 @@ def remove_disk_cache():
 _LEAN_LINE, _LEAN_ROWID, _LEAN_MEDIA, _LEAN_FOLDER, _LEAN_SCORE, _LEAN_CHARS = range(6)
 
 
-def _result_entry(valid_results):
+# A medium's turn among lines of one score: the page's own order of the media
+_TURN = {m: i for i, m in enumerate(SHOWN)}
+
+
+# The orders whose tied lines take turns: おすすめ, 短い順 and 長い順, 易しい順 and 難しい順
+TURN_SORTS = ("recommended", "asc", "desc", "easy", "hard")
+
+
+def turn_keys(sort, scores, chars, parted=False):
+    if sort not in ("asc", "desc"):
+        return scores
+    if not parted:
+        return chars
+    return [(0 if s > 0.5 else 1 if s >= -0.5 else 2, c) for s, c in zip(scores, chars)]
+
+
+def turn_rule():
+    got = paths.search_turns()
+    if got["mode"] == "off":
+        return ("apart", ())
+    if got["mode"] != "custom":
+        return ("standard", SHOWN)
+    # Counted among the media the library has on; a medium it has off has no lines
+    held = [m for m in SHOWN if paths.media_enabled(KIND[m])]
+    if all(got[m] for m in held):
+        return ("standard", SHOWN)
+    return ("last", tuple(m for m in SHOWN if got[m]))
+
+
+# 標準: the order a saved search has without a word about the turns
+PLAIN_TURNS = ("standard", SHOWN)
+
+
+def take_turns(scores, media, works, rule=None):
+    rule = turn_rule() if rule is None else rule
+    mode, named = rule
+    standard = mode == "standard"
+    named = {_TURN[m] for m in named}
+    n = len(scores)
+    out = list(range(n))
+    i = 0
+    while i < n:
+        s = scores[i]
+        j = i + 1
+        while j < n and scores[j] == s:
+            j += 1
+        if j - i > 1:
+            seen = {}
+            keys = []
+            for p in range(i, j):
+                m = _TURN[media[p]]
+                of = seen.get(m)
+                if of is None:
+                    of = seen[m] = {}
+                w = of.get(works[p])
+                if w is None:
+                    w = of[works[p]] = [len(of), 0]
+                keys.append((m, w[1], w[0], p))
+                w[1] += 1
+            keys.sort()
+            if standard or len(seen) == 1:
+                turn, last, k = [], -1, 0
+                for m, _, _, p in keys:
+                    k = k + 1 if m == last else 0
+                    last = m
+                    turn.append((k, m, p))
+                turn.sort()
+                out[i:j] = [x[2] for x in turn]
+            elif named.isdisjoint(seen):
+                out[i:j] = [x[3] for x in keys]
+            else:
+                lanes = {}
+                for m, _, _, p in keys:
+                    lanes.setdefault(m, []).append(p)
+                out[i:j] = _named_first(lanes, named, mode == "last")
+        i = j
+    return out
+
+
+def _named_first(lanes, named, turns):
+    own = [lanes[m] for m in lanes if m in named]
+    if turns:
+        own = [[p for row in zip_longest(*own) for p in row if p is not None]]
+    return [p for lane in own + [lanes[m] for m in lanes if m not in named] for p in lane]
+
+
+def _result_entry(valid_results, first=None):
     from collections import Counter
     from operator import itemgetter
     keys = list(map(itemgetter(_LEAN_MEDIA, _LEAN_FOLDER), valid_results))
     folder_counts = dict(Counter(keys))
+    if first is not None:
+        # The titles in the order of their first row before the lines took turns (take_turns)
+        folder_counts = {k: folder_counts[k] for k in first}
     names = {k: i for i, k in enumerate(folder_counts)}
     return {
         "media": array("b", map(_MEDIA_CODES.__getitem__, map(itemgetter(_LEAN_MEDIA), valid_results))),

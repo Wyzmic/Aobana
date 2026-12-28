@@ -33,23 +33,46 @@ def is_aobana():
 
 
 def port_taken_message():
+    # At a first start there is no config.json yet: the whole file is given, braces and all
+    try:
+        with open(paths.CONFIG_PATH, encoding="utf-8-sig") as fh:
+            written = json.load(fh)
+    except (OSError, ValueError):
+        written = None
+    if written and "port" in written:
+        do_ja = (f"{paths.CONFIG_PATH}\nの  \"port\"  の番号を、1024〜65535 の空いている番号（5050 など）に"
+                 f"変えて")
+        do_en = (f"change the number after  \"port\"  in\n{paths.CONFIG_PATH}\nto any free number from 1024 to "
+                 f"65535, such as 5050, ")
+    elif written:
+        do_ja = (f"{paths.CONFIG_PATH}\nの最初の {{ のすぐ後に  \"port\": 5050,  （1024〜65535 の空いている番号）を"
+                 f"追加して")
+        do_en = (f"write  \"port\": 5050,  (any free number from 1024 to 65535) right after the first {{ in\n"
+                 f"{paths.CONFIG_PATH}\n")
+    else:
+        do_ja = (f"{paths.CONFIG_PATH}\nというファイルを作り、次の 1 行（番号は 1024〜65535 の空いているもの）を"
+                 f"書いて保存し\n\n{{\"port\": 5050}}\n\nそのあと")
+        do_en = (f"make the file\n{paths.CONFIG_PATH}\nwith this one line in it (any free number from 1024 to "
+                 f"65535):\n\n{{\"port\": 5050}}\n\n")
     msg_ja = (f"ポート {PORT} は別のプログラムが使用しているため、Aobana を起動できません。\n\n"
-              f"{paths.CONFIG_PATH}\nに  \"port\": 5050  （1024〜65535 の空いている番号）を"
-              f"追加して、もう一度起動してください。起動後は設定タブでも変更できます。")
+              f"{do_ja}、もう一度起動してください。起動後は設定タブでも変更できます。")
     msg_en = (f"Another program is already using port {PORT}, so Aobana cannot start.\n\n"
-              f"Give Aobana another port: add  \"port\": 5050  (any free number from 1024 to "
-              f"65535) to\n{paths.CONFIG_PATH}\nand start it again. Once it runs, the port can "
+              f"Give Aobana another port: {do_en}and start it again. Once it runs, the port can "
               f"also be changed in the Settings tab.")
     text = msg_ja + "\n\n" + msg_en
     print(text)
     if sys.platform == "win32":
         try:
             import ctypes
-            ctypes.windll.user32.MessageBoxW(None, text, "露草 / Aobana", 0x30)
+            ctypes.windll.user32.MessageBoxW(None, text, "Aobana", 0x30)
         except Exception:
             pass
 
 
+# What Python exits with after an unhandled Ctrl+C: Windows' own code (0xC000013A, signed), else 128 + SIGINT
+CTRL_C_CODE = -1073741510 if sys.platform == "win32" else 130
+# Another program has the port: a box has said so, and Aobana.exe keeps no window open for it
+PORT_TAKEN_CODE = 4
 KEPT_TAB_WAIT = 1.5
 UPDATE_TAB_WAIT = 8.0
 
@@ -138,8 +161,62 @@ def windows_start_options():
     return {"startupinfo": info}
 
 
-def terminal_window(minimize):
-    if sys.platform == "win32" or os.environ.get("AOBANA_APP_WINDOW") != "1":
+def console_programs():
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.windll.kernel32
+        window = k.GetConsoleWindow()
+        if not window or not ctypes.windll.user32.IsWindowVisible(window):
+            return None
+        pids = (wintypes.DWORD * 64)()
+        n = k.GetConsoleProcessList(pids, 64)
+        if not 0 < n <= 64:
+            return None
+
+        def program(pid):
+            handle = k.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return None
+            try:
+                name = ctypes.create_unicode_buffer(1024)
+                size = wintypes.DWORD(1024)
+                if not k.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(size)):
+                    return None
+                return os.path.basename(name.value).lower()
+            finally:
+                k.CloseHandle(handle)
+        names = [program(pid) for pid in pids[:n]]
+        return None if None in names else names
+    except Exception:
+        return None
+
+
+def own_console():
+    names = console_programs()
+    ours = ("cmd.exe", "python.exe", "pythonw.exe", "py.exe")
+    return bool(names) and all(name in ours or name.startswith("aobana") for name in names)
+
+
+def app_window():
+    if os.environ.get("AOBANA_APP_WINDOW") != "1":
+        return False
+    return sys.platform != "win32" or own_console()
+
+
+def terminal_window(minimize, opened_for_us=None):
+    if not (app_window() if opened_for_us is None else opened_for_us):
+        return
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            window = ctypes.windll.kernel32.GetConsoleWindow()
+            if window:
+                # SW_SHOWMINNOACTIVE; SW_RESTORE shows a minimized window again, a maximized one stays so
+                if minimize or ctypes.windll.user32.IsIconic(window):
+                    ctypes.windll.user32.ShowWindow(window, 7 if minimize else 9)
+        except Exception:
+            pass
         return
     try:
         if not sys.stdout.isatty():
@@ -159,43 +236,64 @@ def terminal_window(minimize):
                 pass
 
 
+def window_address():
+    if os.environ.get("AOBANA_LOG_WINDOW") != "1":
+        return
+    try:
+        sys.stdout.write(f"\033]aobana;{URL}\007")
+        sys.stdout.flush()
+    except Exception:
+        pass
+
+
 def main():
     if "--open-only" in sys.argv[1:]:
         if server_up() and is_aobana():
             webbrowser.open(URL)
             return 0
-        return 3
+        return PORT if "--say-port" in sys.argv[1:] and PORT > 1023 else 3
+    window_address()
     if server_up():
         if not is_aobana():
             port_taken_message()
-            return 1
+            return PORT_TAKEN_CODE
         webbrowser.open(URL)
         return 0
     if sys.platform == "win32":
         try:
             import ctypes
-            ctypes.windll.kernel32.SetConsoleTitleW("露草 / Aobana")
+            ctypes.windll.kernel32.SetConsoleTitleW("Aobana")
         except Exception:
             pass
-    from aobana.server import updater
+    from aobana.server.update import updater
     after_update = updater.after_update() is not None
     kept_tab = take_kept_tab()
     start = take_start_place()
     os.chdir(HERE)
     minimized = console_minimized()
+    opened_for_us = minimized and app_window()
     if minimized:
-        terminal_window(True)
-    with subprocess.Popen([console_python(), "-m", "aobana.server.app"], **windows_start_options()) as proc:
-        threading.Thread(target=wait_and_open,
-                         kwargs={"proc": proc, "after_update": after_update, "kept_tab": kept_tab, "start": start},
-                         daemon=True).start()
-        try:
-            code = proc.wait()
-        except BaseException:
-            proc.kill()
-            raise
-    if minimized and code not in (0, 75):
+        terminal_window(True, opened_for_us)
+    elif sys.platform == "win32":
+        # Aobana.exe opens it minimized; Settings says shown
         terminal_window(False)
+    code = 1
+    try:
+        with subprocess.Popen([console_python(), "-m", "aobana.server.app"], **windows_start_options()) as proc:
+            threading.Thread(target=wait_and_open,
+                             kwargs={"proc": proc, "after_update": after_update, "kept_tab": kept_tab, "start": start},
+                             daemon=True).start()
+            try:
+                code = proc.wait()
+            except BaseException:
+                proc.kill()
+                raise
+    except KeyboardInterrupt:
+        # Ctrl+C is the way out the window names: no traceback, the exit code Python gives one
+        code = CTRL_C_CODE
+    finally:
+        if minimized and code not in (0, 75, CTRL_C_CODE):
+            terminal_window(False, opened_for_us)
     return code
 
 

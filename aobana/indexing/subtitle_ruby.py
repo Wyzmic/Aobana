@@ -71,13 +71,17 @@ class _RubyBody(HTMLParser):
             self.base, self.reading, self.fallback = [], [], []
 
     def handle_starttag(self, tag, attrs):
+        # HTML ends an open <rt> or <rp> at the next <rb>, <rt> or <rp> (WHATWG's end-tag omission)
         if tag == 'rt':
             if self.in_rt:
                 self.invalid = True
             self.flush()
-            self.in_rt = True
+            self.in_rt, self.in_rp = True, False
         elif tag == 'rp':
-            self.in_rp = True
+            self.in_rt, self.in_rp = False, True
+        elif tag == 'rb':
+            self.in_rt = self.in_rp = False
+            self.flush()
         elif tag == 'ruby':
             self.invalid = True
         elif tag not in ('rb', 'i', 'b', 'u', 's', 'font'):
@@ -103,7 +107,7 @@ class _RubyBody(HTMLParser):
 
     def result(self, notes):
         self.flush()
-        if self.invalid or any(not base for base, _ in self.parts):
+        if self.invalid or any(not base.strip() for base, _ in self.parts):
             return None
         if not self.parts:
             return None
@@ -245,6 +249,9 @@ def normalize_subtitle_ruby(text, lookup=None, aliases=None, notes=None, prefixe
             reading = choices[0]
             consumed = 0
             while consumed < len(tail) and len(_key(tail[:consumed])) < len(reading):
+                consumed += 1
+            # A half-width ﾞ or ﾟ belongs to the kana before it (ｼﾞ is one kana)
+            while consumed < len(tail) and tail[consumed] in 'ﾞﾟ':
                 consumed += 1
             result.append(_bounded(base, tail[:consumed], notes))
             end = match.end() + consumed

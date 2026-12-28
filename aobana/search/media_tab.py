@@ -5,8 +5,12 @@ import sqlite3
 import threading
 from aobana import paths
 from aobana.utils import media_connections, MEDIA_TABLES
+from aobana import media as _registry
+
+# The Custom-shaped media (aobana/media.py): Custom, and each added medium `like` it, in the order shown
+_CUSTOM_MEDIA = tuple(m for m in _registry.SHOWN if _registry.shape(m) == 'custom')
 from aobana.search.result_cache import (
-    db_fingerprint,
+    _file_fingerprint, db_fingerprint,
 )
 
 
@@ -38,6 +42,27 @@ def get_media_library(dbs, db_epub=None, db_manga=None):
         return _compute_media_library(dbs, key=key)
 
 
+# The list last answered, for the databases' files and the media switched on as they were then
+_ANSWERED = (None, None)
+
+
+def files_state():
+    on = paths.media_state()
+    return tuple(_file_fingerprint(paths.media_db(m)) if on.get(_registry.KIND[m]) else None for m in _registry.CODED)
+
+
+def answered_library(state):
+    kept, items = _ANSWERED
+    return items if kept == state else None
+
+
+def keep_answered(state, dbs, items):
+    global _ANSWERED
+    if state == files_state() and all(entry is None or entry[1] is None or dbs.get(m) is not None
+                                      for m, entry in zip(_registry.CODED, state)) and not unreadable_media(dbs):
+        _ANSWERED = (state, items)
+
+
 MEDIA_SECONDS_PER_GB = 0.1
 _MEDIA_COMPUTE = {"started": None, "expected": None}
 
@@ -59,8 +84,9 @@ def _media_cache_read():
 
 
 def _media_library_cached(key):
-    if key in _MEDIA_LIBRARY:
-        return _MEDIA_LIBRARY[key]
+    got = _MEDIA_LIBRARY.get(key)
+    if got is not None:
+        return got
     data = _media_cache_read()
     if data and data.get("key") == repr(key) and data.get("form") == MEDIA_CACHE_FORM and isinstance(data.get("items"), list):
         _MEDIA_LIBRARY.clear()
@@ -85,8 +111,11 @@ def media_library_status(dbs, db_epub=None, db_manga=None):
     if _media_library_cached(key) is not None:
         return {"ready": True}
     if db_subs is not None:
-        from aobana.indexing.source_ranges import ready
-        if not ready(db_subs):
+        try:
+            prepared = _ranges_ready(db_subs)
+        except sqlite3.DatabaseError:
+            prepared = True
+        if not prepared:
             from aobana.utils import outdated_sources
             need = {'requires_index': True} if outdated_sources(db_subs, 'subs') else {'requires_tables': ['source_ranges']}
             return dict({'ready': False, 'elapsed': 0, 'remaining': None}, **need)
@@ -120,21 +149,35 @@ def _media_expected_seconds(dbs, db_epub=None, db_manga=None):
     return rate * _db_bytes(dbs) / 1024 ** 3
 
 
-def warm_media_library():
+def warm_media_library_at_start():
+    from aobana.search import foreground
+    warm_media_library(foreground.patient())
+
+
+def warm_media_library(give_way=lambda: None):
+    # The readings the page draws over names, asked at each page's start; then the names inside the works too,
+    # from media_inner.json.gz or built: a filter meanwhile shows the works
+    for step in (get_media_library, name_reading_pieces, inner_names):
+        give_way()
+        if paths.db_dir_missing():
+            return
+        if not _warm_step(step):
+            return
+
+
+def _warm_step(step):
     conns = {}
     try:
         on = paths.media_state()
-        for media, (path, kind) in {"subs": (paths.subs_db(), "subs"), "epub": (paths.epub_db(), "books"), "manga": (paths.manga_db(), "manga"), "custom": (paths.custom_db(), "custom"), "audio": (paths.audio_db(), "audio")}.items():
-            conns[media] = paths.open_index(path, MEDIA_TABLES[media], check_same_thread=False) if on[kind] else None
+        for media, (path, kind) in {"subs": (paths.subs_db(), "subs"), "epub": (paths.epub_db(), "books"), "manga": (paths.manga_db(), "manga"), "custom": (paths.custom_db(), "custom"), "audio": (paths.audio_db(), "audio"),
+                                    **{x["name"]: (paths.media_db(x["name"]), x["kind"]) for x in _registry.EXTRA}}.items():
+            conns[media] = paths.open_index(path, MEDIA_TABLES[media], check_same_thread=False) if on.get(kind) else None
         with _BACKGROUND_READERS_LOCK:
             _BACKGROUND_READERS.update(c for c in conns.values() if c is not None)
-        get_media_library(conns)
-        # The readings the page draws over names, asked at each page's start
-        name_reading_pieces(conns)
-        # The names inside the works too, from media_inner.json.gz or built; a filter meanwhile shows the works
-        inner_names(conns)
+        step(conns)
+        return True
     except Exception:
-        pass
+        return False
     finally:
         with _BACKGROUND_READERS_LOCK:
             _BACKGROUND_READERS.difference_update(conns.values())
@@ -155,7 +198,9 @@ def _compute_media_library(dbs, db_epub=None, key=None, db_manga=None):
             if not c.in_transaction:
                 c.execute('BEGIN')
                 opened.append(c)
-        out = _count_media_library(dbs)
+        out = _each_readable(dbs, _count_media_library, key)
+        if key in _UNREADABLE:
+            out.sort(key=lambda it: _library_sort_key(it["folder"]))
     finally:
         for c in opened:
             c.rollback()
@@ -165,7 +210,10 @@ def _compute_media_library(dbs, db_epub=None, key=None, db_manga=None):
         return out
     _MEDIA_LIBRARY.clear()
     _MEDIA_LIBRARY[key] = out
+    if key in _UNREADABLE:
+        return out
     size = _db_bytes(dbs)
+    tmp = None
     try:
         import json
         path = _media_cache_path()
@@ -176,8 +224,61 @@ def _compute_media_library(dbs, db_epub=None, key=None, db_manga=None):
                       f, ensure_ascii=False)
         os.replace(tmp, path)
     except OSError:
-        pass
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
     return out
+
+
+# SQLite's codes for a file it cannot read: SQLITE_IOERR, SQLITE_CORRUPT, SQLITE_NOTADB
+_DAMAGE_CODES = (10, 11, 26)
+# The media left out of the lists because their database is damaged, for the databases of `key`
+_UNREADABLE = {}
+
+
+def _damaged(error):
+    return (getattr(error, 'sqlite_errorcode', None) or 0) & 0xff in _DAMAGE_CODES
+
+
+def _ranges_ready(db_subs):
+    from aobana.indexing.source_ranges import ready
+    if ready(db_subs):
+        return True
+    try:
+        db_subs.execute("SELECT v FROM meta WHERE k='source_ranges_version'").fetchone()
+    except sqlite3.DatabaseError as error:
+        if _damaged(error):
+            raise
+    return False
+
+
+def _each_readable(dbs, work, key):
+    try:
+        return work(dbs)
+    except sqlite3.DatabaseError as error:
+        if not _damaged(error):
+            raise
+    out, bad = [], set()
+    for media, db in dbs.items():
+        if db is None:
+            continue
+        try:
+            out.extend(work({**dict.fromkeys(dbs), media: db}))
+        except sqlite3.DatabaseError as error:
+            if not _damaged(error):
+                raise
+            bad.add(media)
+    _UNREADABLE[key] = _UNREADABLE.get(key, set()) | bad
+    for old in [k for k in _UNREADABLE if k != key]:
+        _UNREADABLE.pop(old, None)
+    return out
+
+
+def unreadable_media(dbs):
+    bad = _UNREADABLE.get(db_fingerprint(*dbs.values()), ())
+    return [media for media in dbs if media in bad]
 
 
 def _count_media_library(dbs, db_epub=None, db_manga=None):
@@ -188,8 +289,8 @@ def _count_media_library(dbs, db_epub=None, db_manga=None):
     items = {}
     if db_subs is not None:
         try:
-            from aobana.indexing.source_ranges import ready, counts
-            if ready(db_subs):
+            from aobana.indexing.source_ranges import counts
+            if _ranges_ready(db_subs):
                 rows = counts(db_subs)
                 lines = None
             else:
@@ -239,17 +340,20 @@ def _count_media_library(dbs, db_epub=None, db_manga=None):
         for title, volumes, lines in dbs['audio'].execute("SELECT title, COUNT(*), SUM(lines) FROM sources GROUP BY title"):
             items[('audio', title)] = {'media': 'audio', 'folder': title, 'author': authors.get(title, (0, 0, ''))[2],
                                        'episodes': volumes, 'lines': lines or 0}
-    if dbs.get('custom') is not None:
+    for m in _CUSTOM_MEDIA:
+        if dbs.get(m) is None:
+            continue
         from aobana.search.custom import all_sources, lone_file
         sources = None
-        for category, files, lines in dbs['custom'].execute('SELECT path, files, lines FROM custom_folders WHERE parent = ? AND path != ?', ('', '')):
-            items[('custom', category)] = {'media': 'custom', 'folder': category, 'author': '', 'episodes': files, 'lines': lines}
+        table = _registry.TABLE[m]
+        for category, files, lines in dbs[m].execute(f'SELECT path, files, lines FROM {table}_folders WHERE parent = ? AND path != ?', ('', '')):
+            items[(m, category)] = {'media': m, 'folder': category, 'author': '', 'episodes': files, 'lines': lines}
             if files == 1:
                 # A category of one file under its own name opens that file
-                sources = sources if sources is not None else all_sources(dbs['custom'])[1]
+                sources = sources if sources is not None else all_sources(dbs[m])[1]
                 alone = lone_file(sources, category)
                 if alone is not None:
-                    items[('custom', category)]['file'] = alone['file']
+                    items[(m, category)]['file'] = alone['file']
     return sorted(items.values(), key=lambda it: _library_sort_key(it["folder"]))
 
 
@@ -292,7 +396,7 @@ def _inner_cache_write(key, out, seconds):
     tmp = path + ".tmp"
     rows = [[it[k] for k in _INNER_FIELDS] + [{k: v for k, v in it.items() if k not in _INNER_FIELDS}] for it in out]
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        paths.make_dirs(os.path.dirname(path))
         with gzip.open(tmp, "wt", encoding="utf-8") as f:
             json.dump({"key": repr(key), "form": INNER_CACHE_FORM, "seconds": round(seconds, 2), "rows": rows},
                       f, ensure_ascii=False, separators=(",", ":"))
@@ -307,17 +411,19 @@ def _inner_cache_write(key, out, seconds):
 def inner_names(dbs):
     import time
     key = db_fingerprint(*dbs.values())
-    if key in _INNER:
-        return _INNER[key]
+    got = _INNER.get(key)
+    if got is not None:
+        return got
     with _INNER_LOCK:
-        if key in _INNER:
-            return _INNER[key]
+        got = _INNER.get(key)
+        if got is not None:
+            return got
         _INNER_PROGRESS.update(started=time.monotonic(), done=0, total=0)
         try:
             out = _inner_cache_read(key)
             built = out is None
             if built:
-                out = _build_inner_names(dbs)
+                out = _each_readable(dbs, _build_inner_names, key)
         finally:
             seconds = time.monotonic() - _INNER_PROGRESS["started"]
             _INNER_PROGRESS["started"] = None
@@ -325,7 +431,7 @@ def inner_names(dbs):
             return out
         _INNER.clear()
         _INNER[key] = out
-        if built:
+        if built and key not in _UNREADABLE:
             _inner_cache_write(key, out, seconds)
         return out
 
@@ -333,8 +439,9 @@ def inner_names(dbs):
 def inner_names_now(dbs):
     import time
     key = db_fingerprint(*dbs.values())
-    if key in _INNER:
-        return _INNER[key], None
+    got = _INNER.get(key)
+    if got is not None:
+        return got, None
     _schedule_warm(key)
     started, done, total = (_INNER_PROGRESS[k] for k in ("started", "done", "total"))
     remaining = None
@@ -349,13 +456,13 @@ def _build_inner_names(dbs):
     from aobana.search import titles
     out = []
     progress = _INNER_PROGRESS
-    subs, epub, manga, audio, custom = dbs.get("subs"), dbs.get("epub"), dbs.get("manga"), dbs.get("audio"), dbs.get("custom")
+    subs, epub, manga, audio = dbs.get("subs"), dbs.get("epub"), dbs.get("manga"), dbs.get("audio")
     progress["total"] = (
         (subs.execute("SELECT COUNT(*) FROM sources").fetchone()[0] * INNER_SUBS_WEIGHT if subs is not None else 0)
         + (epub.execute("SELECT COUNT(*) FROM chapters").fetchone()[0] if epub is not None and has_chapters(epub) else 0)
         + (manga.execute("SELECT COUNT(*) FROM sources").fetchone()[0] if manga is not None else 0)
         + (audio.execute("SELECT COUNT(*) FROM sources").fetchone()[0] if audio is not None else 0)
-        + (custom.execute("SELECT COUNT(*) FROM sources").fetchone()[0] if custom is not None else 0))
+        + sum(dbs[m].execute("SELECT COUNT(*) FROM sources").fetchone()[0] for m in _CUSTOM_MEDIA if dbs.get(m) is not None))
 
     from aobana.search.furigana import name_filter_texts
 
@@ -401,19 +508,22 @@ def _build_inner_names(dbs):
         for title, volume in dbs["audio"].execute("SELECT title, volume FROM sources ORDER BY relpath"):
             file = f"{title}\\{volume}"
             add("file", "audio", title, titles.format_audiobook_title(file), [], file=file)
-    if custom is not None:
+    for m in _CUSTOM_MEDIA:
+        custom = dbs.get(m)
+        if custom is None:
+            continue
         from aobana.search.custom import all_sources, lone_file_map
         metadata, sources = all_sources(custom)
         sources = [s for s in sources if not metadata.get(s["relpath"], {}).get("folder_page")]
         lone_map = lone_file_map(sources)
         shown = set()
         for path, name, files in custom.execute(
-                "SELECT path, name, files FROM custom_folders WHERE parent != ? AND files > 0 ORDER BY order_key, path", ("",)):
+                f"SELECT path, name, files FROM {_registry.TABLE[m]}_folders WHERE parent != ? AND files > 0 ORDER BY order_key, path", ("",)):
             if path in lone_map:
                 # Its one file under its own name stands for it, as on the folder's page
                 continue
             parts = path.split("/")
-            add("folder", "custom", parts[0], name, parts[1:-1], path=path)
+            add("folder", m, parts[0], name, parts[1:-1], path=path)
         for category in {s["category"] for s in sources}:
             alone = lone_map.get(category)
             if alone is not None:
@@ -423,7 +533,7 @@ def _build_inner_names(dbs):
             if s["relpath"] in shown:
                 continue
             parts = s["path"].split("/")
-            add("file", "custom", s["category"], titles.format_custom_title(parts[-1]), parts[1:-1],
+            add("file", m, s["category"], titles.format_custom_title(parts[-1]), parts[1:-1],
                 path="/".join(parts[:-1]) or s["category"], file=s["file"])
     return out
 
@@ -484,6 +594,7 @@ def media_page(items, media="all", needle="", offset=0, limit=0, folder=None, so
             "books": sum(1 for it in items if it["media"] == "epub"),
             "manga": sum(1 for it in items if it["media"] == "manga"),
             "custom": sum(1 for it in items if it["media"] == "custom"),
+            **{x["name"]: sum(1 for it in items if it["media"] == x["name"]) for x in _registry.EXTRA},
             "audio": sum(1 for it in items if it["media"] == "audio")}
 
 
@@ -500,7 +611,7 @@ def _shown_names(dbs):
     def add(*names):
         out.update(n for n in names if n and _KANA_BRACKET_RE.search(n))
 
-    subs, epub, manga, audio, custom = (dbs.get(k) for k in ("subs", "epub", "manga", "audio", "custom"))
+    subs, epub, manga, audio = (dbs.get(k) for k in ("subs", "epub", "manga", "audio"))
     if subs is not None:
         for (relpath,) in subs.execute("SELECT relpath FROM sources"):
             if _KANA_BRACKET_RE.search(relpath):
@@ -523,8 +634,11 @@ def _shown_names(dbs):
             add(title, volume, titles.format_audiobook_title(f"{title}\\{volume}"))
         for (title,) in audio.execute("SELECT title FROM audio_chapters"):
             add(title)
-    if custom is not None:
-        for path, name in custom.execute("SELECT path, name FROM custom_folders"):
+    for m in _CUSTOM_MEDIA:
+        custom = dbs.get(m)
+        if custom is None:
+            continue
+        for path, name in custom.execute(f"SELECT path, name FROM {_registry.TABLE[m]}_folders"):
             add(name, *path.split("/"))
         for relpath, title in custom.execute("SELECT relpath, title FROM sources"):
             parts = relpath.replace("\\", "/").split("/")
@@ -539,7 +653,7 @@ def name_reading_pieces(dbs):
     key = db_fingerprint(*dbs.values())
     with _NAME_PIECES_LOCK:
         if key not in _NAME_PIECES:
-            out = pieces(sorted(_shown_names(dbs)))
+            out = pieces(sorted(set(_each_readable(dbs, _shown_names, key))))
             _NAME_PIECES.clear()
             _NAME_PIECES[key] = out
         return _NAME_PIECES[key]

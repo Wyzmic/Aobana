@@ -4,13 +4,31 @@ import html
 from html.parser import HTMLParser
 import json
 import os
+import sqlite3
 import time
 
-from aobana import paths
+from aobana import media as _registry, paths
 from aobana.search.furigana import highlight_and_furigana, work_key
-from aobana.search.reading import parse_reading_terms, row_matches, ruby_only_cannot_match
-from aobana.search.titles import format_custom_title, get_sort_key
-from aobana.utils import load_ruby_trims, title_filter_match, title_filter_words, name_key, ruby_merge_key
+from aobana.search.titles import format_custom_title
+from aobana.utils import load_ruby_trims, name_key, ruby_merge_key, _rows_key
+
+
+# The FTS tables of the Custom-shaped media: Custom's own and each added medium `like` it
+_CUSTOM_SHAPED = [_registry.TABLE[m] for m in _registry.CODED if _registry.shape(m) == 'custom']
+
+
+def table_of(conn):
+    if conn is None:
+        return 'custom'
+    found = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN"
+                         " (SELECT value FROM json_each(?)) ORDER BY name = 'custom' LIMIT 1",
+                         (json.dumps(_CUSTOM_SHAPED),)).fetchone()
+    return found[0] if found else 'custom'
+
+
+def media_of(conn):
+    table = table_of(conn)
+    return next((m for m, t in _registry.TABLE.items() if t == table), 'custom')
 
 
 @functools.lru_cache(maxsize=2)
@@ -38,8 +56,8 @@ def audio_only():
     return _audio_only_at(int(time.monotonic()))
 
 
-def draw_row(row, highlight=None):
-    row['line_html'] = draw_line(row['line'], row['marks'], row.get('file', ''), highlight)
+def draw_row(row, highlight=None, unknown=None):
+    row['line_html'] = draw_line(row['line'], row['marks'], row.get('file', ''), highlight, unknown=unknown)
     row['display_line'] = row['line_html']
 
 
@@ -50,7 +68,7 @@ def _trims():
 
 def attach_ruby(text, marks):
     # A reading the text wrote over its word (utils.custom_ruby) covers that word, or the part a
-    # ruling of the ruby_trim table names: 盲目的文刃(もんじん) over 文刃
+    # line of the ruby_trim table names: 盲目的文刃(もんじん) over 文刃
     attached = {}
     for i, (kind, start, end, value) in enumerate(marks):
         if kind == 'ruby' and start < end:
@@ -149,37 +167,47 @@ class MarkedHTML(HTMLParser):
                 self.around(f'<rt>{html.escape(self.closes[self.text_pos])}</rt></ruby>')
 
 
-def draw_line(text, marks, file='', highlight=None):
+def draw_line(text, marks, file='', highlight=None, unknown=None):
     args = {'content_bases': [], 'q': '', 'mark': False, 'bold': False, 'work': work_key('custom', file)}
     args.update(highlight or {})
+    if unknown:
+        args['unknown'] = unknown
     rendered = highlight_and_furigana(text, **args)
+    # A line with no marks is drawn as it comes: the parser would write the same page back
+    if not marks:
+        return f'<span class="custom-text">{rendered}</span>'
     parser = MarkedHTML(attach_ruby(text, marks or []), marks or [])
     parser.feed(rendered)
     parser.end_run()
     return f'<span class="custom-text">{"".join(parser.parts)}</span>'
 
 
+class _PageLines(dict):
+    paths = None
+
+
 def custom_lines_of(conn, rowids):
-    out = {}
+    T = table_of(conn)
+    out = _PageLines()
     for k in range(0, len(rowids), 500):
         part = rowids[k:k + 500]
         out.update((r['rowid'], r) for r in conn.execute(
-            f"SELECT * FROM custom_lines WHERE rowid IN ({','.join('?' * len(part))})", part))
+            f"SELECT * FROM {T}_lines WHERE rowid IN ({','.join('?' * len(part))})", part))
     return out
 
 
-def decorate_result(row, conn, highlight, lines=None):
+def decorate_result(row, conn, highlight, lines=None, unknown=None):
     if lines is not None:
         data = lines.get(row['rowid'])
     else:
-        data = conn.execute('SELECT * FROM custom_lines WHERE rowid = ?', (row['rowid'],)).fetchone()
+        data = conn.execute(f'SELECT * FROM {table_of(conn)}_lines WHERE rowid = ?', (row['rowid'],)).fetchone()
     if data is None:
         return False
     data = dict(data)
     row.update(data)
     row['marks'] = json.loads(data['marks'] or '[]')
-    row['title'] = shown_title(conn, row['file'])
-    draw_row(row, highlight)
+    row['title'] = shown_title(conn, row['file'], lines)
+    draw_row(row, highlight, unknown)
     return True
 
 
@@ -187,13 +215,14 @@ _META_PATH_CACHE = {}
 
 
 def _meta_paths(conn):
+    T = table_of(conn)
     from aobana.search.result_cache import db_fingerprint
     key = db_fingerprint(conn)
     cached = _META_PATH_CACHE.get(key)
     if cached is not None:
         return cached
-    if conn.execute('SELECT 1 FROM sqlite_master WHERE name = ?', ('custom_source_meta',)).fetchone():
-        mapping = {name_key(rel): path for rel, path in conn.execute('SELECT relpath, path FROM custom_source_meta')}
+    if conn.execute('SELECT 1 FROM sqlite_master WHERE name = ?', (f'{T}_source_meta',)).fetchone():
+        mapping = {name_key(rel): path for rel, path in conn.execute(f'SELECT relpath, path FROM {T}_source_meta')}
     else:
         mapping = {}
     if len(_META_PATH_CACHE) >= 4:
@@ -202,9 +231,15 @@ def _meta_paths(conn):
     return mapping
 
 
-def shown_title(conn, file):
+def shown_title(conn, file, page=None):
     if file.lower().endswith('.md'):
-        path = _meta_paths(conn).get(name_key(file))
+        # Asked for every row, a page of 500 results took 500 statements and 1,000 file questions
+        known = page.paths if isinstance(page, _PageLines) else None
+        if known is None:
+            known = _meta_paths(conn)
+            if isinstance(page, _PageLines):
+                page.paths = known
+        path = known.get(name_key(file))
         if path:
             return format_custom_title(path)
     return format_custom_title(file)
@@ -240,21 +275,19 @@ def lone_file_map(sources):
     for folder, n in counts.items():
         if n != 1:
             continue
-        s = first[folder]
-        parent, _, name = s['path'].rpartition('/')
-        if parent in ('', folder) and os.path.splitext(name)[0].casefold() == folder.rpartition('/')[2].casefold():
-            out[folder] = s
+        if _stands_for(first[folder]['path'], folder):
+            out[folder] = first[folder]
     return out
+
+
+def _stands_for(path, folder):
+    parent, _, name = path.rpartition('/')
+    return parent in ('', folder) and os.path.splitext(name)[0].casefold() == folder.rpartition('/')[2].casefold()
 
 
 def lone_file(sources, folder):
     inside = [s for s in sources if s['path'].startswith(folder + '/') or (s['category'] == folder and '/' not in s['path'])]
-    if len(inside) != 1:
-        return None
-    parent, _, name = inside[0]['path'].rpartition('/')
-    if parent not in ('', folder) or os.path.splitext(name)[0].casefold() != folder.rpartition('/')[2].casefold():
-        return None
-    return inside[0]
+    return inside[0] if len(inside) == 1 and _stands_for(inside[0]['path'], folder) else None
 
 
 class _RelpathMap(dict):
@@ -266,390 +299,119 @@ class _RelpathMap(dict):
         return super().__contains__(key) or (isinstance(key, str) and super().__contains__(name_key(key)))
 
 
-def all_sources(conn):
+def _rows_at_once(conn, sql, args=()):
+    names = [d[0] for d in conn.execute(f'SELECT * FROM ({sql}) LIMIT 0', args).description]
+    columns = ', '.join('"' + n.replace('"', '""') + '"' for n in names)
+    return names, json.loads(conn.execute(f'SELECT json_group_array(json_array({columns})) FROM ({sql})', args).fetchone()[0])
+
+
+def _read_sources(conn):
+    T = table_of(conn)
     def rows(sql):
-        cursor = conn.execute(sql)
-        names = [d[0] for d in cursor.description]
-        return [dict(zip(names, r)) for r in cursor]
-    metadata = _RelpathMap({name_key(r['relpath']): r for r in rows('SELECT * FROM custom_source_meta')}) if conn.execute(
-        'SELECT 1 FROM sqlite_master WHERE name = ?', ('custom_source_meta',)).fetchone() else _RelpathMap()
-    return metadata, [_source_fields(r, metadata) for r in rows('SELECT id, relpath, category, kind, lines, order_key FROM sources ORDER BY order_key, relpath')]
+        names, found = _rows_at_once(conn, sql)
+        return [dict(zip(names, r)) for r in found]
+    metadata = _RelpathMap({name_key(r['relpath']): r for r in rows(f'SELECT * FROM {T}_source_meta')}) if conn.execute(
+        'SELECT 1 FROM sqlite_master WHERE name = ?', (f'{T}_source_meta',)).fetchone() else _RelpathMap()
+    return metadata, rows('SELECT id, relpath, category, kind, lines, order_key FROM sources ORDER BY order_key, relpath')
 
 
-# Default follows each source's own order, then natural names.
-FOLDER_SORTS = {
-    'name': lambda r: get_sort_key(r['title']),
-    'parts_desc': lambda r: -r.get('files', 1),
-    'parts_asc': lambda r: r.get('files', 1),
-    'lines_desc': lambda r: -(r.get('lines') or 0),
-    'lines_asc': lambda r: r.get('lines') or 0,
-}
+def all_sources(conn):
+    metadata, sources = _read_sources(conn)
+    return metadata, [_source_fields(r, metadata) for r in sources]
 
 
-class Stopped(Exception):
-    pass
+class Shelf:
 
-
-def _excluded_where(phrase):
-    from aobana.search.engine import QuotedTerm, excluded_sequence
-    sql, args = 'instr(clean_text, ?) = 0 AND instr(line, ?) = 0', [str(phrase), str(phrase)]
-    for sequence in () if isinstance(phrase, QuotedTerm) else excluded_sequence(str(phrase), 'custom'):
-        sql, args = f"{sql} AND instr(' ' || base_forms || ' ', ?) = 0", [*args, f' {sequence} ']
-    return sql, args
-
-
-def _reading_where(needle, exact, ruby_only, conn, stop=None):
-    from aobana.search.engine import analyze_query, _match_where, fts_phrase, like_escape, split_negated_terms
-    from aobana.search.furigana import detect_script, line_analysis
-    q_plain, terms, neg_terms, q_rest = parse_reading_terms(needle)
-    rest = split_negated_terms(q_rest)[0].strip('""“”')
-    excluded = split_negated_terms(q_plain)[1]
-    if not terms and not rest:
-        return '0', []
-
-    def where(table):
-        wheres, params = [], []
-        if rest and exact:
-            wheres.append('instr(clean_text, ?) > 0')
-            params.append(rest)
-        elif rest:
-            _, bases, readings, _ = analyze_query(rest)
-            found = _match_where(table, bases, readings, detect_script(rest))
-            found = found or ('line LIKE ? ESCAPE char(92)', ['%' + like_escape(rest) + '%'])
-            wheres.append(found[0])
-            params.extend(found[1])
-        for term in terms:
-            found = None
-            if not exact:
-                _, bases, readings, _ = analyze_query(term.word)
-                found = _match_where(table, bases, readings, detect_script(term.word))
-                if found and len(term.lemmas) == 1:
-                    lemmas = ' OR '.join(f'base_forms:{fts_phrase(lemma)}' for lemma in sorted(term.lemmas[0]))
-                    found = (found[0], [f'({found[1][0]}) OR ({lemmas})'])
-            if found:
-                wheres.append(f'({table}.rowid IN (SELECT rowid FROM {table} WHERE {found[0]}) OR instr(clean_text, ?) > 0)')
-                params.extend(found[1])
-            else:
-                wheres.append('instr(clean_text, ?) > 0')
-            params.append(term.word)
-        for phrase in excluded:
-            sql, args = _excluded_where(phrase)
-            wheres.append(sql)
-            params.extend(args)
-        return ' AND '.join(wheres), params
-
-    from aobana.search import engine
-    from aobana.search.engine import reading_prefilter
-    from aobana.utils import has_token_lengths
-    lens = has_token_lengths(conn)
-
-    def select(table):
-        # The search page's columns, so its prefilter skips the rows that cannot hold the word before Sudachi reads them
-        cols = f'{table}.rowid, {table}.file, {table}.line, {table}.clean_text, {table}.readings, {table}.base_forms'
-        if lens:
-            return f'{cols}, token_lengths.lens FROM {table} LEFT JOIN token_lengths ON token_lengths.rowid = {table}.rowid'
-        return f'{cols}, NULL FROM {table}'
-    sql, args = where('custom')
-    kept = []
-    for rowid, file, line, clean_text, row_readings, row_bases, row_lens in conn.execute(
-            f'SELECT {select("custom")} WHERE {sql}', args):
-        # The connection's interrupt is lost when it lands between statements: the flag is not
-        if stop and stop[0]:
-            raise Stopped()
-        work = work_key('custom', file)
-        if terms and engine.READING_PREFILTER and not reading_prefilter(
-                terms, line, clean_text, row_readings, 'custom', work, row_bases, row_lens):
-            continue
-        if ruby_only and terms and engine.READING_PREFILTER and ruby_only_cannot_match(terms, line, 'custom', work):
-            continue
-        if row_matches(line_analysis(line, work), terms, neg_terms, work, exact, ruby_only):
-            kept.append(rowid)
-    return 'rowid IN (SELECT value FROM json_each(?))', [json.dumps(kept)]
-
-
-def _content_where(needle, exact, ruby_only, conn=None, stop=None):
-    from aobana.search.engine import analyze_query, _match_where, query_highlight_args, like_escape, split_negated_terms
-    from aobana.search.furigana import detect_script
-    # `猫 -犬`: the words matched, and a line holding an excluded one left out, as the search page does
-    wanted, excluded = split_negated_terms(needle)
-    wanted = wanted.strip('""“”')
-
-    if parse_reading_terms(needle)[1:3] != ((), ()):
-        sql, args = _reading_where(needle, exact, ruby_only, conn, stop)
-    elif not wanted:
-        sql, args = '0', []
-    else:
-        _, bases, readings, _ = analyze_query(wanted)
-        where = None if exact else _match_where('custom', bases, readings, detect_script(wanted))
-        sql, args = where or ('clean_text LIKE ? ESCAPE char(92)', ['%' + like_escape(wanted) + '%'])
-        for phrase in excluded:
-            out_sql, out_args = _excluded_where(phrase)
-            sql, args = f'({sql}) AND {out_sql}', [*args, *out_args]
-    if ruby_only:
-        sql = f'({sql}) AND EXISTS (SELECT 1 FROM custom_lines r WHERE r.rowid = custom.rowid AND r.marks LIKE ?)'
-        args = [*args, '%"ruby"%']
-    return f'({sql})', list(args), query_highlight_args(needle, 'custom')
-
-
-def folder_page(conn, path='', needle='', mode='title', offset=0, limit=500, exact=False, ruby_only=False, sort='default',
-                stop=None, read_at=None):
-    path = name_key(path).strip('/')
-    if any(p in ('.', '..') for p in path.split('/')):
-        return None
-    folder = conn.execute('SELECT * FROM custom_folders WHERE path = ?', (path,)).fetchone()
-    if folder is None:
-        return None
-    metadata, sources = all_sources(conn)
-
-    def below(item):
-        return not path or item['path'].startswith(path + '/') or (item['category'] == path and '/' not in item['path'])
-    def relative_title(item):
-        return format_custom_title(item['path'][len(path) + 1:] if path and item['path'].startswith(path + '/') else item['path'])
-    scoped = [s for s in sources if below(s) and not metadata.get(s['relpath'], {}).get('folder_page')]
-    introduction = next((s for s in scoped if metadata.get(s['relpath'], {}).get('paired_folder') == path), None)
-    rows, hl = [], None
-    if needle and mode == 'content':
-        sql, args, hl = _content_where(needle, exact, ruby_only, conn, stop)
-        ids = {s['id']: s for s in scoped}
-        if ids:
-            id_list = sorted(ids)
-            if len(id_list) <= 400:
-                ph = ','.join('?' for _ in id_list)
-                scoped_sql = f'({sql}) AND custom.rowid IN (SELECT id FROM custom_content WHERE c0 IN ({ph}))'
-                scoped_args = [*args, *id_list]
-            else:
-                scoped_sql = f'({sql}) AND source_id BETWEEN ? AND ?'
-                scoped_args = [*args, id_list[0], id_list[-1]]
-        else:
-            scoped_sql, scoped_args = None, None
-        for r in (conn.execute(f'SELECT rowid, source_id, file, line FROM custom WHERE {scoped_sql} ORDER BY rowid', scoped_args) if scoped_sql else ()):
-            if r['source_id'] not in ids:
+    def __init__(self, conn):
+        metadata, sources = _read_sources(conn)
+        self.rows, self.folder_pages = [], set()
+        # By folder, '' the top: every file below it, those directly in it, its lines, its one file
+        # under its own name, the page paired with it, the kinds below it. A page that only stands
+        # for its folder counts for the first, the lines and the one file, not for the others
+        self.below, self.direct, self.lines, self.lone, self.introduction, self.kinds = {}, {}, {}, {}, {}, {}
+        above = {}
+        for n, s in enumerate(sources):
+            meta = metadata.get(s['relpath'], {}) if metadata else {}
+            path = meta.get('path', name_key(s['relpath']))
+            lines = s['lines']
+            self.rows.append((s['id'], s['relpath'], s['category'], s['kind'], lines, s['order_key'], path))
+            parent, below, _ = path.rpartition('/')
+            # The folders custom_rows.build_folders counts a file in, made once for the files side by side
+            folders = above.get(parent if below else (s['category'],))
+            if folders is None:
+                parts = parent.split('/')
+                folders = above[parent if below else (s['category'],)] = ('', *(
+                    ('/'.join(parts[:i]) for i in range(1, len(parts) + 1)) if below else (s['category'],)))
+                for folder in folders:
+                    if folder not in self.below:
+                        self.below[folder], self.lines[folder] = [], 0
+            for folder in folders:
+                self.below[folder].append(n)
+                self.lines[folder] += lines
+            if meta.get('folder_page'):
+                self.folder_pages.add(n)
                 continue
-            item = dict(r)
-            # Its file's place as the list shows it, not its path on disk
-            item.update(type='hit', path=ids[r['source_id']]['path'])
-            rows.append(item)
-    elif title_filter_words(needle):
-        words = title_filter_words(needle)
-        lone_map = lone_file_map(sources)
-        from aobana.search.furigana import name_filter_texts
-        # As the Media list's works and the names inside them: the folders whose own name matches,
-        # then the files whose own name does; a matching folder stands for every file in it
-        for child in conn.execute('SELECT * FROM custom_folders WHERE files > 0 AND path != ? ORDER BY order_key, path', (path,)):
-            child = dict(child)
-            if (path and not child['path'].startswith(path + '/')) or not title_filter_match(words, *name_filter_texts(child['name'])):
-                continue
-            # A folder of one file under its own name is that file, as when browsing
-            if child['files'] == 1 and child['path'] in lone_map:
-                continue
-            rows.append(dict(child, type='folder', title=child['name'],
-                             relative_title='｜'.join(child['path'][len(path) + 1 if path else 0:].split('/'))))
-        rows.extend(s for s in scoped if title_filter_match(words, *name_filter_texts(relative_title(s).rpartition('｜')[2])))
-    else:
-        lone_map = lone_file_map(sources)
-        for child in conn.execute('SELECT * FROM custom_folders WHERE parent = ? AND path != ? ORDER BY order_key, name', (path, path)):
-            child = dict(child)
-            if not child['files']:
-                continue
-            # A folder is a folder, one file in it or more, but for its one file under its own name
-            alone = lone_map.get(child['path'])
-            if alone is not None and alone in scoped:
-                rows.append(dict(alone, shown_in=path))
-            else:
-                rows.append(dict(child, type='folder', title=child['name']))
-        shown = {r['path'] for r in rows if r['type'] == 'file'}
-        rows.extend(s for s in scoped if s is not introduction and s['path'] not in shown and (s['path'].rpartition('/')[0] == path or (s['category'] == path and '/' not in s['path'])))
-        if any(s['kind'] == 'md' for s in scoped):
-            rows.sort(key=lambda r: (r.get('order_key', ''), r['path']))
-        if path and '/' not in path and not any(s['kind'] == 'md' for s in scoped):
-            rows.sort(key=lambda r: get_sort_key(r['title']))
-    unread_from = None
-    if mode != 'content' and sort in FOLDER_SORTS:
-        # A title search keeps its folders above its files, each sorted
-        rows.sort(key=lambda r: (bool(needle) and r['type'] != 'folder', FOLDER_SORTS[sort](r)))
-    elif mode != 'content' and sort == 'read_desc' and read_at:
-        # The folders last read in Reading mode first, a read anywhere inside one counting for it
-        read = [(f, at) for (m, f), at in read_at.items() if m == 'custom']
+            for folder in folders:
+                self.kinds.setdefault(folder, set()).add(s['kind'])
+            for folder in folders[-1:] if below else folders:
+                self.direct.setdefault(folder, []).append(n)
+            if meta.get('paired_folder') in folders:
+                self.introduction.setdefault(meta['paired_folder'], n)
+        for folder, inside in self.below.items():
+            if folder and len(inside) == 1 and _stands_for(self.rows[inside[0]][6], folder):
+                self.lone[folder] = inside[0]
 
-        def last_read(r):
-            if r['type'] != 'folder':
-                return 0
-            return max((at for f, at in read if f == r['path'] or f.startswith(r['path'] + '/')), default=0)
-        rows.sort(key=lambda r: (bool(needle) and r['type'] != 'folder', -last_read(r)))
-        # The 未読 line, as in the Media list; a title search's files keep their own heading below.
-        # A folder's own files are read with the folder, not one by one: where they stand beside
-        # subfolders, no line.
-        folders = sum(r['type'] == 'folder' for r in rows)
-        listed = folders if needle else len(rows)
-        read = sum(1 for r in rows if last_read(r) > 0)
-        if 0 < read < listed and (needle or folders == len(rows)):
-            unread_from = read
-    # The 収録数 sorts are offered only where they reorder something: two counts or more in the list
-    parts_vary = mode != 'content' and len({FOLDER_SORTS['parts_asc'](r) for r in rows}) > 1
-    page = rows[offset:offset + limit]
-    lines = custom_lines_of(conn, [item['rowid'] for item in page]) if hl is not None else None
-    for item in page:
-        # Only the page's hits are drawn: 21,394 hits took 5.8 s, all but 500 thrown away
-        if hl is not None:
-            decorate_result(item, conn, hl, lines)
-        if needle and 'relative_title' not in item:
-            item['relative_title'] = relative_title(item)
-    return {'path': path, 'parent': path.rpartition('/')[0], 'folder': dict(folder),
-            'items': page, 'total': len(rows), 'has_more': offset + limit < len(rows), 'parts_vary': parts_vary,
-            'unread_from': unread_from,
-            'folders': sum(r['type'] == 'folder' for r in rows) if needle and mode != 'content' else 0,
-            # Reading mode opens a folder of .txt and .md files only
-            'readable': bool(scoped) and all(s['kind'] in PAGED_KINDS for s in scoped),
-            'page': file_page(conn, introduction['file']) if introduction and not needle else None}
+    def shown_below(self, folder):
+        inside = self.below.get(folder, ())
+        return [n for n in inside if n not in self.folder_pages] if self.folder_pages else inside
+
+    def fields(self, n):
+        id_, relpath, category, kind, lines, key, path = self.rows[n]
+        return {'id': id_, 'relpath': relpath, 'category': category, 'kind': kind, 'lines': lines, 'order_key': key,
+                'file': relpath, 'path': path, 'title': format_custom_title(path), 'type': 'file'}
 
 
-def _content(conn):
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'custom_quiet'").fetchone() is None:
-        return 'custom_content'
-    return '(SELECT id, c0, c1, c2 FROM custom_content UNION ALL SELECT rowid, source_id, file, line FROM custom_quiet)'
+# One shelf a database, for its files as they are on disk: opening a folder went through
+# every file of every folder
+_SHELVES = {}
 
 
-# A .txt or .md file is read a page at a time, as an episode is: a .txt of 102,033 lines took
-# 14 s and 40 MB as one answer. A .md page starts and ends at a heading, so a fold is never cut.
-PAGED_KINDS = ('txt', 'md')
-PAGE_LINES = 500
-CONTEXT_ABOVE = 200
+def _is_on_disk(conn, path):
+    # Never waited for: beside an index run about to commit this look would stand in its way, and it in this one's
+    there = paths.open_database(path, timeout=0)
+    if there is None:
+        return False
+    try:
+        return _rows_key(there) == _rows_key(conn)
+    except sqlite3.Error:
+        return False
+    finally:
+        there.close()
 
 
-def _page_bounds(starts, total, offset, limit, at=None, before=None):
-    import bisect
-    reach = 4 * limit
-
-    def back(i):
-        if starts is None:
-            return i
-        k = bisect.bisect_right(starts, i) - 1
-        return starts[k] if k >= 0 and i - starts[k] <= reach else i
-
-    def ahead(i):
-        if starts is None or i >= total:
-            return min(i, total)
-        k = bisect.bisect_left(starts, i)
-        to = starts[k] if k < len(starts) else total
-        return to if to - i <= reach else i
-    if before is not None:
-        end = max(0, min(before, total))
-        return back(max(0, end - limit)), end
-    start = max(0, at - CONTEXT_ABOVE) if at is not None else offset
-    start = back(min(max(0, start), total))
-    return start, max(ahead(min(total, start + limit)), min(total, start + 1))
+def shelf_of(conn):
+    from aobana.search.result_cache import db_fingerprint
+    def key():
+        return db_fingerprint(conn)[0]
+    wanted = key()
+    where = wanted[0]
+    kept = _SHELVES.get(where)
+    if kept is not None and kept[0] == wanted:
+        return kept[1]
+    shelf = Shelf(conn)
+    # Not kept when an index run wrote meanwhile, for a database that is no file, nor from one put
+    # aside for a new file while this connection had it open: the time and size are the new one's
+    if where and key() == wanted and _is_on_disk(conn, where):
+        _SHELVES[where] = (wanted, shelf)
+    return shelf
 
 
-def file_page(conn, file, needle='', exact=False, ruby_only=False, stop=None, offset=0, limit=None, at=None, before=None,
-              heading=''):
-    source = conn.execute('SELECT * FROM sources WHERE replace(relpath, char(92), ?) = ?', ('/', name_key(file))).fetchone()
-    if source is None:
-        return None
-    # A search on a file page keeps its matching lines only, highlighted
-    hits, hl = None, None
-    if needle:
-        sql, args, hl = _content_where(needle, exact, ruby_only, conn, stop)
-        hits = {r[0] for r in conn.execute(f'SELECT rowid FROM custom WHERE ({sql}) AND source_id = ?', (*args, source['id']))}
-    sections = [dict(s) for s in conn.execute('SELECT section_no, heading FROM custom_sections WHERE source_id = ? ORDER BY section_no', (source['id'],))]
-    # タイトル順 on a file page sorts its folds by the folders' key
-    for s in sections:
-        if s['heading']:
-            s['sort_key'] = get_sort_key(s['heading']).hex()
-    # Every line's place first, the lines of the page alone drawn
-    order = [(r[0], r[1]) for r in conn.execute(f'SELECT c.id, l.section_no FROM {_content(conn)} c JOIN custom_lines l ON l.rowid = c.id '
-                                                f'WHERE c.c0 = ? ORDER BY c.id', (source['id'],))
-             if hits is None or r[0] in hits]
-    # A .md fold starts at each heading, as the page groups them
-    titled = {s['section_no']: s['heading'] for s in sections if s['heading']} if source['kind'] == 'md' else {}
-
-    def fold_firsts(rows):
-        return [i for i, (_, sec) in enumerate(rows) if i == 0 or (sec != rows[i - 1][1] and sec in titled)]
-    firsts = fold_firsts(order)
-    # Whether the page folds, and its one-line folds, are the whole file's
-    fold_lines, counts, fold_of = len(order), {}, None
-    for i, (_, sec) in enumerate(order):
-        if sec in titled and (i == 0 or sec != order[i - 1][1]):
-            fold_of = sec
-        counts[fold_of] = counts.get(fold_of, 0) + 1
-    if title_filter_words(heading) and source['kind'] in PAGED_KINDS:
-        words, first, fold_of, kept = title_filter_words(heading), set(firsts), None, []
-        for i, row in enumerate(order):
-            if i in first:
-                fold_of = titled.get(row[1])
-            if fold_of and title_filter_match(words, fold_of):
-                kept.append(row)
-        order = kept
-        firsts = fold_firsts(order)
-    total = len(order)
-    start, end = 0, total
-    if limit is not None and source['kind'] in PAGED_KINDS:
-        place = next((i for i, (rowid, _) in enumerate(order) if rowid == at), None) if at is not None else None
-        start, end = _page_bounds(firsts if titled else None, total, offset, limit, place, before)
-    page = order[start:end]
-    wanted = {rowid for rowid, _ in page}
-    rows = []
-    if page:
-        for r in conn.execute(f'SELECT c.id AS rowid, c.c1 AS file, c.c2 AS line, l.* FROM {_content(conn)} c JOIN custom_lines l ON l.rowid = c.id '
-                              f'WHERE c.c0 = ? AND c.id BETWEEN ? AND ? ORDER BY c.id', (source['id'], page[0][0], page[-1][0])):
-            if r['rowid'] not in wanted:
-                continue
-            item = dict(r)
-            item['marks'] = json.loads(item['marks'] or '[]')
-            draw_row(item, hl)
-            rows.append(item)
-    if (start, end) != (0, total):
-        # A page's own sections: those its lines are in, and the empty ones before its next heading
-        lo = page[0][1] if start else None
-        hi = order[end][1] if end < total else None
-        sections = [s for s in sections if (lo is None or s['section_no'] >= lo)
-                    and (hi is None or s['section_no'] < hi or s['section_no'] == page[-1][1])]
-    logical = source['relpath']
-    if source['kind'] == 'md' and conn.execute('SELECT 1 FROM sqlite_master WHERE name = ?', ('custom_source_meta',)).fetchone():
-        meta = conn.execute("SELECT path FROM custom_source_meta WHERE replace(relpath, char(92), '/') = ?", (name_key(source['relpath']),)).fetchone()
-        logical = meta[0] if meta else logical
-    return {'file': source['relpath'], 'path': logical, 'title': format_custom_title(logical), 'kind': source['kind'], 'lines': rows, 'sections': sections,
-            'start': start, 'end': end, 'total': total, 'fold_lines': fold_lines, 'headed': len(titled),
-            'all_one': all(n <= 1 for sec, n in counts.items() if sec is not None)}
+def source_row(conn, file, columns='*'):
+    return _row_named(conn, 'sources', file, columns)
 
 
-def reader_place(conn, rowid, file, text):
-    source = conn.execute('SELECT id, relpath, category, kind, lines, order_key FROM sources WHERE replace(relpath, char(92), ?) = ?',
-                          ('/', name_key(file))).fetchone()
-    if source is None:
-        return None
-    metadata = _RelpathMap()
-    if conn.execute('SELECT 1 FROM sqlite_master WHERE name = ?', ('custom_source_meta',)).fetchone():
-        metadata = _RelpathMap({name_key(r['relpath']): dict(r) for r in conn.execute(
-            "SELECT * FROM custom_source_meta WHERE replace(relpath, char(92), '/') = ?", (name_key(source['relpath']),))})
-    fields = _source_fields(source, metadata)
-    row = conn.execute(f'SELECT c0, c2 FROM {_content(conn)} WHERE id = ?', (rowid,)).fetchone()
-    found = row is not None and row[0] == source['id'] and (not text or row[1] == text)
-    folder = fields['path'].rpartition('/')[0] or source['category']
-    alone = lone_file(all_sources(conn)[1], folder)
-    if alone is not None and alone['id'] == source['id']:
-        folder = folder.rpartition('/')[0]
-    return {'file': source['relpath'], 'folder': source['category'], 'path': folder, 'found': found}
-
-
-def context_page(conn, rowid, file='', query='', before=3, after=3):
-    target = conn.execute('SELECT c.c0 AS source_id, c.c1 AS file, l.* FROM custom_lines l JOIN custom_content c ON c.id = l.rowid WHERE l.rowid = ?', (rowid,)).fetchone()
-    if target is None or (file and name_key(target['file']) != name_key(file)):
-        return {'lines': [], 'focus_index': 0}
-    candidates = [dict(r) for r in conn.execute(f'SELECT c.id AS rowid, c.c1 AS file, c.c2 AS line, l.* FROM {_content(conn)} c JOIN custom_lines l ON l.rowid = c.id '
-                                                f'WHERE c.c0 = ? AND l.section_no IS ? ORDER BY c.id',
-                                                (target['source_id'], target['section_no']))]
-    focus = next(i for i, r in enumerate(candidates) if r['rowid'] == rowid)
-    start = max(0, focus - before)
-    window = candidates[start:focus + after + 1]
-    from aobana.search.engine import query_highlight_args
-    for item in window:
-        item['marks'] = json.loads(item['marks'] or '[]')
-        draw_row(item, query_highlight_args(query, 'custom'))
-    # Lines spaced as every other media's context: a paragraph gap is the reader's, not a second spacer here
-    context = []
-    for i, item in enumerate(window):
-        heading = f'<div class="custom-heading">{html.escape(item["heading"])}</div>' if i == 0 and item['heading'] else ''
-        context.append(heading + item['display_line'])
-    return {'context': '<div class="spacer"></div>'.join(context), 'lines': [r['display_line'] for r in window],
-            'match': focus - start, 'text': candidates[focus]['line'], 'focus_index': focus - start,
-            'rows': window, 'media_type': 'custom'}
+def _row_named(conn, table, file, columns):
+    name = name_key(file)
+    found = conn.execute(f'SELECT {columns} FROM {table} WHERE relpath IN (?, ?) ORDER BY rowid LIMIT 1',
+                         (name, name.replace('/', chr(92)))).fetchone()
+    return found or conn.execute(f'SELECT {columns} FROM {table} WHERE replace(relpath, char(92), ?) = ?', ('/', name)).fetchone()

@@ -5,7 +5,7 @@ downsamples each icon size from that one master. Beside it, the installer's pict
     python release/launcher/make_icon.py [out.ico]
     python release/launcher/make_icon.py --unix release/unix    aobana.png and aobana.icns
 
-Needs Chrome (or Edge) and Pillow in the Python that runs it - the dev Python, not the bundle.
+Needs Chrome (or Edge) and Pillow in the Python that runs it: the one Aobana is developed with, not the bundle's.
 """
 import os
 import subprocess
@@ -16,7 +16,8 @@ from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-SVG = os.path.join(ROOT, "static", "aobana.svg")
+APP = os.path.join(ROOT, "app") if os.path.isdir(os.path.join(ROOT, "app", "static")) else ROOT
+SVG = os.path.join(APP, "static", "aobana.svg")
 SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
 BROWSERS = (
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",

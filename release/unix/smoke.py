@@ -3,7 +3,10 @@ and search it. Exit 0 only if the subtitle, the book, the manga line, the audiob
 Custom lines (a .txt and a .md) all come back.
 
     python release/unix/smoke.py <command that starts Aobana> [args...]
+    xvfb-run -a python release/unix/smoke.py --window <command> [args...]
 
+--window (Linux): started as the menu entry does, without a terminal, Aobana has to open its own window,
+and that window has to close when Aobana is quit from the page.
 Runs with any Python 3 (stdlib only), not the bundled one: it tests the build from outside.
 Everything the app writes goes into one temporary folder (HOME, the data folder, the media).
 """
@@ -125,21 +128,38 @@ def release_network_available():
         return False
 
 
-def main(cmd):
+def window_open(session):
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                if os.getsid(int(pid)) == session and any(a.endswith(b"/window.py") for a in fh.read().split(b"\0")):
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def main(cmd, window=False):
     root = tempfile.mkdtemp(prefix="aobana-smoke-")
     subs, books, manga, custom, audio = make_library(root)
-    env = dict(os.environ, HOME=os.path.join(root, "home"), AOBANA_DATA_DIR=os.path.join(root, "data"),
+    # The caller's own databases and media folders stay out: each would win over the data folder
+    caller = {k: v for k, v in os.environ.items()
+              if not (k.endswith(("_DB_PATH", "_ROOT_DIR")) or k == "AUDIO_MEDIA_DIR")}
+    env = dict(caller, HOME=os.path.join(root, "home"), AOBANA_DATA_DIR=os.path.join(root, "data"),
                SUBS_ROOT_DIR=subs, EPUB_ROOT_DIR=books, MANGA_ROOT_DIR=manga, CUSTOM_ROOT_DIR=custom,
                AUDIO_ROOT_DIR=audio,
                AOBANA_PORT=str(PORT), AOBANA_DEBUG="0",
                AOBANA_NO_TERMINAL="1", BROWSER="true", PYTHONIOENCODING="utf-8")
+    if window:
+        del env["AOBANA_NO_TERMINAL"]
     os.makedirs(env["HOME"])
     os.makedirs(env["AOBANA_DATA_DIR"])
     with open(os.path.join(env["AOBANA_DATA_DIR"], "config.json"), "w", encoding="utf-8") as fh:
         json.dump({"media": {"subs": True, "books": True, "manga": True, "audio": True, "custom": True}}, fh)
     log = open(os.path.join(root, "server.log"), "w", encoding="utf-8")
     print(f"smoke: {' '.join(cmd)}", flush=True)
-    proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                            start_new_session=True)
     ok = False
     try:
         wait_for("the server", lambda: get("/api/library"), 120)
@@ -178,6 +198,15 @@ def main(cmd):
         if stray:
             print(f"smoke: {stray} not in the data folder's db folder: the build does not use the installed layout")
             ok = False
+        if window:
+            opened = window_open(proc.pid)
+            post("/api/quit")
+            try:
+                code = proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                code = "none, it still runs"
+            print(f"smoke: own window {'open' if opened else 'NOT OPEN'}, exit code after quitting: {code}")
+            ok = ok and opened and code == 0
     finally:
         if os.name == "nt":
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
@@ -200,6 +229,7 @@ def main(cmd):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
+    if len(sys.argv) < 2 or sys.argv[1:] == ["--window"]:
         sys.exit(__doc__)
-    sys.exit(main(sys.argv[1:]))
+    own_window = sys.argv[1] == "--window"
+    sys.exit(main(sys.argv[1 + own_window:], own_window))

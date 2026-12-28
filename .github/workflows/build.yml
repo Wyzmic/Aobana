@@ -59,9 +59,9 @@ jobs:
           MNT="$(mktemp -d)"
           hdiutil attach release/dist/*.dmg -mountpoint "$MNT" -nobrowse -readonly
           APP="$MNT/Aobana.app/Contents"
-          (cd "$APP/Resources/app" && python "$GITHUB_WORKSPACE/release/unix/smoke.py" "$APP/Resources/app/python/bin/python3" -m aobana)
+          python release/unix/smoke.py "$APP/MacOS/Aobana"
           codesign --verify --deep --strict "$MNT/Aobana.app"
-          test -x "$APP/MacOS/Aobana" && test -x "$APP/Resources/Aobana.command"
+          test -x "$APP/Resources/app/python/bin/python3"
           hdiutil detach "$MNT"
       - uses: actions/upload-artifact@v7
         with:
@@ -90,6 +90,11 @@ jobs:
         run: |
           chmod +x release/dist/*.AppImage
           python release/unix/smoke.py release/dist/*.AppImage
+      - name: Test Aobana's own window, as the menu entry opens it (a screen in memory)
+        run: |
+          sudo apt-get update >/dev/null && sudo apt-get install -y xvfb >/dev/null
+          xvfb-run -a python release/unix/smoke.py --window release/build/linux/Aobana-*-linux-x86_64/aobana
+          xvfb-run -a python release/unix/smoke.py --window release/dist/*.AppImage
       - name: Test on Ubuntu 24.04 and Fedora (no FUSE, no libfuse2)
         run: |
           cat > /tmp/in-container.sh <<'EOF'
@@ -102,12 +107,15 @@ jobs:
           python3 release/unix/smoke.py "$HOME/.local/bin/aobana"
           echo "== AppImage without FUSE: it has to fall back to extract-and-run"
           APPIMAGE_EXTRACT_AND_RUN=1 python3 release/unix/smoke.py release/dist/*.AppImage
+          echo "== Aobana's own window, from both"
+          xvfb-run -a python3 release/unix/smoke.py --window "$HOME/.local/bin/aobana"
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a python3 release/unix/smoke.py --window release/dist/*.AppImage
           echo "== uninstall.sh"
           "$HOME/.local/share/aobana-app/uninstall.sh"
           test ! -e "$HOME/.local/bin/aobana"
           EOF
-          docker run --rm -v "$PWD:/w" -v /tmp/in-container.sh:/tmp/in-container.sh ubuntu:24.04 bash -c "apt-get update >/dev/null && apt-get install -y python3 >/dev/null && bash /tmp/in-container.sh"
-          docker run --rm -v "$PWD:/w" -v /tmp/in-container.sh:/tmp/in-container.sh fedora:latest bash -c "dnf install -y python3 findutils >/dev/null && bash /tmp/in-container.sh"
+          docker run --rm -v "$PWD:/w" -v /tmp/in-container.sh:/tmp/in-container.sh ubuntu:24.04 bash -c "apt-get update >/dev/null && apt-get install -y python3 xvfb >/dev/null && bash /tmp/in-container.sh"
+          docker run --rm -v "$PWD:/w" -v /tmp/in-container.sh:/tmp/in-container.sh fedora:latest bash -c "dnf install -y python3 findutils xorg-x11-server-Xvfb fontconfig dejavu-sans-fonts >/dev/null && bash /tmp/in-container.sh"
       - uses: actions/upload-artifact@v7
         with:
           name: aobana-linux

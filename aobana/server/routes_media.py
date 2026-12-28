@@ -1,15 +1,20 @@
 import sqlite3
+from aobana import paths
 from flask import jsonify, request
 from aobana.server import app as server
 
 app = server.app
 
 
-def _media_request(conn, work, unknown):
-    from aobana.search.custom import Stopped
+def _media_request(conn, work, unknown, searched=False):
+    if not searched and not conn.in_transaction:
+        with paths.one_read(conn):
+            return _media_request(conn, work, unknown)
+    from aobana.search.custom_search import Stopped
     key = 'media:' + server._client_key()
     stop = [False]
-    mine = (None, stop, {'custom': conn})
+    from aobana.search.custom import media_of
+    mine = (None, stop, {media_of(conn): conn})
     with server.queries_lock:
         server._interrupt(server.active_queries.get(key, []))
         server.active_queries[key] = [mine]
@@ -31,57 +36,98 @@ def _media_request(conn, work, unknown):
 
 @app.route('/api/custom/folder')
 def api_custom_folder():
-    from aobana.search.custom import folder_page
-    conn = server.get_custom_db()
+    return folder_answer('custom')
+
+
+def folder_answer(media):
+    from aobana.search.custom_pages import folder_page
+    conn = server.get_media_db(media)
     if conn is None:
         return jsonify({'items': [], 'total': 0, 'has_more': False})
     args = request.args
     # The query as /api/search reads it: `ー` the minus, `- ない` one word, 者 (U+FA5B) as 者
-    q = server.fold_compat(server.normalize_query(args.get('q', '')))
+    q = server.fold_compat(server.normalize_query(args.get('q', ''), args.get('exact') == 'on'))
     sort = args.get('sort', 'default')
     read_at = None
     if sort == 'read_desc':
-        from aobana.server.routes_reader import last_read_times
+        from aobana.server.reader.reader_state import last_read_times
         read_at = last_read_times()
-    return _media_request(conn, lambda stop: folder_page(
-        conn, args.get('path', ''), q, args.get('mode', 'title'),
-        max(0, args.get('offset', 0, type=int)), max(1, min(500, args.get('limit', 500, type=int))),
-        args.get('exact') == 'on', args.get('ruby_only') == 'on', sort, stop, read_at), 'Unknown folder')
+    counts = covered = None
+    if sort in ('known_desc', 'known_asc') and args.get('mode', 'title') != 'content':
+        # Until the count is done, the folder's own order, with how far it is
+        from aobana.search import coverage
+        db_subs, db_epub = server.get_db()
+        counts, covered = coverage.source_counts(server._media_connections(db_subs, db_epub), media, conn)
+
+    def work(stop):
+        data = folder_page(conn, args.get('path', ''), q, args.get('mode', 'title'),
+                           max(0, args.get('offset', 0, type=int)), max(1, min(500, args.get('limit', 500, type=int))),
+                           args.get('exact') == 'on', args.get('ruby_only') == 'on', sort, stop, read_at, counts)
+        if data is not None and covered is not None:
+            data['coverage'] = covered
+        return data
+    return _media_request(conn, work, 'Unknown folder', bool(q))
 
 
 @app.route('/api/custom/file')
 def api_custom_file():
-    from aobana.search.custom import file_page
-    conn = server.get_custom_db()
+    return file_answer('custom')
+
+
+def file_answer(media):
+    from aobana.search.custom_pages import file_page
+    conn = server.get_media_db(media)
     if conn is None:
         return jsonify({'error': 'Unknown file'}), 404
     args = request.args
     # A .txt or .md comes a page at a time: from `offset`, around line `at`, or just above `before`
-    q = server.fold_compat(server.normalize_query(args.get('q', '')))
+    q = server.fold_compat(server.normalize_query(args.get('q', ''), args.get('exact') == 'on'))
     return _media_request(conn, lambda stop: file_page(
         conn, args.get('file', ''), q,
         args.get('exact') == 'on', args.get('ruby_only') == 'on', stop,
         offset=max(0, args.get('offset', 0, type=int)), limit=max(1, min(2000, args.get('limit', 500, type=int))),
-        at=args.get('at', type=int), before=args.get('before', type=int), heading=args.get('heading', '').strip()), 'Unknown file')
+        at=args.get('at', type=int), before=args.get('before', type=int), heading=args.get('heading', '').strip()), 'Unknown file', bool(q))
+
+
+def _media_needle():
+    return server.normalize_query(request.args.get("q", ""), request.args.get("exact") == "on")
+
+
+def _library_page(items, inner=None, coverage=None):
+    from aobana.search.media_tab import media_page
+    sort = request.args.get("sort", "name")
+    read_at = None
+    if sort == "read_desc":
+        from aobana.server.reader.reader_state import last_read_times
+        read_at = last_read_times()
+    return media_page(items, media=request.args.get("media", "all"), needle=_media_needle(),
+                      offset=max(0, request.args.get("offset", 0, type=int)),
+                      limit=max(0, request.args.get("limit", 0, type=int)),
+                      folder=request.args.get("folder"), sort=sort, inner=inner, read_at=read_at, coverage=coverage)
 
 
 @app.route("/api/media", methods=["GET"])
 def api_media():
-    from aobana.search.media_tab import get_media_library, inner_names_now, media_library_status, media_page
+    from aobana.search.media_tab import (answered_library, files_state, get_media_library, inner_names_now, keep_answered,
+                                         media_library_status, unreadable_media)
+    state = files_state()
+    if not request.args.get("q", "").strip() and request.args.get("sort", "name") not in ("known_desc", "known_asc") and not paths.db_dir_missing():
+        # Only a filter and the known words' order ask the databases more than whether they changed
+        items = answered_library(state)
+        if items is not None:
+            return jsonify(dict(_library_page(items), ready=True))
     db_subs, db_epub = server.get_db()
     dbs = server._media_connections(db_subs, db_epub)
+    if paths.db_dir_missing():
+        return jsonify({"ready": True, "items": [], "total": 0, "has_more": False, "db_dir_missing": paths.db_dir_missing()})
     status = media_library_status(dbs)
     if not status["ready"]:
         return jsonify(status), 202
     folder = request.args.get("folder")
-    needle = server.normalize_query(request.args.get("q", ""))
+    needle = _media_needle()
     # A filter finds the names inside the works too, after them; while those are prepared, the works and the time left
     inner, inner_wait = inner_names_now(dbs) if needle.strip() and folder is None else (None, None)
     sort = request.args.get("sort", "name")
-    read_at = None
-    if sort == "read_desc":
-        from aobana.server.routes_reader import last_read_times
-        read_at = last_read_times()
     coverage = None
     covered = None
     if sort in ("known_desc", "known_asc"):
@@ -90,13 +136,15 @@ def api_media():
         covered = cov.status(dbs)
         if covered.get("ready"):
             coverage = covered.pop("figures")
-    page = media_page(get_media_library(dbs),
-                      media=request.args.get("media", "all"),
-                      needle=needle,
-                      offset=max(0, request.args.get("offset", 0, type=int)),
-                      limit=max(0, request.args.get("limit", 0, type=int)),
-                      folder=folder, sort=sort, inner=inner, read_at=read_at, coverage=coverage)
+    items = get_media_library(dbs)
+    keep_answered(state, dbs, items)
+    page = _library_page(items, inner, coverage)
     page["ready"] = True
+
+    # The media a damaged database leaves out of the list, named above it
+    unreadable = unreadable_media(dbs)
+    if unreadable:
+        page["unreadable"] = unreadable
     if covered is not None:
         page["coverage"] = covered
     if inner_wait:

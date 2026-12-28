@@ -2,6 +2,7 @@ import multiprocessing
 import os
 import pickle
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -39,12 +40,25 @@ def _job(fn, item, root, limit):
         f.write(json.dumps(dict(role='parser',pid=os.getpid(),at=time.time(),**memory()))+'\n')
     return result
 
+class WorkerLost(RuntimeError):
+    pass
+
 def dispose(value):
     if isinstance(value, Rows):
         Path(value.path).unlink(missing_ok=True)
     elif isinstance(value, (tuple, list)):
         for v in value:
             dispose(v)
+
+def _end_broken(pool):
+    ending = threading.Thread(target=pool.terminate, daemon=True)
+    ending.start()
+    ending.join(2)
+    for process in list(getattr(pool, '_pool', ())):
+        if process.exitcode is None:
+            process.terminate()
+    for process in list(getattr(pool, '_pool', ())):
+        process.join(5)
 
 def bounded_map(fn, items, workers, ordered=True, stop=None):
     stop = stop or (lambda: False)
@@ -54,11 +68,14 @@ def bounded_map(fn, items, workers, ordered=True, stop=None):
         own = tempfile.TemporaryDirectory(prefix='aobana-preparation-')
         root = own.name
     limit = min(1024*1024, 256*1024*1024 // max(1, workers*2))
-    pool = None
+    pool, team, lost = None, (), False
     try:
         if workers > 1:
             try:
-                pool = multiprocessing.get_context('spawn').Pool(workers)
+                from aobana.utils import end_with_parent
+                pool = multiprocessing.get_context('spawn').Pool(workers, end_with_parent)
+                # A Pool starts another worker for one that ended and never tells of its lost job
+                team = tuple(getattr(pool, '_pool', ()))
             except (ImportError, OSError, NotImplementedError) as e:
                 from aobana.utils import say
                 say(f'PARALLEL_OFF {type(e).__name__}: {e}')
@@ -93,6 +110,9 @@ def bounded_map(fn, items, workers, ordered=True, stop=None):
                     _prepared()
             index = 0 if ordered else next((i for i,j in enumerate(pending) if j.ready()), None)
             if index is None or (pending and not pending[index].ready()):
+                if any(process.exitcode is not None for process in team):
+                    lost = True
+                    raise WorkerLost('a worker process ended before its file was read')
                 if ordered and pending:
                     pending[0].wait(.05)
                 else:
@@ -108,7 +128,9 @@ def bounded_map(fn, items, workers, ordered=True, stop=None):
             finally:
                 dispose(result)
     finally:
-        if pool:
+        if pool and lost:
+            _end_broken(pool)
+        elif pool:
             pool.terminate()
             pool.join()
         if own:
@@ -158,6 +180,9 @@ def prepare_changed(prepare, jobs, workers, file_hash, stop=None):
         order = {job[1]: i for i, job in enumerate(jobs)}
         changed.sort(key=lambda job: order[job[1]])
         yield from parallel_map(prepare, changed, workers if len(changed) > 1 else 1, stop=stop)
+        # parallel_map ends early on Stop without raising: the run stops here, as the two loops above do
+        if stop and stop():
+            run_control.check_stop()
 
 
 class Unchanged(str):

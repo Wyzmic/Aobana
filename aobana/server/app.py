@@ -23,12 +23,14 @@ from flask.json.provider import DefaultJSONProvider
 from flask import Flask, render_template, make_response, request, jsonify, g, abort
 from aobana.search.engine import get_search_results, folder_prefix_where, is_reading_search, fts_phrase
 from aobana.search.furigana import warm_ruby_lexicon
-from aobana.search.reading import parse_reading_terms, reading_fallback_words
+from aobana.search.reading import parse_reading_terms, reading_fallback_words, reading_star_alone, reading_star_inside, reading_star_reading
 from aobana.search.titles import format_book_title, get_formatted_title
 from aobana.search import furigana, result_cache
 from aobana.search.iplusone import StaleVocabulary
-from aobana.server import library
-from aobana.server import folder_picker
+from aobana.server import browser_handoff
+from aobana.server.library import library
+from aobana.server.library import folder_picker
+from aobana.media import EXTRA as _MEDIA_EXTRA, boot as media_lists
 from aobana.utils import fold_compat, normalize_query, index_busy, media_wanted, outdated_sources, parse_media, RUBY_RE, BOOK_RUBY_RE, MEDIA_NAMES, MEDIA_TABLES
 
 app = Flask(__name__, template_folder='.', static_folder=os.path.join(paths.BASE_DIR, 'static'))
@@ -101,11 +103,10 @@ def service_worker():
 
 BOOT_ID = os.environ.setdefault("AOBANA_BOOT_ID", uuid.uuid4().hex)
 
-VERSION = "3.4"
+VERSION = "3.5"
 RELEASES_URL = "https://github.com/Wyzmic/Aobana/releases/latest"
 RELEASES_API = "https://api.github.com/repos/Wyzmic/Aobana/releases"
 LATEST_API = f"{RELEASES_API}/latest"
-RELEASES_TAG_URL = "https://github.com/Wyzmic/Aobana/releases/tag/v"
 update_info = {"checked": False, "latest": None, "release": None, "page_waiting": 0.0, "page_shown": 0.0}
 TERMUX = os.environ.get("AOBANA_TERMUX") == "1"
 SELF_UPDATE = TERMUX and os.environ.get("AOBANA_UPDATER") == "1"
@@ -134,18 +135,27 @@ def check_for_update():
         update_info["checked"] = True
 
 
-from aobana.search.media_tab import warm_media_library
+from aobana.search.media_tab import warm_media_library_at_start
+from aobana.search import foreground
 
 
 def start_background():
     from aobana.server import keep_awake
-    targets = [check_for_update, warm_ruby_lexicon, warm_media_library, library.move_encoding_backups,
-               result_cache.remove_disk_cache, keep_awake.clear_left]
+    # Before anything reads a database: a write cut off last time is undone first (library._roll_back_cut_write)
+    library.roll_back_cut_writes()
+    targets = [check_for_update, warm_ruby_lexicon, warm_media_library_at_start, library.move_encoding_backups,
+               result_cache.remove_disk_cache, keep_awake.clear_left, library.carry_kept_audio_names]
     if os.environ.get("AOBANA_CLIENT") == "reibun":
         update_info["checked"] = True
         targets = [warm_ruby_lexicon]
+    # The ones that compute wait while a page is being answered: a search asked as the server comes up
+    # goes first, and does for itself what it needs of them
     for target in targets:
         threading.Thread(target=target, daemon=True).start()
+
+def mapped_bytes(path, size):
+    return 0 if paths.on_removable_drive(path) else size
+
 
 def get_db():
     media = paths.media_state() if 'db_subs' not in g or 'db_epub' not in g else None
@@ -154,14 +164,14 @@ def get_db():
         g.db_subs = paths.open_index(subs_path, MEDIA_TABLES["subs"]) if media["subs"] else None
         if g.db_subs is not None:
             g.db_subs.row_factory = sqlite3.Row
-            g.db_subs.execute("PRAGMA mmap_size = 2147483648;")
+            g.db_subs.execute(f"PRAGMA mmap_size = {mapped_bytes(subs_path, 2147483648)};")
 
     if 'db_epub' not in g:
         epub_path = paths.epub_db()
         g.db_epub = paths.open_index(epub_path, MEDIA_TABLES["epub"]) if media["books"] else None
         if g.db_epub is not None:
             g.db_epub.row_factory = sqlite3.Row
-            g.db_epub.execute("PRAGMA mmap_size = 536870912;")
+            g.db_epub.execute(f"PRAGMA mmap_size = {mapped_bytes(epub_path, 536870912)};")
 
     return g.db_subs, g.db_epub
 
@@ -192,9 +202,28 @@ def get_audio_db():
     return g.db_audio
 
 
+def get_media_db(media):
+    if media in ('subs', 'epub'):
+        return get_db()[media == 'epub']
+    own = {'manga': get_manga_db, 'custom': get_custom_db, 'audio': get_audio_db}.get(media)
+    if own is not None:
+        return own()
+    key = f'db_{media}'
+    if key not in g:
+        conn = paths.open_index(paths.media_db(media), MEDIA_TABLES[media]) if paths.media_enabled(media) else None
+        if conn is not None:
+            conn.row_factory = sqlite3.Row
+        setattr(g, key, conn)
+    return g.get(key)
+
+
+# The media the registry adds: their connections are opened by get_media_db and closed with the five
+_ADDED_MEDIA = tuple(x["name"] for x in _MEDIA_EXTRA)
+
+
 @app.teardown_appcontext
 def close_db(error):
-    for name in ('db_subs', 'db_epub', 'db_manga', 'db_custom', 'db_audio'):
+    for name in ('db_subs', 'db_epub', 'db_manga', 'db_custom', 'db_audio') + tuple(f'db_{m}' for m in _ADDED_MEDIA):
         conn = g.pop(name, None)
         if conn is not None:
             conn.close()
@@ -275,11 +304,16 @@ def index():
     sort = parse_sort(request.args.get("sort", "recommended"))
     exact = request.args.get("exact", "")
     media = request.args.get("media", "all")
+    # The kept copy goes only to a browser whose cookie does not say it has its own (index.html)
+    has_own = request.cookies.get(f"aobana_kept_{PORT}") == "1"
     resp = make_response(render_template("index.html", q=q, sort=sort, exact=exact, media=media,
                                          boot=BOOT_ID, asset_v=_asset_v(), font_v=FONT_V,
                                          version=VERSION,
-                                         handoff=library.load_profile_handoff(PORT),
-                                         handoff_pending=library.handoff_pending_from(PORT),
+                                         handoff=browser_handoff.load_profile_handoff(PORT),
+                                         handoff_pending=browser_handoff.handoff_pending_from(PORT),
+                                         kept_keys=list(browser_handoff.BROWSER_KEPT_KEYS),
+                                         kept_copy=None if has_own else browser_handoff.load_browser_settings(),
+                                         kept_copy_exists=browser_handoff.has_browser_settings(),
                                          media_boot=_media_boot(), termux=ON_PHONE,
                                          known_words=_known_words_boot()))
     resp.headers["Cache-Control"] = "no-store"
@@ -295,20 +329,22 @@ def _known_words_boot():
 
 def _media_boot():
     setup = paths.setup_needed()
-    return {"on": paths.media_state(), "setup": setup,
+    return {"on": paths.media_state(), "setup": setup, "media": media_lists(),
             "defaults": {k: paths.default_media_folder(k) for k in paths.MEDIA_KINDS},
-            "folders": {"subs": paths.subs_dir(), "books": paths.books_dir(), "manga": paths.manga_dir(), "custom": paths.custom_dir(),
-                        "audio": paths.audio_dir()},
+            "folders": {k: next(iter(paths.media_roots(k)), None) for k in paths.MEDIA_KINDS},
             "picker": folder_picker.available(), "check_asked": library.check_asked(),
             "subtitle_tags": paths.subtitle_tags(), "search_audio_only": paths.search_audio_only(),
             "search_own_words": paths.search_own_words(),
+            "search_forms": paths.search_forms(),
+            "search_turns": paths.search_turns(),
+            "subtitle_tag_mode": paths.subtitle_tag_mode(),
             "line_pause": paths.line_pause(),
             "ffmpeg": paths.ffmpeg_path() is not None}
 
 
 def _media_connections(db_subs, db_epub):
     return {"subs": db_subs, "epub": db_epub, "manga": get_manga_db(), "custom": get_custom_db(),
-            "audio": get_audio_db()}
+            "audio": get_audio_db(), **{m: get_media_db(m) for m in _ADDED_MEDIA}}
 
 
 def _media_unavailable(media, dbs, db_epub=None, db_manga=None):
@@ -320,7 +356,7 @@ def _media_unavailable(media, dbs, db_epub=None, db_manga=None):
     return bool(wanted) and all(dbs.get(m) is None for m in wanted)
 
 
-SORTS = ("recommended", "random", "asc", "desc", "chrono")
+SORTS = ("recommended", "random", "asc", "desc", "chrono", "chrono_desc", "easy", "hard")
 _unknown_sorts = set()
 
 
@@ -341,6 +377,18 @@ def _local_authority(value, port):
     if not sep or not host:
         host, p = value, ""
     return host.lower() in _LOCAL_HOSTS and (p == "" or p == port)
+
+
+@app.before_request
+def _answering():
+    g.answering = True
+    foreground.begin()
+
+
+@app.teardown_request
+def _answered(error):
+    if g.pop("answering", None):
+        foreground.end()
 
 
 @app.before_request
@@ -431,6 +479,17 @@ def _require_page():
         abort(403)
 
 
+@app.after_request
+def _own_frame_only(response):
+    # Another website cannot show a page of this server inside its own, where a click lands on what it hides
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    return response
+
+
+def from_other_site():
+    return request.headers.get("Sec-Fetch-Site") == "cross-site"
+
+
 @app.errorhandler(sqlite3.OperationalError)
 def _index_busy(error):
     if index_busy(error):
@@ -449,17 +508,34 @@ DEBUG = paths.debug_mode()
 PORT = paths.server_port()
 app.config['TEMPLATES_AUTO_RELOAD'] = DEBUG
 
-from aobana.server import routes_search, routes_reader, routes_media, routes_library
-from aobana.server import routes_settings, routes_learn, routes_update
+# The routes a page asks every second or so: an answer that went well is not printed in the
+# terminal, which otherwise filled with the same lines. A failure, and every other request, is.
+QUIET_PATHS = frozenset(("/api/activity", "/api/search/progress", "/api/update", "/api/alive", "/api/alive/pages"))
+QUIET_GETS = frozenset(("/api/library", "/api/library/figures", "/api/library/pairs", "/api/index/status"))
+QUIET_EXACT_GETS = frozenset(("/api/library/analysis?status=1",))
+
+
+def quiet_request(method, path, code):
+    if str(code) not in ("200", "204"):
+        return False
+    if path.split("?", 1)[0] in QUIET_PATHS:
+        return True
+    return method == "GET" and (path.split("?", 1)[0] in QUIET_GETS or path in QUIET_EXACT_GETS)
+
+from aobana.server import routes_search, routes_lines, routes_media
+from aobana.server.reader import routes_reader
+from aobana.server.library import routes_library
+from aobana.server import routes_settings, routes_learn
+from aobana.server.update import routes_update
 from aobana.server import routes_audiobook
-from aobana.server import routes_export
+from aobana.server.export import routes_export
 
 if __name__ == "__main__":
     from werkzeug.serving import WSGIRequestHandler
 
     class _QuietRequestHandler(WSGIRequestHandler):
         def log_request(self, code="-", size="-"):
-            if str(code) in ("200", "204") and self.path.split("?", 1)[0] in ("/api/activity", "/api/search/progress", "/api/update", "/api/alive"):
+            if quiet_request(self.command, self.path, code):
                 return
             super().log_request(code, size)
 
@@ -467,10 +543,10 @@ if __name__ == "__main__":
         if sys.platform == "win32":
             try:
                 import ctypes
-                ctypes.windll.kernel32.SetConsoleTitleW("露草 / Aobana")
+                ctypes.windll.kernel32.SetConsoleTitleW("Aobana")
             except Exception:
                 pass
-        print(f"露草 / Aobana - http://127.0.0.1:{PORT}/")
+        print(f"Aobana - http://127.0.0.1:{PORT}/")
         print("Termux を閉じるとサーバーが止まります。 / Close Termux to stop the server." if TERMUX else
               "このウィンドウを閉じるとサーバーが止まります。 / Close this window to stop the server.")
     paths.make_source_folders()

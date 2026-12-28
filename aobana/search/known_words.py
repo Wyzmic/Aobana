@@ -1,3 +1,4 @@
+import copy
 import csv
 import hashlib
 import html
@@ -17,6 +18,10 @@ MAX_ROWS = 200_000
 MAX_ENTRY = 2_000
 ENVELOPE = 'aobana-known-words'
 ENVELOPE_VERSION = 1
+# A source imported with the ruby fixes (2: several readings, 3: the kana outside a ruby kept); older sources lack them.
+# The key is new with 3, so a notice dismissed for 2 shows again
+READINGS_VER = 3
+RUBY_NOTICE_KEY = 'known_readings_notice_dismissed'
 FORMATS = ('text', 'tsv', 'csv', 'jiten', 'migaku', 'reibun')
 JITEN_STATES = ('MASTERED', 'MATURE', 'YOUNG', 'BLACKLISTED')
 _LOCK = threading.RLock()
@@ -42,21 +47,39 @@ _ANKI_FURIGANA = re.compile(r' ?([^\s\[\]]+)\[([^\]]*)\]')
 _INVISIBLE = re.compile('[​‌‍⁠﻿­]')
 
 
+_KANA_HEAD = re.compile(r'[ぁ-ゖァ-ヺー]*')
+_TO_HIRAGANA = {code: code - 0x60 for code in range(ord('ァ'), ord('ヶ') + 1)}
+_BREAK = re.compile(r'<br\s*/?>|</(?:div|p)>', re.I)
+
+
+def _ruby_reading(m):
+    return ''.join(_RT.findall(m.group(1)) or [_TAG.sub('', m.group(1))])
+
+
+def _furigana_reading(m):
+    # The kana before a bracket's kanji is read as written: 食[た]べ物[もの] is たべもの. A bracket that
+    # begins with that kana and goes on gives the whole word's reading: お茶[おちゃ] is おちゃ, ビー玉[びーだま]
+    # びーだま, but お起[お]き is おおき
+    head, reading = _KANA_HEAD.match(m.group(1)).group(), m.group(2)
+    whole = len(reading) > len(head) and reading.translate(_TO_HIRAGANA).startswith(head.translate(_TO_HIRAGANA))
+    return ('' if whole or head == m.group(1) else head) + reading
+
+
 def clean_field(value):
     value = _SOUND.sub('', _RP.sub('', value or ''))
     reading = ''
-    rubies = _RUBY.findall(value)
-    if rubies:
-        reading = ''.join((_RT.findall(r) or [_TAG.sub('', r)])[0] for r in rubies)
+    if _RUBY.search(value):
+        # Every <rt> of a ruby, in order: per-character ruby (漢<rt>かん</rt>字<rt>じ</rt>) is one word;
+        # the kana between the rubies is kept (<ruby>好<rt>す</rt></ruby>く is すく)
+        if any(_ruby_reading(m) for m in _RUBY.finditer(value)):
+            reading = _RUBY.sub(_ruby_reading, value)
         value = _RUBY.sub(lambda m: _RT.sub('', m.group(1)), value)
-    furigana = _ANKI_FURIGANA.findall(value)
-    if furigana and not reading:
-        reading = ''.join(r for _, r in furigana)
+    if not reading and _ANKI_FURIGANA.search(value):
+        reading = _ANKI_FURIGANA.sub(_furigana_reading, value)
         value = _ANKI_FURIGANA.sub(lambda m: m.group(1), value)
-    value = re.sub(r'<br\s*/?>|</(?:div|p)>', ' ', value, flags=re.I)
-    value = html.unescape(_TAG.sub('', value))
+    value = html.unescape(_TAG.sub('', _BREAK.sub(' ', value)))
     expression = ' '.join(_INVISIBLE.sub('', value).split())
-    reading = ' '.join(html.unescape(_TAG.sub('', reading)).split())
+    reading = ' '.join(_INVISIBLE.sub('', html.unescape(_TAG.sub('', _BREAK.sub(' ', reading)))).split())
     return expression, reading
 
 
@@ -183,7 +206,9 @@ def read_list(data, filename='', fmt=None, column=None, reading_column=None, hea
                 continue
             expression, reading = clean_field(r[column])
             if reading_column is not None and reading_column < len(r) and not reading:
-                reading = clean_field(r[reading_column])[0]
+                # A reading field with furigana gives its kana, else the field as written
+                written, read = clean_field(r[reading_column])
+                reading = read or written
             entries.append((expression, reading))
     elif fmt == 'jiten':
         bad = set(states) - set(JITEN_STATES)
@@ -255,11 +280,15 @@ def _sources_dir():
 def _write_json(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8', newline='\n') as fh:
-        json.dump(data, fh, ensure_ascii=False)
-        fh.flush()
-        os.fsync(fh.fileno())
-    paths.replace_file(tmp, path)
+    try:
+        with open(tmp, 'w', encoding='utf-8', newline='\n') as fh:
+            json.dump(data, fh, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        paths.replace_file(tmp, path)
+    except BaseException:
+        paths.discard(tmp)
+        raise
 
 
 def _read_sources():
@@ -271,13 +300,46 @@ def _read_sources():
     for name in names:
         if not name.endswith('.json'):
             continue
+        # A list that cannot be read for a moment raises (FileBusy): skipping it would compile the
+        # snapshot without its words
         try:
-            with open(os.path.join(_sources_dir(), name), encoding='utf-8') as fh:
-                data = json.load(fh)
-            if data.get('schema') == ENVELOPE and data.get('id') == name[:-5]:
+            data = json.loads(paths.read_text(os.path.join(_sources_dir(), name), encoding='utf-8') or 'null')
+            if isinstance(data, dict) and data.get('schema') == ENVELOPE and data.get('id') == name[:-5]:
                 out.append(data)
-        except (OSError, ValueError):
+        except ValueError:
             continue
+    return out
+
+
+# A list's name stands before its words: read from what is left of the file
+_NAME_RE = re.compile(r'"name"\s*:\s*("(?:[^"\\]|\\.)*")')
+
+
+def damaged_lists():
+    out = []
+    try:
+        names = sorted(os.listdir(_sources_dir()))
+    except FileNotFoundError:
+        return out
+    for name in names:
+        if not name.endswith('.json') or not _ID.fullmatch(name[:-5]):
+            continue
+        text = ''
+        try:
+            with open(os.path.join(_sources_dir(), name), 'rb') as fh:
+                text = fh.read().decode('utf-8', 'replace')
+            if isinstance(json.loads(text), dict):
+                continue
+        except OSError:
+            continue
+        except ValueError:
+            pass
+        found = _NAME_RE.search(text)
+        try:
+            label = json.loads(found[1]) if found else ''
+        except ValueError:
+            label = ''
+        out.append({'id': name[:-5], 'name': label or name})
     return out
 
 
@@ -304,7 +366,7 @@ def import_list(data, filename='', name='', origin='file', replace=None, **optio
                   'origin': origin, 'format': got['format'], 'imported': stamp,
                   'meta': got['meta'], 'column': got['column'], 'reading_column': got['reading_column'],
                   'entries': [[e, r] for e, r in got['entries']],
-                  'policy': iplusone.POLICY, 'units': units}
+                  'policy': iplusone.POLICY, 'units': units, 'readings_ver': READINGS_VER}
         _write_json(os.path.join(_sources_dir(), sid + '.json'), record)
         rebuild()
         return _summary(record)
@@ -352,14 +414,89 @@ def rebuild():
             return None
         singles = {u[0] for u in units if len(u) == 1}
         phrases = sorted(u for u in units if len(u) > 1)
-        digest = hashlib.sha256(json.dumps([iplusone.POLICY, sorted(units)], ensure_ascii=False).encode('utf-8'))
-        vocab = iplusone.Vocabulary(singles, phrases, digest.hexdigest()[:16], len(units))
+        kana_on, kana_single = paths.known_kana(), paths.known_kana_single()
+        kana = sorted(iplusone.kana_spellings(singles, kana_single)) if kana_on else []
+        digest = hashlib.sha256(json.dumps([iplusone.POLICY, sorted(units)] + ([['kana', kana]] if kana else []),
+                                           ensure_ascii=False).encode('utf-8'))
+        vocab = iplusone.Vocabulary(singles | set(kana), phrases, digest.hexdigest()[:16], len(units), len(kana),
+                                    (kana_on, kana_single))
         iplusone.save_snapshot(vocab)
         return vocab
 
 
+def set_kana(value, single=False):
+    if not isinstance(value, bool) or not isinstance(single, bool):
+        return 'bad_known_kana'
+    key = 'known_kana_single' if single else 'known_kana'
+    default = not single
+
+    def change(cfg):
+        if value == default:
+            cfg.pop(key, None)
+        else:
+            cfg[key] = value
+    error = paths.update_config(change)
+    if not error:
+        rebuild()
+    return error
+
+
+def ruby_notice_lists(records=None):
+    if paths.load_config().get(RUBY_NOTICE_KEY):
+        return []
+    # A list with no reading at all is untouched by the fix, so it never asks for a re-import
+    return [rec.get('name') or rec.get('id') for rec in (_read_sources() if records is None else records)
+            if rec.get('readings_ver') != READINGS_VER
+            and any(len(e) > 1 and e[1] for e in rec.get('entries') or ())]
+
+
+def ruby_notice_due():
+    return bool(ruby_notice_lists())
+
+
+def dismiss_ruby_notice():
+    def change(cfg):
+        cfg[RUBY_NOTICE_KEY] = True
+    return paths.update_config(change)
+
+
+# What the page is told of the lists, kept while their files are as they were: every page asked for it, and
+# read each list three times
+_TOLD = {}
+
+
+def _lists_state():
+    try:
+        with os.scandir(_sources_dir()) as found:
+            names = sorted(entry.name for entry in found if entry.name.endswith('.json'))
+        stats = [os.stat(os.path.join(_sources_dir(), name)) for name in names]
+    except FileNotFoundError:
+        return ()
+    except OSError:
+        return None
+    return tuple((name, stat.st_mtime_ns, stat.st_size) for name, stat in zip(names, stats))
+
+
+def _told():
+    key = (_sources_dir(), _lists_state(), bool(paths.load_config().get(RUBY_NOTICE_KEY)))
+    got = _TOLD.get(key)
+    if got is None:
+        records = _read_sources()
+        got = ([_summary(rec) for rec in records], ruby_notice_lists(records), damaged_lists())
+        # Kept only if no file changed or was held by another program meanwhile
+        if key[1] is not None and key[1] == _lists_state() and len(got[0]) + len(got[2]) == len(key[1]):
+            _TOLD.clear()
+            _TOLD[key] = got
+    return copy.deepcopy(got)
+
+
 def status():
     vocab = iplusone.current()
+    lists, old_lists, damaged = _told()
     return {'available': vocab is not None, 'words': vocab.entries if vocab else 0,
-            'fingerprint': vocab.fingerprint if vocab else '', 'sources': sources(),
+            'kana': paths.known_kana(), 'kana_single': paths.known_kana_single(), 'kana_words': vocab.kana if vocab else 0,
+            'fingerprint': vocab.fingerprint if vocab else '', 'sources': lists, 'damaged': damaged,
+            'ruby_notice': bool(old_lists),
+            # The notice names the lists to import again
+            'ruby_lists': old_lists,
             'formats': list(FORMATS), 'envelope': {'schema': ENVELOPE, 'version': ENVELOPE_VERSION}}

@@ -12,25 +12,39 @@
       clearTimeout(activityTimer);
       let a = null;
       try { a = await fetch('/api/activity').then(r => r.json()); } catch (e) {}
-      if (a) renderNotices(a.notices || []);
-      if (a) renderCoverageNotice(a.coverage);
-      if (a) {
-        const wasBusy = activityBusy;
-        const cov = a.coverage || {};
-        activityBusy = !!(a.index || a.check || a.figures || cov.running || cov.blocked);
-        if (activityBusy && !wasBusy) wakeOtherTabs();
+      // A drawing error must not leave the poll marked running: every later poll was dropped
+      try {
+        if (a) renderNotices(a.notices || []);
+        if (a) renderCoverageNotice(a.coverage);
+        if (a) {
+          const wasBusy = activityBusy;
+          const cov = a.coverage || {};
+          activityBusy = !!(a.index || a.check || a.figures || cov.running || cov.blocked);
+          if (activityBusy && !wasBusy) wakeOtherTabs();
+          // A run ended: the Library's and Saved's dots follow what it left
+          if (wasBusy && !activityBusy) refreshAttention();
+        }
+      } finally {
+        activityPolling = false;
       }
-      activityPolling = false;
       if (activityBusy || activityAgain) activityTimer = setTimeout(pollActivity, 1000);
       activityAgain = false;
     }
     function noticeText(n) {
+      // A saved file of settings or answers that did not read, taken back as far as it could be
+      if (n.kind === 'repaired') {
+        const kept = n.bad ? t('notice_repaired_kept', { bad: n.bad }) : t('notice_repaired_not_kept');
+        return `${t(`notice_repaired_${n.source}`, { file: n.file })}${LANG === 'ja' ? '' : ' '}${kept}`;
+      }
       const state = n.error ? '_error' : (n.stopped ? '_stopped' : '');
       return t(`notice_${n.kind}${n.kind === 'figures' ? '' : state}`, { time: fmtDuration(n.seconds) });
     }
     function renderNotices(list) {
       const box = document.getElementById('task-notices');
-      const html = list.map(n => `<div class="task-notice${n.error ? ' warn' : ''}" role="status">
+      // A focused window polls on 'focus', which can come before the page's body is read: the box is
+      // not there yet, and DOMContentLoaded's poll draws the notices
+      if (!box) return;
+      const html = list.map(n => `<div class="task-notice${n.error || n.stopped || n.kind === 'repaired' ? ' warn' : ''}" role="status">
           <span>${esc(noticeText(n))}</span>
           <button class="btn" type="button" onclick="dismissNotice(${Number(n.id)}, this)">${esc(t('close'))}</button>
         </div>`).join('');
@@ -64,10 +78,12 @@
       if (!state) { if (box) box.remove(); return; }
       if (!box || box.dataset.state !== state) {
         if (!box) {
+          const stack = document.getElementById('task-stack');
+          if (!stack) return;
           box = document.createElement('div');
           box.id = 'coverage-notice';
           box.setAttribute('role', 'status');
-          document.getElementById('task-stack').appendChild(box);
+          stack.appendChild(box);
         }
         box.dataset.state = state;
         box.className = 'task-notice' + (cov.blocked ? ' warn' : '');
@@ -90,13 +106,20 @@
     }
     async function dismissNotice(id, btn) {
       btn.closest('.task-notice').remove();
-      delete document.getElementById('task-notices').dataset.html;
+      const box = document.getElementById('task-notices');
+      if (box) delete box.dataset.html;
       const result = await apiPost('/api/activity/dismiss', { id }).catch(() => null);
       if (result) wakeOtherTabs();
     }
     document.addEventListener('DOMContentLoaded', pollActivity);
     window.addEventListener('focus', pollActivity);
-    window.addEventListener('storage', e => { if (e.key === ACTIVITY_WAKE_KEY) pollActivity(); });
+    window.addEventListener('storage', e => {
+      if (e.key === ACTIVITY_WAKE_KEY) pollActivity();
+      else if (e.key === NEWS_KEY || e.key === ATTENTION_KEY) {
+        if (e.key === ATTENTION_KEY) { try { Object.assign(attention, JSON.parse(store.get(ATTENTION_KEY) || '{}')); } catch (err) {} }
+        drawTabDots();
+      }
+    });
 
     function openWelcome() {
       const m = document.getElementById('welcome-modal');
@@ -177,60 +200,239 @@
         return;
       }
       store.set('welcomed', '1');
-      store.set('reindex_told', APP_VERSION);
       store.set('seen_version', APP_VERSION);
+      store.set('news_from', APP_VERSION);
       store.del('setup_again');
       window.location.href = goGuide ? '/?tab=guide' : '/?tab=library';
     }
     function closeWelcome(goGuide) {
       store.set('welcomed', '1');
-      store.set('reindex_told', APP_VERSION);
       store.set('seen_version', APP_VERSION);
+      // A new user indexes with this version and is told of nothing it already has
+      store.set('news_from', APP_VERSION);
       document.getElementById('welcome-modal').classList.remove('open');
       document.documentElement.style.overflow = '';
       if (goGuide) window.location.href = '/?tab=guide';
       else checkForUpdate();
     }
 
-    async function checkReindex() {
+    // A dot beside a tab's name. Yellow while something there is waiting to be done, until it is:
+    // files to read again or tables to build (Library), favourites a re-index could not find
+    // (Saved). Blue for what this version adds there, until all of it has been seen, the tab open
+    // or not; inside, each new thing has a blue dot of its own, kept until the page is left. A thing
+    // is seen once it has been on screen for a second (the Guide's once scrolled through, guide.js
+    // guideNewsWatch). A user who starts on a version is told of nothing it already had.
+    // What each version adds: its tab, the name its element carries (data-new), the version, and in
+    // Settings the pane it is on. A rewritten Guide section is new again under the newer version.
+    const NEWS = [
+      { tab: 'settings', id: 'forms', v: '3.5', pane: 'general' },
+      { tab: 'settings', id: 'known_kana', v: '3.5', pane: 'data' },
+      { tab: 'guide', id: 'search', v: '3.5' },
+      { tab: 'guide', id: 'known', v: '3.5' },
+      { tab: 'guide', id: 'cards', v: '3.5' },
+      { tab: 'guide', id: 'media', v: '3.5' },
+      { tab: 'guide', id: 'reader', v: '3.5' },
+      { tab: 'guide', id: 'keys', v: '3.5' },
+    ];
+    const NEWS_KEY = 'aobana_news';
+    function versionAfter(a, b) {
+      const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
+      for (let i = 0; i < Math.max(x.length, y.length); i++) {
+        if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+      }
+      return false;
+    }
+    // What this page saw, kept here too: where the browser keeps nothing, a dot still goes once seen
+    const newsSeenHere = new Set();
+    function newsState() {
+      let s = null;
+      try { s = JSON.parse(store.get(NEWS_KEY) || 'null'); } catch (e) {}
+      const seen = new Set((s && s.seen) || []);
+      newsSeenHere.forEach(k => seen.add(k));
+      return { seen };
+    }
+    function newsSave(s) {
+      s.seen.forEach(k => newsSeenHere.add(k));
+      store.set(NEWS_KEY, JSON.stringify({ seen: [...s.seen] }));
+    }
+    // The version a returning user came from, kept from its first start on a version that has the
+    // dots; a new user's is the version it started on (closeWelcome, finishSetup). One that ran this
+    // version, went back to an older one and updates again came from the older one
+    function newsFrom() {
+      const from = store.get('news_from'), seen = store.get('seen_version') || '0';
+      if (store.get('welcomed') === '1' && (from === null || (seen !== '0' && versionAfter(from, seen)))) store.set('news_from', seen);
+      return store.get('news_from');
+    }
+    // An element's name (tab:id), and what is kept as seen: the name with its version, so a thing
+    // rewritten in a later version is new again
+    const newsKey = item => item.tab + ':' + item.id;
+    const newsSeenKey = item => newsKey(item) + '@' + item.v;
+    function newsItems(s) {
+      const from = newsFrom();
+      if (from === null) return [];
+      return NEWS.filter(item => versionAfter(item.v, from) && !s.seen.has(newsSeenKey(item)));
+    }
+    // What was new when the page opened: its dots stay until the page is left, even once seen
+    let newsAtLoad = null;
+    function newsNow() {
+      if (!newsAtLoad) {
+        const s = newsState();
+        newsAtLoad = new Set(newsItems(s).map(newsKey));
+      }
+      return newsAtLoad;
+    }
+    // A tab, or a pane of Settings, keeps its dot until all that is new there has been seen, not
+    // just opened, and the one open too: it goes as the last thing is seen
+    function newsTabHas(tab, s) {
+      return newsItems(s).some(item => item.tab === tab);
+    }
+    function newsPaneHas(pane) {
+      return newsItems(newsState()).some(item => item.pane === pane);
+    }
+    function newsSeen(key) {
+      const s = newsState();
+      const keys = NEWS.filter(item => newsKey(item) === key).map(newsSeenKey);
+      if (keys.every(k => s.seen.has(k))) return;
+      keys.forEach(k => s.seen.add(k));
+      newsSave(s);
+      drawTabDots();
+      // Only the blue dot goes; the Data pane's yellow one (an old known-word list) stays, as settings.js draws it
+      document.querySelectorAll('.set-tab[data-tab-key]').forEach(b => {
+        if (newsPaneHas(b.dataset.tabKey)) return;
+        const dot = b.querySelector('.tab-dot.new');
+        if (!dot) return;
+        if (b.dataset.tabKey === 'data' && typeof attention !== 'undefined' && attention.settings) dot.className = 'tab-dot warn';
+        else dot.remove();
+      });
+    }
+    function newsDotHtml() {
+      return `<span class="news-dot" role="img" aria-label="${esc(t('dot_new'))}" title="${esc(t('dot_new'))}"></span>`;
+    }
+    // Each element of `root` named in NEWS and new at the page's start gets its dot, and counts as
+    // seen once it has been on screen for a second (with `watch`; the Guide counts its own)
+    let newsWatch = null;
+    function newsMark(root, watch = true) {
+      if (!root) return;
+      const now = newsNow();
+      root.querySelectorAll('[data-new]').forEach(el => {
+        const key = TAB + ':' + el.dataset.new;
+        if (!now.has(key) || el.querySelector(':scope > .news-dot')) return;
+        el.insertAdjacentHTML('beforeend', newsDotHtml());
+        if (!watch) return;
+        if (!('IntersectionObserver' in window)) { newsSeen(key); return; }
+        if (!newsWatch) newsWatch = new IntersectionObserver(entries => entries.forEach(e => {
+          clearTimeout(e.target._newsTimer);
+          if (e.isIntersecting) e.target._newsTimer = setTimeout(() => {
+            newsSeen(TAB + ':' + e.target.dataset.new);
+            newsWatch.unobserve(e.target);
+          }, 1000);
+        }), { threshold: 0.6 });
+        newsWatch.observe(el);
+      });
+    }
+
+    // Yellow: the Library while files wait to be read again or tables to be built, Saved while a
+    // favourite is not found in the index (favorites.js relocateSaved marks it changed)
+    // Kept from the last answer, so the dots are drawn before the page first shows: drawn after the
+    // server's answer, they pushed the tabs to their right aside a second after every load
+    const ATTENTION_KEY = 'aobana_attention';
+    const attention = { library: false, saved: false, settings: false, tablesOnly: false };
+    try { Object.assign(attention, JSON.parse(store.get(ATTENTION_KEY) || '{}')); } catch (e) {}
+    function keepAttention() { store.set(ATTENTION_KEY, JSON.stringify(attention)); }
+    function libraryWaits(lib) {
+      // The Library's own list (settings.js tablesWaiting): the tab's dot and the line under the
+      // index state's light for the same tables
+      const tables = tablesWarn(tablesWaiting(lib));
+      const outdated = outdatedMedia(lib).length > 0;
+      const checkStale = !!lib.check_stale;
+      // Index library builds the tables too: with files to read again, the Library's first line says so
+      attention.tablesOnly = tables && !outdated && !checkStale;
+      // A count that failed is unknown: the dot keeps what the last answer said, never cleared by it
+      if (!(tables || outdated || checkStale) && outdatedUnknown(lib)) return attention.library;
+      return tables || outdated || checkStale;
+    }
+    function savedWaits() {
+      try { return loadSavedSentences().some(s => s.changed); } catch (e) { return false; }
+    }
+    async function refreshAttention() {
       let lib = null;
-      try { lib = await fetch('/api/library/outdated').then(r => r.json()); } catch (e) {}
-      // An index run holds a database: asked again at the next start, the version not marked told
-      if (lib && lib.busy) { checkForUpdate(); return; }
-      const outdated = lib ? outdatedMedia(lib) : [];
-      if (store.get('reindex_told') !== APP_VERSION) {
-        store.set('reindex_told', APP_VERSION);
-        if (outdated.length) {
-          const m = document.getElementById('reindex-modal');
-          const media = MEDIA_ON.subs && (lib.subs_tables || []).includes('source_ranges');
-          m.querySelector('#reindex-body').innerHTML = t('reindex_body') + (media ? ' ' + t('reindex_media') : '');
-          m.classList.add('open');
-          document.documentElement.style.overflow = 'hidden';
-          return;
+      try { lib = await fetch('/api/library/outdated').then(okJson); } catch (e) {}
+      if (lib) {
+        attention.library = libraryWaits(lib);
+        attention.settings = !!lib.ruby_notice;
+      }
+      attention.saved = savedWaits();
+      keepAttention();
+      drawTabDots();
+      if (typeof renderSettingsTabs === 'function' && TAB === 'settings') renderSettingsTabs();
+      // An index run moved the lines: the favourites are found again here, on any tab, once per
+      // change of the databases, so Saved's dot says what that run left behind
+      if (lib && lib.stamp && store.get('fav_stamp') !== String(lib.stamp)) {
+        const stamp = String(lib.stamp);
+        // お気に入り open on screen is found again too, but not under a note being written or ticks
+        // being picked: the stamp then waits, and the next check finds them
+        const onFavPane = TAB === 'saved' && typeof savedPaneOpen !== 'undefined' && savedPaneOpen === 'favorites';
+        if (onFavPane && ((typeof savedNoteEditing !== 'undefined' && savedNoteEditing)
+            || (typeof savedNoteAsking !== 'undefined' && savedNoteAsking) || (typeof favPicking !== 'undefined' && favPicking))) return;
+        if (typeof savedSentences !== 'undefined' && savedSentences.length) {
+          const ok = await relocateSaved().catch(() => false);
+          if (ok === false) return;
         }
+        store.set('fav_stamp', stamp);
+        savedDotUpdate();
       }
-      const tables = lib ? [['subs', lib.subs_tables], ['epub', lib.books_tables], ['manga', lib.manga_tables], ['audio', lib.audio_tables], ['custom', lib.custom_tables]]
-        .flatMap(([kind, missing]) => MEDIA_ON[kind] ? (missing || []).filter(m => m === 'repeats' || (m === 'kanji' && kind !== 'custom')) : []) : [];
-      if (tables.length && !outdated.length && store.get('tables_told') !== APP_VERSION) {
-        store.set('tables_told', APP_VERSION);
-        document.getElementById('tables-body').innerHTML = t('tables_body', { why: tablesWhy(tables) });
-        document.getElementById('tables-modal').classList.add('open');
-        document.documentElement.style.overflow = 'hidden';
-        return;
-      }
-      checkForUpdate();
     }
-    function closeReindex(goLibrary) {
-      document.getElementById('reindex-modal').classList.remove('open');
-      document.documentElement.style.overflow = '';
-      if (goLibrary) window.location.href = '/?tab=library';
-      else checkForUpdate();
+    // Puts `kind`'s dot on `el` ('' takes it away); true when one came or went
+    function setDot(el, kind) {
+      let dot = el.querySelector(':scope > .tab-dot');
+      if (!kind) { if (dot) dot.remove(); return !!dot; }
+      const came = !dot;
+      if (came) { dot = document.createElement('span'); dot.setAttribute('aria-hidden', 'true'); el.append(dot); }
+      dot.className = 'tab-dot ' + kind;
+      return came;
     }
-    function closeTables(goLibrary) {
-      document.getElementById('tables-modal').classList.remove('open');
-      document.documentElement.style.overflow = '';
-      if (goLibrary) window.location.href = '/?tab=library&focus=optimize';
-      else checkForUpdate();
+    function drawTabDots(refit = true) {
+      const s = newsState();
+      let moved = false;
+      document.querySelectorAll('.nav-tab[data-tab]').forEach(a => {
+        const tab = a.dataset.tab;
+        // Settings' yellow ruby notice shows after the blue "new" dot clears; other tabs keep yellow first
+        const kind = tab === 'settings'
+          ? (newsTabHas(tab, s) ? 'new' : (attention[tab] ? 'warn' : ''))
+          : (attention[tab] ? 'warn' : (newsTabHas(tab, s) ? 'new' : ''));
+        a.setAttribute('aria-label', t('tab_' + tab) + (kind ? t(kind === 'warn' ? 'dot_warn_aria' : 'dot_new_aria') : ''));
+        if (setDot(a, kind)) moved = true;
+        if (tab === 'library') a.href = attention.tablesOnly ? '/?tab=library&focus=optimize' : '/?tab=library';
+      });
+      // A dot widens its tab: the bar measures its stages again
+      if (moved && refit && typeof refitTopbar === 'function') refitTopbar();
+      drawMenuDot();
+    }
+    // A tab in the ☰ drawer: the ☰ carries its dot, yellow before blue (app.js applyTopbarStage)
+    function drawMenuDot() {
+      const menu = document.getElementById('menu-btn');
+      if (!menu) return;
+      const dots = [...document.querySelectorAll('.menu-tabs .nav-tab > .tab-dot')];
+      setDot(menu, dots.some(d => d.classList.contains('warn')) ? 'warn' : dots.length ? 'new' : '');
+    }
+    // Saved's dot after its list changed (favorites.js relocateSaved, showSavedSentences)
+    function savedDotUpdate() {
+      const now = savedWaits();
+      if (now === attention.saved) return;
+      attention.saved = now;
+      keepAttention();
+      drawTabDots();
+    }
+    // Right after the top bar is read (index.html), before the page first shows: the bar is measured
+    // with its dots in place (app.js fitTopbar), so nothing moves when the page is ready
+    function earlyTabDots() {
+      newsNow();
+      drawTabDots(false);
+    }
+    // Once the page is ready: the labels again (the page's own words replace them), then the server
+    function startTabDots() {
+      drawTabDots();
+      refreshAttention();
     }
 
 
@@ -285,17 +487,31 @@
       const from = updateInfo && updateInfo.current;
       try {
         const r = await fetch('/api/update/apply', { method: 'POST', headers: API_HEADERS });
-        if (!r.ok) return;
+        if (!r.ok) {
+          if (r.status === 409) m.querySelector('#update-more').textContent = t('update_moving');
+          return;
+        }
       } catch (e) { return; }
       m.querySelector('#update-more').textContent = t('update_running');
       m.querySelectorAll('.btns .btn').forEach(b => { b.hidden = true; });
+      // Down and back with the same version: the old one was started again
+      let wentDown = false;
       for (;;) {
-        await new Promise(r => setTimeout(r, 3000));
+        await new Promise(r => setTimeout(r, 1000));
         try {
           const info = await (await fetch('/api/update', { cache: 'no-store' })).json();
           if (info.current !== from) { location.reload(); return; }
-        } catch (e) {}
+          if (wentDown) return updateFailed();
+        } catch (e) { wentDown = true; }
       }
+    }
+    function updateFailed() {
+      const m = document.getElementById('update-modal');
+      m.querySelector('#update-more').textContent = t('update_failed');
+      m.querySelectorAll('.btns .btn').forEach(b => { b.hidden = true; });
+      const link = m.querySelector('#update-link');
+      link.hidden = false;
+      link.classList.add('primary');
     }
 
     async function applyAutoUpdate() {
@@ -304,13 +520,10 @@
       const from = updateInfo && updateInfo.current;
       const failed = () => {
         bar.hidden = true;
-        more.textContent = t('update_failed');
-        m.querySelectorAll('.btns .btn').forEach(b => { b.hidden = true; });
-        const link = m.querySelector('#update-link');
-        link.hidden = false;
-        link.classList.add('primary');
+        updateFailed();
       };
       const res = await apiPost('/api/update/apply', { lang: LANG }).catch(() => ({ error: 'network' }));
+      if (res.error === 'moving') { more.textContent = t('update_moving'); return; }
       if (res.error) return failed();
       m.querySelectorAll('.btns .btn').forEach(b => { b.hidden = true; });
       bar.hidden = false; bar.value = 0;
@@ -338,35 +551,13 @@
       }
     }
 
+    // The first page a browser opens on a new version shows a window with that version's main changes,
+    // from the changelog Aobana ships, so with no network too. The Guide's 変更履歴 opens the whole
+    // changelog, this version at the top; no dot marks it
     const APP_VERSION = (document.querySelector('meta[name="aobana-version"]') || {}).content || '';
-    function checkWhatsNew() {
-      if (!APP_VERSION || store.get('seen_version') === APP_VERSION) return false;
-      store.set('seen_version', APP_VERSION);
-      openWhatsNew();
-      return true;
-    }
     function mdInline(s) {
       return esc(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>')
         .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '$1');
-    }
-    async function openWhatsNew() {
-      const m = document.getElementById('whatsnew-modal');
-      m.querySelector('#whatsnew-title').textContent = t('whatsnew_title', { version: APP_VERSION });
-      m.querySelector('#whatsnew-sub').hidden = true;
-      m.classList.add('open');
-      document.documentElement.style.overflow = 'hidden';
-      let notes = null;
-      try { notes = await (await fetch('/api/release-notes')).json(); } catch (e) {}
-      const items = (notes && notes.notable) || [];
-      m.querySelector('#whatsnew-list').innerHTML = items.map(s => `<li>${mdInline(s)}</li>`).join('');
-      m.querySelector('#whatsnew-sub').hidden = !items.length;
-      m.querySelector('#whatsnew-none').hidden = !!items.length;
-    }
-    let afterChangelog = null;
-    function whatsNewToChangelog() {
-      document.getElementById('whatsnew-modal').classList.remove('open');
-      afterChangelog = afterWhatsNew;
-      openChangelog();
     }
     function mdChangelog(text) {
       const out = []; let item = null, para = null;
@@ -388,31 +579,65 @@
       flush(); if (inList) out.push('</ul>');
       return out.join('');
     }
+    // A version's main changes: the items at the top of its section, before the first heading in bold
+    function mainChanges(text, version) {
+      const out = []; let here = false, item = null;
+      for (const line of text.split(/\r?\n/)) {
+        if (line.startsWith('## ')) { if (here) break; here = line.slice(3).split(':')[0].trim() === version; continue; }
+        if (!here) continue;
+        if (line.startsWith('- ')) { if (item !== null) out.push(item); item = line.slice(2).trim(); }
+        else if (/^\*\*[^*]+\*\*\s*$/.test(line) || (line.startsWith('#') && (out.length || item !== null))) break;
+        else if (item !== null && line.trim()) item += ' ' + line.trim();
+      }
+      if (item !== null) out.push(item);
+      return out;
+    }
+    // Without an answer no window opens, and the next page asks again
+    async function checkWhatsNew() {
+      if (!APP_VERSION || store.get('seen_version') === APP_VERSION) return checkForUpdate();
+      let data = null;
+      try { data = await okJson(await fetch('/api/changelog')); } catch (e) {}
+      const items = data && data.text ? mainChanges(data.text, APP_VERSION) : [];
+      // With two tabs open it waits for the one on screen; the other then finds this version seen
+      if (items.length) await whenShown(null, true);
+      if (store.get('seen_version') === APP_VERSION) return checkForUpdate();
+      if (!items.length) return checkForUpdate();
+      store.set('seen_version', APP_VERSION);
+      const m = document.getElementById('whatsnew-modal');
+      m.querySelector('#whatsnew-title').textContent = t('whatsnew_title', { version: APP_VERSION });
+      m.querySelector('#whatsnew-list').innerHTML = items.map(s => `<li>${mdInline(s)}</li>`).join('');
+      m.classList.add('open');
+      document.documentElement.style.overflow = 'hidden';
+    }
+    function closeWhatsNew() {
+      document.getElementById('whatsnew-modal').classList.remove('open');
+      document.documentElement.style.overflow = '';
+      checkForUpdate();
+    }
+    let changelogFromNews = false;
+    function whatsNewToChangelog() {
+      changelogFromNews = true;
+      openChangelog().then(() => document.getElementById('whatsnew-modal').classList.remove('open'));
+    }
     async function openChangelog() {
+      store.set('seen_version', APP_VERSION);
       const m = document.getElementById('changelog-modal');
       m.querySelector('#changelog-body').innerHTML = '';
       m.querySelector('#changelog-lang').hidden = !t('changelog_lang');
-      m.classList.add('open');
-      document.documentElement.style.overflow = 'hidden';
+      const pressed = performance.now();
+      // It opens with its text in it, at its full height; without it only once the answer has taken 0.4 s
+      const open = () => { m.classList.add('open'); document.documentElement.style.overflow = 'hidden'; };
+      const slow = setTimeout(open, 400);
       let data = null;
       try { data = await (await fetch('/api/changelog')).json(); } catch (e) {}
       m.querySelector('#changelog-body').innerHTML = data && data.text
         ? mdChangelog(data.text) : `<p>${esc(t('changelog_none'))}</p>`;
       if (data && data.url) m.querySelector('#changelog-more').href = data.url;
+      if (!m.classList.contains('open') && performance.now() - pressed < 400) { clearTimeout(slow); open(); }
     }
     function closeChangelog() {
       document.getElementById('changelog-modal').classList.remove('open');
       document.documentElement.style.overflow = '';
-      const next = afterChangelog;
-      afterChangelog = null;
-      if (next) next();
-    }
-    function closeWhatsNew() {
-      document.getElementById('whatsnew-modal').classList.remove('open');
-      document.documentElement.style.overflow = '';
-      afterWhatsNew();
-    }
-    function afterWhatsNew() {
-      checkReindex();
+      if (changelogFromNews) { changelogFromNews = false; checkForUpdate(); }
     }
 

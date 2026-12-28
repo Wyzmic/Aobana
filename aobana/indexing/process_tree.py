@@ -29,7 +29,9 @@ class WindowsJob:
         info = Limits()
         info.basic.flags = 0x2000
         if not self.handle or not self.k.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
-            raise ctypes.WinError(ctypes.get_last_error())
+            err = ctypes.get_last_error()
+            self.close()
+            raise ctypes.WinError(err)
     def attach(self, proc):
         if not self.k.AssignProcessToJobObject(self.handle, int(proc._handle)):
             raise ctypes.WinError(ctypes.get_last_error())
@@ -58,18 +60,19 @@ class OwnedProcess:
         args = dict(cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     stdin=subprocess.PIPE, encoding='utf-8', errors='replace')
         args['env'] = dict(env, AOBANA_RUN_CHILD='1')
-        if self.job:
-            args['creationflags'] = subprocess.CREATE_NO_WINDOW
-            gate = "import sys; sys.stdin.read(1); "
-        else:
-            read, self.lifetime = os.pipe()
-            args.update(start_new_session=True, pass_fds=(read,))
-            gate = f"from aobana.indexing.process_tree import parent_watch; parent_watch({read}); "
-        cmd = list(cmd)
-        bootstrap = cmd[2]
-        pos = bootstrap.index('runpy.run_module')
-        cmd[2] = bootstrap[:pos] + gate + bootstrap[pos:]
+        read = None
         try:
+            if self.job:
+                args['creationflags'] = subprocess.CREATE_NO_WINDOW
+                gate = "import sys; sys.stdin.read(1); "
+            else:
+                read, self.lifetime = os.pipe()
+                args.update(start_new_session=True, pass_fds=(read,))
+                gate = f"from aobana.indexing.process_tree import parent_watch; parent_watch({read}); "
+            cmd = list(cmd)
+            bootstrap = cmd[2]
+            pos = bootstrap.index('runpy.run_module')
+            cmd[2] = bootstrap[:pos] + gate + bootstrap[pos:]
             self.proc = subprocess.Popen(cmd, **args)
             self.identity = process_identity(self.proc.pid)
             if self.job:
@@ -78,11 +81,15 @@ class OwnedProcess:
                 self.proc.stdin.flush()
             else:
                 os.close(read)
+                read = None
             self.proc.stdin.close()
         except BaseException:
             if hasattr(self, 'proc'):
                 self.proc.kill()
                 self.proc.wait()
+            # a failed start keeps no end of the lifetime pipe open in the parent
+            if read is not None:
+                os.close(read)
             self.close()
             raise
         self.finished = threading.Event()
@@ -118,12 +125,20 @@ class OwnedProcess:
             os.close(self.lifetime)
             self.lifetime = None
 
+def stop_without_folder():
+    from aobana import paths
+    away = paths.db_dir_missing()
+    if away:
+        raise SystemExit(f"The databases folder is not there: {away}")
+
+
 def cli_owner(module):
+    stop_without_folder()
     if os.environ.get('AOBANA_RUN_CHILD') == '1':
         return
     from aobana import paths
     paths.start_companions()
-    from aobana.server.library import _child_cmd
+    from aobana.server.library.library import _child_cmd
     stop = os.environ.get('AOBANA_STOP_FILE', '')
     # The child writes UTF-8, as its lines are read here and as a server run asks; the lines are
     # passed on in this console's own encoding, a character it lacks replaced (a pipe or a file on

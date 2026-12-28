@@ -21,8 +21,8 @@ PACE_MIN_LINES, PACE_MIN_MORAE, PACE_TRIM = 200, 3, 3.0
 # left as it is.
 PACE_MAX_SPREAD_S = 0.6
 
-# When a quote moves (P1, measured on 40 books and then every book against Whisper, the plan's
-# evidence folder): it is SHORT_SPREADS spreads and SHORT_S seconds shorter than its text, the voice
+# When a quote moves (measured on 40 books and then every book against Whisper):
+# it is SHORT_SPREADS spreads and SHORT_S seconds shorter than its text, the voice
 # before it is at least VOICE_MIN_S and stands APART_S from the line before, that line is no more
 # than OTHER_SPREADS spreads short, and the quote's new length is no more than FIT_SPREADS short of
 # its text's.
@@ -235,11 +235,17 @@ def move(lines, path, ffmpeg):
 # voice's own settings (SILENCE_DB, SILENCE_S). 「指定」 pauses only inside these (audiobook.pauses):
 # where a line's subtitle ends before its last sound, or the next starts after its first, the pause
 # moves into the silence beside it, and where nothing between two lines is silent it plays on.
-# Decoding the file is nearly all its cost (no output or filter setting changes it): alone, about
-# 1.8 s an hour of audio, ffmpeg's threads using about 2.3 cores; three at once (scan_silences) about
-# 0.8 s an hour. Stop ends it at once (STOP_POLL_S), not when the book is done.
-SILENCE_TIMEOUT_S, SILENCE_TIMEOUT_PER_HOUR_S, STOP_POLL_S = 120, 60, 0.5
+# Stop ends it at once (STOP_POLL_S), not when the book is done. The time allowed is several times a
+# phone's by the slow command: past it a book would stay without its silence, and nothing would say so.
+SILENCE_TIMEOUT_S, SILENCE_TIMEOUT_PER_HOUR_S, STOP_POLL_S = 120, 300, 0.5
 WHOLE_SILENCE_RE = re.compile(r'silence_(start|end): (-?\d+(?:\.\d+)?)')
+# How far ffmpeg came, in the line it ends with
+READ_TO_RE = re.compile(r'time=(\d+):(\d\d):(\d\d(?:\.\d+)?)')
+# A book may end this much before its container says, read whole
+SHORT_BY_S = 5
+# Which command finds it, for what is measured of its pace: 2, all in one thread (silence_command); 1, before that,
+# ffmpeg's own reading (silence_command_plain)
+SILENCE_WAY = 2
 
 
 def _ffmpeg_until(cmd, timeout, stop, heard=None):
@@ -273,12 +279,37 @@ def _ffmpeg_until(cmd, timeout, stop, heard=None):
                 return None, ''
 
 
+def _in_graph(path):
+    return re.sub(r"([\\'\[\],;])", r'\\\1', re.sub(r"([\\':])", r'\\\1', path))
+
+
+def silence_command(path, ffmpeg):
+    return [ffmpeg, '-nostdin', '-nostats', '-hide_banner', '-filter_complex_threads', '1', '-filter_complex',
+            f'amovie=filename={_in_graph(path)},asetpts=PTS-STARTPTS,silencedetect=n={SILENCE_DB}dB:d={SILENCE_S},'
+            'asetnsamples=n=262144:p=0[a]', '-map', '[a]', '-f', 'null', '-']
+
+
+def silence_command_plain(path, ffmpeg):
+    return [ffmpeg, '-nostdin', '-nostats', '-hide_banner', '-threads', '1', '-i', path, '-vn', '-ac', '1',
+            '-af', f'silencedetect=n={SILENCE_DB}dB:d={SILENCE_S}', '-f', 'null', '-']
+
+
+def _read_to(text):
+    found = READ_TO_RE.findall(text)
+    return int(found[-1][0]) * 3600 + int(found[-1][1]) * 60 + float(found[-1][2]) if found else None
+
+
 def whole_silences(path, ffmpeg, seconds=None, stop=None, heard=None):
     timeout = SILENCE_TIMEOUT_S + SILENCE_TIMEOUT_PER_HOUR_S * (seconds or 0) / 3600
-    cmd = [ffmpeg, '-nostdin', '-nostats', '-hide_banner', '-threads', '1', '-i', path, '-vn', '-ac', '1',
-           '-af', f'silencedetect=n={SILENCE_DB}dB:d={SILENCE_S}', '-f', 'null', '-']
-    code, text = (_ffmpeg_until(cmd, timeout, stop or (lambda: False), heard) if stop or heard
-                  else reader._ffmpeg(cmd, timeout))
+    for command in (silence_command, silence_command_plain):
+        cmd = command(path, ffmpeg)
+        code, text = (_ffmpeg_until(cmd, timeout, stop or (lambda: False), heard) if stop or heard
+                      else reader._ffmpeg(cmd, timeout))
+        read_to = _read_to(text)
+        if code == 0 and read_to is not None and read_to >= (seconds or 0) - SHORT_BY_S:
+            break
+        if stop and stop():
+            return None
     if code != 0:
         return None
     out, open_at = [], None
@@ -291,11 +322,8 @@ def whole_silences(path, ffmpeg, seconds=None, stop=None, heard=None):
                 out.append((open_at, t))
             open_at = None
     if open_at is not None:
-        end = round(seconds * 1000) if seconds else None
-        duration = reader.DURATION_RE.search(text)
-        if duration:
-            end = round((int(duration.group(1)) * 3600 + int(duration.group(2)) * 60 + float(duration.group(3))) * 1000)
-        if end and end > open_at:
+        end = round((read_to or seconds or 0) * 1000)
+        if end > open_at:
             out.append((open_at, end))
     return out
 

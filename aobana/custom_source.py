@@ -32,7 +32,7 @@ def natural_key(name):
 
 
 def position_key(order):
-    return '/'.join(f'{int(n):012d}' if isinstance(n, (int, float)) or str(n).isdigit() else str(n)
+    return '/'.join(f'{int(n):012d}' if isinstance(n, (int, float)) or str(n).isdecimal() else str(n)
                     for n in order or [])
 
 
@@ -74,8 +74,8 @@ class Catalog:
                 try:
                     with open(path, 'rb') as handle:
                         texts[utils.name_key(relpath)] = decode_bytes(handle.read())[0]
-                except OSError:
-                    # A page it cannot open stays out: its own read names it in the run's failures
+                except (OSError, ValueError):
+                    # A page it cannot open or decode stays out: its own read names it in the run's failures
                     continue
         markdown = [(path, utils.name_key(relpath)) for path, relpath in files
                     if relpath.lower().endswith('.md') and utils.name_key(relpath) in texts]
