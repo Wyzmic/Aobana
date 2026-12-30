@@ -514,12 +514,15 @@ def search_progress(db_subs, db_epub, q, sort="recommended", seed=None, media="a
                     ruby_only=False, learn=''):
     import time
     sort = engine.scan_sort(sort)
+    whole = engine.whole_titles(q, folder, file, learn)
+    if whole:
+        exact = ruby_only = False
     targets = _search_targets(db_subs, db_epub, media, db_manga, _audio_only_search(q))
     if isinstance(folder, (list, tuple)):
         folder_set = {f for f in folder if f} or None
     else:
         folder_set = {folder} if folder else None
-    if q:
+    if q or whole:
         folder_media = None
         if folder_set:
             try:

@@ -68,7 +68,7 @@
     // is not one of the unknown words, so i+2 means two others and 既知語なし no other known word;
     // for a word not known, i+2 counts it. A pattern has no one word, so nothing is said.
     function learnMeaning(l, word) {
-      if (l.pattern) return '';
+      if (l.pattern || l.titles) return '';
       const n = { lv2: 2, lv3: 3 }[LEARN];
       if (l.target_known) {
         if (LEARN === 'first' || LEARN === 'only') return t('learn_target_known', { word });
@@ -228,7 +228,20 @@
     }
     function knownMessage(html) {
       const box = document.querySelector('#set-known-words .known-msg');
-      if (box) box.innerHTML = html;
+      if (!box || box.said === html) return;
+      box.innerHTML = html;
+      box.said = html;
+    }
+    // Anki asked from `button`: the message shown stays, and the waiting line takes its place only once the
+    // answer has taken 0.4 s, so the same answer again changes nothing on the screen. Null while one is out
+    function knownWait(button) {
+      if (button.waiting) return null;
+      button.waiting = true;
+      const timer = setTimeout(() => {
+        button.disabled = true;
+        knownMessage(`<div class="notice">${esc(t('loading'))}</div>`);
+      }, 400);
+      return () => { clearTimeout(timer); button.waiting = button.disabled = false; };
     }
     function knownError(res) {
       const code = res && res.error;
@@ -265,11 +278,12 @@
     async function previewKnownList(options) {
       const seq = ++knownSeq;
       knownOptions = options;
-      knownMessage('');
       const box = document.querySelector('#set-known-words .known-preview');
       const res = await postKnown('/api/known-words/preview', options);
       // Only the latest preview is drawn: a slower older answer, or one after キャンセル, is dropped
       if (seq !== knownSeq || !knownFile) return;
+      // A refusal said again stands still
+      if (!res.error || (res.error === 'migaku_confirm' && !options.migaku_known)) knownMessage('');
       if (res.error === 'migaku_confirm' && !options.migaku_known) {
         box.innerHTML = `<div class="known-file"><strong>${esc(knownFile.name)}</strong></div>
           <div class="notice">${esc(t('known_err_migaku_confirm'))}</div>
@@ -373,11 +387,11 @@
       return knownError(res);
     }
     async function openAnkiDialog(button, sid) {
-      button.disabled = true;
-      knownMessage(`<div class="notice">${esc(t('loading'))}</div>`);
+      const answered = knownWait(button);
+      if (!answered) return;
       const res = await ankiFetch('/api/anki/decks');
       const sel = !res.error && sid ? await ankiFetch('/api/anki/selection/' + encodeURIComponent(sid)) : null;
-      button.disabled = false;
+      answered();
       if (res.error || (sel && sel.error)) { knownMessage(ankiError(res.error ? res : sel)); return; }
       knownMessage('');
       const feats = Array.isArray(res.features) ? res.features : [];
@@ -569,10 +583,10 @@
       return `<div class="notice ok" role="status">${esc(text)}</div>`;
     }
     async function updateAnkiList(id, button) {
-      button.disabled = true;
-      knownMessage(`<div class="notice">${esc(t('loading'))}</div>`);
+      const answered = knownWait(button);
+      if (!answered) return;
       const res = await ankiFetch('/api/anki/update/' + encodeURIComponent(id), {});
-      button.disabled = false;
+      answered();
       if (res.error) { knownMessage(ankiError(res)); return; }
       KNOWN = res;
       renderKnownWords(ankiDone(res, 'anki_updated'));

@@ -927,7 +927,6 @@
       if (folderSaveFlight.has(card)) return false;
       const edit = card.querySelector('.lib-edit');
       const msg = (edit && !edit.hidden && edit.querySelector('.lib-msg')) || card.querySelector('.lib-pick-msg') || card.querySelector('.lib-msg');
-      clearFolderMessages(card);
       const generation = folderEditVersion.get(card) || 0;
       const buttons = [...card.querySelectorAll('.lib-edit button')];
       const was = buttons.map(b => b.disabled);
@@ -942,6 +941,8 @@
         buttons.forEach((b, i) => b.disabled = was[i]);
       }
       if (!card.isConnected || generation !== (folderEditVersion.get(card) || 0)) return false;
+      // Only now: a refusal said again stands still, and the rows below it too
+      clearFolderMessages(card);
       if (res.error) {
         const error = String(res.error);
         const why = `<span class="warn">${esc(error === 'busy' ? t('lib_err_busy') : error === 'network' ? t('an_err_offline') : error === 'changed' ? t('lib_err_changed') : error.startsWith('overlap:') ? overlapText(error) : error.startsWith('not_full') ? t('lib_err_notfull', { path: (card.querySelector('.path') || {}).textContent || (MEDIA_BOOT.defaults || {})[which] || '' }) : t('lib_err_notfound'))}</span>`;
@@ -1425,9 +1426,10 @@
     async function openFolder(which, button, index = 0) {
       const card = button.closest('.set-media-row, .lib-folder, .lib-card');
       const msg = card.querySelector('.lib-open-msg');
-      msg.textContent = '';
       const res = await apiPost('/api/library/open', { which, index }).catch(() => ({ error: 'network' }));
-      if (res.error) {
+      // The line shown stays until the answer: emptied first, it flashed at each press with the same error
+      if (!res.error) msg.textContent = '';
+      else {
         msg.classList.add('warn');
         msg.textContent = res.error === 'not_found' ? t('lib_err_notfound') : res.error === 'network' ? t('error') : t('lib_error', { e: res.error });
       }
@@ -1490,7 +1492,8 @@
         rows.push(row(t('rm_manga_boxes'), seg('manga_boxes', [['off', t('rm_manga_boxes_off')], ['hover', tTouch('rm_manga_boxes_hover')], ['always', t('rm_manga_boxes_always')]])));
         // One 書体 for a volume's text boxes and for text-only manga
         rows.push(row(t('rm_font'), rmFontSelectHtml(p.font_family, `set-${media}`, media)));
-        rows.push(row(t('rm_image_scale'), range('image_scale', 25, 100, 5, p.image_scale || 80, "this.value+'%'", `${p.image_scale || 80}%`)));
+        for (const [key, label] of [['page_image_scale', 'rm_page_image_scale'], ['image_scale', 'rm_scroll_image_scale']])
+          rows.push(row(t(label), range(key, RM_IMAGE_SCALE.min, RM_IMAGE_SCALE.max, RM_IMAGE_SCALE.step, rmImageScale(p, key), "this.value+'%'", `${rmImageScale(p, key)}%`)));
       } else {
         if (!fixed.writing_mode) rows.push(row(t('rm_dir'), seg('writing_mode', [['auto', t('rm_dir_auto')], ['vertical', t('rm_dir_vertical')], ['horizontal', t('rm_dir_horizontal')]])));
         if (!fixed.layout) rows.push(row(t('rm_layout'), seg('layout', [['paginated', t('rm_layout_paginated')], ['continuous', t('rm_layout_continuous')]])));
@@ -1498,7 +1501,7 @@
         if (media === 'epub') {
           rows.push(rmPageImageHtml(p, v => `${setter}('${media}', 'page_image', '${v}')`,
             `oninput="this.nextElementSibling.textContent=this.value+'%'" onchange="${setter}('${media}', 'page_image_scale', Number(this.value))"`, 'rm_page_image_scale'));
-          rows.push(row(t('rm_scroll_image_scale'), range('image_scale', 25, 100, 5, p.image_scale || 80, "this.value+'%'", `${p.image_scale || 80}%`)));
+          rows.push(row(t('rm_scroll_image_scale'), range('image_scale', RM_IMAGE_SCALE.min, RM_IMAGE_SCALE.max, RM_IMAGE_SCALE.step, rmImageScale(p), "this.value+'%'", `${rmImageScale(p)}%`)));
         }
       }
       if (media === 'subs') rows.push(row(t('rm_sub_timestamps'), seg('sub_timestamps', [[false, t('lib_cache_off')], [true, t('lib_cache_on')]])));

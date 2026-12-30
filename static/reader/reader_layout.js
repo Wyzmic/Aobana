@@ -547,7 +547,7 @@
       return false;
     }
 
-    // Scale EPUB illustrations in continuous scrolling modes using image_scale (25%–100% of stage),
+    // Scale EPUB illustrations in continuous scrolling modes by image_scale (rmImageLimits),
     // allowing images to break out of a narrow text column while leaving small inline icons untouched.
     // An image that loads late, above or beside the place being read, keeps that place: the
     // anchor is held across the resize, and images that land together are sized in one pass
@@ -555,24 +555,64 @@
     function rmEpubImageLoaded() {
       clearTimeout(rmEpubImageTimer);
       rmEpubImageTimer = setTimeout(() => {
-        if (!isReadingModeOpen() || rmState.media !== 'epub' || rmState.layout !== 'continuous') return;
+        if (!isReadingModeOpen() || rmState.media !== 'epub') return;
         const snap = rmLayoutAnchor();
-        rmResizeEpubImages();
+        if (rmState.layout === 'paginated') rmMeasurePagination();
+        else rmResizeEpubImages();
         if (snap) rmRestoreAnchor(snap);
         rmUpdateProgressUI();
       }, 60);
     }
     // Page view (page: the page's and an image page's room, from rmMeasurePagination) sizes them
-    // only with its own 画像の大きさ on 指定: a share of the page, never past it, or of an image
-    // page's room (the screen less its margins, as scroll view's). With 既定 the book's own sizes
-    // stand, under the page's caps (app.css .rm-paginated img), and any size set before is cleared.
+    // only with its own 画像の大きさ on 指定, never past the page, or an image page's room (the
+    // screen less its margins, as scroll view's). With 既定 the book's own sizes stand, under the
+    // page's caps (reader.css .rm-paginated img), and any size set before is cleared; only an <svg>
+    // round a picture, which has no size of its own, is kept from going over the picture's.
     function rmClearImageBox(el) {
-      el.classList.remove('rm-scaled-img');
+      el.classList.remove('rm-scaled-img', 'rm-in-line');
       el.style.removeProperty('width');
       el.style.removeProperty('height');
       el.style.removeProperty('max-width');
       el.style.removeProperty('max-height');
       el.style.removeProperty('transform');
+    }
+    // The pixels of a picture inside an <svg>, by its address: [w, h], or null until it is loaded. The
+    // page is laid out again then, when they are not the size the <svg> gives it (iw x ih)
+    const rmSvgPixels = new Map();
+    function rmSvgPicturePixels(href, iw, ih) {
+      if (rmSvgPixels.has(href)) return rmSvgPixels.get(href);
+      rmSvgPixels.set(href, null);
+      const probe = new Image();
+      probe.onload = () => {
+        const w = probe.naturalWidth, h = probe.naturalHeight;
+        if (!(w > 0 && h > 0)) return;
+        rmSvgPixels.set(href, [w, h]);
+        if (Math.abs(w - iw) > 1 || Math.abs(h - ih) > 1) rmEpubImageLoaded();
+      };
+      probe.onerror = () => rmSvgPixels.delete(href);
+      probe.src = href;
+      return null;
+    }
+    // An <svg>'s own size: { w, h, drawn }. Round a picture, the size at which the picture has its own
+    // pixels, which its viewBox can differ from (until those are known, the viewBox); a drawing
+    // (`drawn`) has no pixels to blur. null: no size to be found
+    function rmSvgOwnSize(svg) {
+      const im = svg.querySelector('image');
+      const vb = svg.viewBox && svg.viewBox.baseVal;
+      let w = 0, h = 0;
+      if (vb && vb.width > 0 && vb.height > 0) {
+        w = vb.width; h = vb.height;
+      } else {
+        w = parseFloat((im && im.getAttribute('width')) || svg.getAttribute('width') || '0');
+        h = parseFloat((im && im.getAttribute('height')) || svg.getAttribute('height') || '0');
+      }
+      if (!(w > 0 && h > 0)) return null;
+      const href = im && im.href && im.href.baseVal;
+      if (!href) return { w, h, drawn: true };
+      const iw = im.width.baseVal.value || w, ih = im.height.baseVal.value || h;
+      const px = rmSvgPicturePixels(href, iw, ih);
+      const r = px ? Math.min(px[0] / iw, px[1] / ih) : 1;
+      return { w: w * r, h: h * r, drawn: false };
     }
     function rmResizeEpubImages(page = null) {
       if (rmState.media !== 'epub') return;
@@ -582,34 +622,31 @@
       const root = document.getElementById('rm-epub-root');
       if (!stage || !root) return;
       const p = rmGetPrefs();
-      if (paged && p.page_image !== 'custom') {
-        root.querySelectorAll('.rm-scaled-img').forEach(rmClearImageBox);
-        return;
-      }
       let boxW, boxH, roomW = 0, roomH = 0;
       const imagePage = paged && root.classList.contains('rm-image-page');
+      const ownSizes = paged && p.page_image !== 'custom';
+      const { share, grow } = rmImageLimits(ownSizes ? 100 : rmImageScale(p, paged ? 'page_image_scale' : 'image_scale'));
       if (paged) {
-        const pct = rmPageImageScale(p) / 100;
         roomW = Math.max(1, imagePage ? page.imgW : page.pageW - 4);
         roomH = Math.max(1, imagePage ? page.imgH : page.pageH - 4);
-        boxW = Math.min(roomW, Math.max(Math.min(120, roomW), Math.round(roomW * pct)));
-        boxH = Math.min(roomH, Math.max(Math.min(120, roomH), Math.round(roomH * pct)));
+        boxW = Math.min(roomW, Math.max(Math.min(120, roomW), Math.round(roomW * share)));
+        boxH = Math.min(roomH, Math.max(Math.min(120, roomH), Math.round(roomH * share)));
       } else {
-        const pct = Math.max(25, Math.min(100, Number(p.image_scale) || 80)) / 100;
-        boxW = Math.max(120, Math.round((stage.clientWidth - 2 * rmPadPx(p, 'x')) * pct));
-        boxH = Math.max(120, Math.round((stage.clientHeight - 2 * rmPadPx(p, 'y')) * pct));
+        boxW = Math.max(120, Math.round((stage.clientWidth - 2 * rmPadPx(p, 'x')) * share));
+        boxH = Math.max(120, Math.round((stage.clientHeight - 2 * rmPadPx(p, 'y')) * share));
       }
 
       const vert = rmState.dir === 'vertical';
       const stRect = stage.getBoundingClientRect();
-      const applyBox = (el, natW, natH) => {
+      const applyBox = (el, natW, natH, most = grow) => {
         if (!(natW > 0 && natH > 0) || Math.max(natW, natH) < 120) {
           rmClearImageBox(el);
           return;
         }
-        const s = Math.min(boxW / natW, boxH / natH, 3);
-        const w = Math.max(24, Math.round(natW * s));
-        const h = Math.max(24, Math.round(natH * s));
+        const s = Math.min(boxW / natW, boxH / natH, most);
+        // Page view's text stands below the picture: whole pixels would move it when 既定, which the browser sizes, is switched
+        const w = Math.max(1, paged ? natW * s : Math.round(natW * s));
+        const h = Math.max(1, paged ? natH * s : Math.round(natH * s));
         el.classList.add('rm-scaled-img');
         el.style.setProperty('width', w + 'px', 'important');
         el.style.setProperty('height', h + 'px', 'important');
@@ -635,8 +672,25 @@
           if (dy) el.style.setProperty('transform', `translateY(${dy}px)`, 'important');
         } else {
           el.style.removeProperty('transform');
+          // A picture the book sets in the line (inline-block), so where its text-align puts it, was moved to the
+          // middle from there. One the book hides stays hidden
+          if (getComputedStyle(el).display.startsWith('inline')) el.classList.add('rm-in-line');
         }
       };
+
+      if (ownSizes) {
+        root.querySelectorAll('.rm-scaled-img').forEach(rmClearImageBox);
+        root.querySelectorAll('svg').forEach(svg => {
+          if (svg.closest('td, th')) return;
+          const own = rmSvgOwnSize(svg);
+          if (!own || own.drawn || Math.max(own.w, own.h) < 120) return;
+          if (imagePage) { applyBox(svg, own.w, own.h); return; }
+          svg.classList.add('rm-scaled-img');
+          svg.style.setProperty('max-width', Math.min(roomW, Math.round(own.w)) + 'px', 'important');
+          svg.style.setProperty('max-height', Math.min(roomH, Math.round(own.h)) + 'px', 'important');
+        });
+        return;
+      }
 
       root.querySelectorAll('img:not(.gaiji):not([class*="gaiji"])').forEach(img => {
         if (img.closest('svg, td, th')) return;
@@ -653,16 +707,8 @@
 
       root.querySelectorAll('svg').forEach(svg => {
         if (svg.closest('td, th')) return;
-        let vw = 0, vh = 0;
-        const vb = svg.viewBox && svg.viewBox.baseVal;
-        if (vb && vb.width > 0 && vb.height > 0) {
-          vw = vb.width; vh = vb.height;
-        } else {
-          const im = svg.querySelector('image');
-          vw = parseFloat((im && im.getAttribute('width')) || svg.getAttribute('width') || '0');
-          vh = parseFloat((im && im.getAttribute('height')) || svg.getAttribute('height') || '0');
-        }
-        if (vw > 0 && vh > 0) applyBox(svg, vw, vh);
+        const own = rmSvgOwnSize(svg);
+        if (own) applyBox(svg, own.w, own.h, own.drawn ? Math.max(3, grow) : grow);
       });
     }
 
@@ -1633,7 +1679,10 @@
         el.className = 'rm-peek-note';
         el.setAttribute('role', 'status');
         el.innerHTML = `<span>${esc(t('rm_peek_note'))}</span><button type="button" class="btn primary" onclick="rmKeepVisit(this)">${esc(t('rm_peek_save'))}</button>`;
-        (document.getElementById('rm-main') || dlg).appendChild(el);
+        const main = document.getElementById('rm-main') || dlg;
+        main.appendChild(el);
+        // The banner of a part read another way stands above it (reader.css .rm-fallback-banner)
+        if (window.ResizeObserver) new ResizeObserver(() => main.style.setProperty('--rm-peek-room', (el.offsetHeight ? el.offsetHeight + 8 : 0) + 'px')).observe(el);
       }
       el.querySelector('button').disabled = false;
       el.hidden = false;

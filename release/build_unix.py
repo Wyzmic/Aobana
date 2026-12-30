@@ -6,7 +6,7 @@ see .github/workflows/build.yml); the Windows installer is release/build.py's.
                                           release/dist/Aobana-<ver>-linux-x86_64.tar.gz
 
 Each bundles its own Python (python-build-standalone, pinned by SHA-256 below) with the
-packages pinned in requirements.txt, and carries the aobana.installed marker: the library,
+packages pinned in requirements.txt and its own ffmpeg, and carries the aobana.installed marker: the library,
 the databases and the settings live in each account's data folder, never inside the app.
 Downloads go to release/vendor/ and are checked against the pins before use. It needs network
 for those and for the wheels (pip download, the pinned versions only).
@@ -22,7 +22,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import build
-from build import (APP, BUILD, DIST, RELEASE, ROOT, VENDOR, VERSION, check_packages,
+from build import (APP, BUILD, DIST, RELEASE, ROOT, VENDOR, VERSION, add_ffmpeg, check_packages,
                    check_published, check_whitelist, copy_checked, program_pairs, rmtree, run,
                    sha256, smoke, step)
 
@@ -105,6 +105,7 @@ def image(platform, dest):
          wheels, "--only-binary=:all:", "--no-compile", "-r", req])
     check_packages(py, exe=exe, wheels_dir=wheels, ignore=("pip",))
     smoke(py, exe=exe, image=dest)
+    add_ffmpeg(platform, dest)
     run([exe, "-m", "compileall", "-q", "-f", "-j", "0", "--invalidation-mode", "checked-hash", dest])
     with open(os.path.join(dest, "aobana.installed"), "w", encoding="utf-8") as fh:
         fh.write("{}\n")
@@ -143,7 +144,7 @@ def mac():
     window = os.path.join(root, "AobanaWindow.swift")
     with open(window, "w", encoding="utf-8") as fh:
         fh.write(unix_file("AobanaWindow.swift"))
-    run(["swiftc", "-O", "-target", "arm64-apple-macos11.0", "-o", os.path.join(contents, "MacOS", "Aobana"), window])
+    run(["swiftc", "-O", "-target", "arm64-apple-macos12.0", "-o", os.path.join(contents, "MacOS", "Aobana"), window])
     shutil.copy2(os.path.join(UNIX, "aobana.icns"), os.path.join(res, "aobana.icns"))
     run(["codesign", "--force", "--deep", "--sign", "-", app])
     run(["codesign", "--verify", "--deep", "--strict", app])

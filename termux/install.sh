@@ -72,6 +72,51 @@ proot-distro login "$DISTRO" -- env DEBIAN_FRONTEND=noninteractive \
 proot-distro login "$DISTRO" -- pip3 install --break-system-packages --no-cache-dir \
     -r "$AOBANA_DIR/requirements.txt" -c "$AOBANA_DIR/constraints.txt"
 
+say "ffmpeg, inside Ubuntu"
+FFMPEG_BUILD="ffmpeg-n9.1-7-gb19b76de55"
+case "$(uname -m)" in
+    aarch64) FFMPEG_FOR="linuxarm64"; FFMPEG_SHA256="73e935cda863b75a3b6d7ff9e4ce69c6a07620de345f6bca4d4a1052ae011f34" ;;
+    x86_64) FFMPEG_FOR="linux64"; FFMPEG_SHA256="bf268ec74d429d326b1aabcce78012d463f383ada0a2d1c438f9343a753cb1d6" ;;
+    *) FFMPEG_FOR="" ;;
+esac
+has_ffmpeg() {
+    proot-distro login "$DISTRO" -- /usr/local/bin/ffmpeg -version </dev/null 2>/dev/null | grep "^ffmpeg version ${FFMPEG_BUILD#ffmpeg-}" >/dev/null
+}
+get_ffmpeg() {
+    [ -n "$FFMPEG_FOR" ] || return 1
+    curl -fsSL -o "$WORK/ffmpeg.tar.xz" \
+        "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/$FFMPEG_BUILD-$FFMPEG_FOR-lgpl-9.1.tar.xz" || return 1
+    [ "$(sha256sum "$WORK/ffmpeg.tar.xz" | cut -d ' ' -f 1)" = "$FFMPEG_SHA256" ] || return 1
+    proot-distro login "$DISTRO" -- python3 -c '
+import os, shutil, subprocess, sys, tarfile
+new = "/usr/local/bin/ffmpeg.new"
+try:
+    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|xz") as tf:
+        for one in tf:
+            if one.name.endswith("/bin/ffmpeg"):
+                with open(new, "wb") as out:
+                    shutil.copyfileobj(tf.extractfile(one), out)
+                break
+    os.chmod(new, 0o755)
+    subprocess.run([new, "-version"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
+    os.replace(new, "/usr/local/bin/ffmpeg")
+except Exception as e:
+    if os.path.exists(new):
+        os.remove(new)
+    sys.exit(str(e))
+' < "$WORK/ffmpeg.tar.xz" || return 1
+    rm -f "$WORK/ffmpeg.tar.xz"
+    has_ffmpeg
+}
+if has_ffmpeg; then
+    echo "ffmpeg is there."
+elif get_ffmpeg; then
+    echo "ffmpeg is installed."
+else
+    echo "ffmpeg could not be installed. Aobana works without it, except for copying an audiobook's audio,"
+    echo "pausing between its sentences and exporting with audio. Run this command again to try once more."
+fi
+
 say "Home-screen shortcut (Termux:Widget)"
 mkdir -p "$HOME/.shortcuts"
 # As it is written between double quotes in the shortcut, then as sed's new text (& is "what was found")

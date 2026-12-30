@@ -78,12 +78,16 @@ def api_search():
     abort_flag = [False]
     search = server._search_identity(q, sort, seed, media, exact, folder, file_param, request.args.get("origin", ""), ruby_only, learn)
     mine = (search, abort_flag, dbs)
+    # i+1 of the chosen titles' every sentence is a search too, with no word (engine.whole_titles)
+    from aobana.search.engine import whole_titles
+    whole = whole_titles(q, folders, file_param, learn)
+    searches = bool(q) or whole
 
     with server.queries_lock:
         running = server.active_queries.get(client_key, [])
-        if q:
+        if searches:
             server._interrupt([r for r in running if r[0] != search])
-        server.active_queries[client_key] = ([r for r in running if r[0] == search] if q else running) + [mine]
+        server.active_queries[client_key] = ([r for r in running if r[0] == search] if searches else running) + [mine]
 
     info = {}
     try:
@@ -101,7 +105,7 @@ def api_search():
         # An empty level of a search that finds no line at all: the page says there is none and
         # tries no other level (a misspelt reading went i+1, i+2, i+3, each empty)
         level = info.get("learn")
-        if level and not results and not offset and level["mode"] not in ("off", "first"):
+        if level and not whole and not results and not offset and level["mode"] not in ("off", "first"):
             any_line = server.get_search_results(
                 dbs, q, sort=sort, folder=folder, exact=exact, abort_flag=abort_flag, limit=1, offset=0,
                 file=file_param, db_epub=db_epub, media=media, seed=seed, db_manga=db_manga, info={},

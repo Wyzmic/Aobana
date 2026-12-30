@@ -14,6 +14,7 @@ wheel cache in release/vendor/wheels, with no network. release/vendor/ is not in
 repository; fill it once, and refill the wheels only when requirements.txt changes:
 
     python-3.14.11-embed-amd64.zip   from python.org (its SHA-256 is PY_ZIP_SHA256 below)
+    ffmpeg-9.1-windows.zip           fetched by the first build, from the address in FFMPEG below
     python -m pip download -r requirements.txt -c constraints.txt --only-binary=:all: --platform win_amd64
         --python-version 3.14 --implementation cp -d release/vendor/wheels
 """
@@ -145,6 +146,21 @@ WORKFLOWS = {"github/build.yml": ".github/workflows/build.yml", "github/FUNDING.
 
 def step(msg):
     print(f"\n== {msg}", flush=True)
+
+
+FFMPEG_VERSION = "9.1"
+FFMPEG = {
+    "windows": ("https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip",
+                "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd",
+                "ffmpeg-9.1-essentials_build/bin/ffmpeg.exe", "ffmpeg-9.1-essentials_build/LICENSE"),
+    "mac": ("https://github.com/Wyzmic/Aobana/releases/download/ffmpeg-9.1-macos/ffmpeg-9.1-macos-arm64.zip",
+            "1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1", "ffmpeg", None),
+    "linux": ("https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/"
+              "ffmpeg-n9.1-7-gb19b76de55-linux64-lgpl-9.1.tar.xz",
+              "bf268ec74d429d326b1aabcce78012d463f383ada0a2d1c438f9343a753cb1d6",
+              "ffmpeg-n9.1-7-gb19b76de55-linux64-lgpl-9.1/bin/ffmpeg",
+              "ffmpeg-n9.1-7-gb19b76de55-linux64-lgpl-9.1/LICENSE.txt"),
+}
 
 
 def sha256(path):
@@ -805,6 +821,45 @@ def check_packages(py, exe=None, wheels_dir=WHEELS, ignore=()):
     print("  THIRD_PARTY_NOTICES.md lists every bundled package at its version")
 
 
+def add_ffmpeg(system, image):
+    url, digest, member, licence = FFMPEG[system]
+    path = fetch_checked(url, os.path.join(VENDOR, f"ffmpeg-{FFMPEG_VERSION}-{system}{'.zip' if url.endswith('.zip') else '.tar.xz'}"), digest)
+    folder = os.path.join(image, "ffmpeg")
+    rmtree(folder)
+    os.makedirs(folder)
+    exe = os.path.join(folder, "ffmpeg.exe" if system == "windows" else "ffmpeg")
+    wanted = [(member, exe)] + ([(licence, os.path.join(folder, "LICENSE"))] if licence else [])
+    if url.endswith(".zip"):
+        with zipfile.ZipFile(path) as z:
+            for name, dst in wanted:
+                with z.open(name) as src, open(dst, "wb") as out:
+                    shutil.copyfileobj(src, out)
+    else:
+        import tarfile
+        with tarfile.open(path) as tf:
+            for name, dst in wanted:
+                with tf.extractfile(name) as src, open(dst, "wb") as out:
+                    shutil.copyfileobj(src, out)
+    os.chmod(exe, 0o755)
+
+    def ask(*args):
+        return subprocess.run([exe, "-hide_banner", *args], check=True, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, encoding="utf-8", errors="replace").stdout
+    about = subprocess.run([exe, "-version"], check=True, stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace").stdout
+    first = about.splitlines()[0]
+    if not re.match(rf"ffmpeg version n?{re.escape(FFMPEG_VERSION)}\b", first):
+        sys.exit(f"build: the bundled ffmpeg says {first!r}, not {FFMPEG_VERSION}")
+    if "--enable-nonfree" in about:
+        sys.exit("build: this ffmpeg has nonfree parts and may not be passed on")
+    have = {kind: {w for line in ask(f"-{kind}").splitlines() for w in line.split()[1:2]} for kind in ("filters", "encoders")}
+    missing = {"silencedetect", "ebur128", "amovie", "concat", "aformat"} - have["filters"]
+    missing |= {"libopus", "libmp3lame"} - have["encoders"]
+    if missing:
+        sys.exit(f"build: the bundled ffmpeg lacks {sorted(missing)}")
+    print(f"  {first.split(' Copyright')[0]}: {os.path.getsize(exe) / 2**20:.0f} MB")
+
+
 def smoke(py, exe=None, image=IMAGE):
     exe = exe or os.path.join(py, "python.exe")
     cwd = os.path.dirname(image)
@@ -858,6 +913,7 @@ def bundle():
     py, site = bundle_python()
     check_packages(py)
     smoke(py)
+    add_ffmpeg("windows", IMAGE)
     ico = compile_launcher()
     run([os.path.join(py, "python.exe"), "-m", "compileall", "-q", "-f", "-j", "0",
          "--invalidation-mode", "checked-hash", "-s", IMAGE, IMAGE])

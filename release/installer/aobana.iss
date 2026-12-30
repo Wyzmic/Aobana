@@ -198,6 +198,7 @@ Filename: "{app}\Aobana.exe"; Description: "{cm:LaunchProgram,Aobana}"; Flags: n
 [UninstallDelete]
 Type: files; Name: "{app}\aobana.installed"
 Type: filesandordirs; Name: "{app}\python"
+Type: filesandordirs; Name: "{app}\ffmpeg"
 Type: filesandordirs; Name: "{app}\__pycache__"
 Type: filesandordirs; Name: "{app}\aobana\__pycache__"
 Type: filesandordirs; Name: "{app}\aobana\server\__pycache__"

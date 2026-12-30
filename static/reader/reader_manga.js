@@ -49,6 +49,7 @@
         const head = `<div class="rm-manga-db-head">${label}</div>`;
         const body = (pg.blocks || []).map(b => `<p class="rm-db-line">${b.html || esc(b.text || '')}</p>`).join('') || `<p class="muted">${esc(t('rm_no_content'))}</p>`;
         card.innerHTML = head + body;
+        card.querySelectorAll('.rm-db-line').forEach((el, i) => { el.rmLine = pg.blocks[i].text || ''; });
         rmAutoTcy(card);
         return card;
       }
@@ -60,6 +61,7 @@
       pageEl.style.width = imgW + 'px';
       pageEl.style.height = imgH + 'px';
       pageEl.style.backgroundImage = `url("${pg.image_url}")`;
+      pageEl.rmImage = pg.image_url;
 
       const valid = (pg.blocks || []).filter(b => b.box && b.box.length === 4);
       const indexed = valid.map((b, i) => ({ b, i, area: Math.max(1, (b.box[2] - b.box[0]) * (b.box[3] - b.box[1])) }));
@@ -74,6 +76,7 @@
         const fs = Math.max(12, Math.min(32, blk.font_size || 16));
         const boxEl = document.createElement('div');
         boxEl.className = 'rm-text-box';
+        boxEl.rmLine = blk.text || '';
         boxEl.style.left = xmin + 'px';
         boxEl.style.top = ymin + 'px';
         boxEl.style.width = w + 'px';
@@ -130,12 +133,11 @@
         rmSyncZoomPill();
         return;
       }
-      const useEdgeInset = !rmPhoneLayout();
-      const edgePx = useEdgeInset ? Math.ceil(mStage.clientWidth * RM_EDGE_ROOM) : 0;
-      const padX = (useEdgeInset && mStage.clientWidth - edgePx * 2 >= 260) ? (edgePx * 2 + 12) : 4;
-      const sw = Math.max(100, mStage.clientWidth - padX);
+      const sw = Math.max(100, mStage.clientWidth - 4);
       const sh = Math.max(100, mStage.clientHeight - 4);
-      const newFit = Math.min(sw / rmPz.imgW, sh / rmPz.imgH);
+      // By 画像の大きさ, as the strip: at 100% all the room, never over the page's own size; a zoom by hand goes past it
+      const { share, grow } = rmImageLimits(rmImageScale(rmGetPrefs(), 'page_image_scale'));
+      const newFit = Math.min(Math.max(100, sw * share) / rmPz.imgW, Math.max(100, sh * share) / rmPz.imgH, grow);
       const wasZoomed = rmPz.scale > rmPz.fitScale * 1.03;
       rmPz.fitScale = newFit;
       if (!preserveZoom || !wasZoomed) {
@@ -168,13 +170,13 @@
       const mStage = document.getElementById('rm-manga-stage');
       if (!mStage) return;
       const p = rmGetPrefs();
-      const pct = Math.max(25, Math.min(100, Number(p.image_scale) || 80)) / 100;
+      const { share, grow } = rmImageLimits(rmImageScale(p));
       const availW = Math.max(200, mStage.clientWidth - 16);
-      const targetW = Math.max(120, Math.round(availW * pct));
+      const targetW = Math.max(120, Math.round(availW * share));
       mStage.querySelectorAll('.rm-mokuro-strip-item').forEach(wrap => {
         const iw = parseFloat(wrap.dataset.iw || '1000');
         const ih = parseFloat(wrap.dataset.ih || '1400');
-        const s = Math.min(4, targetW / Math.max(1, iw));
+        const s = Math.min(grow, targetW / Math.max(1, iw));
         wrap.style.width = Math.round(iw * s) + 'px';
         wrap.style.height = Math.round(ih * s) + 'px';
         const pgEl = wrap.firstElementChild;
@@ -217,7 +219,11 @@
       const mStage = document.getElementById('rm-manga-stage');
 
       if (window.ResizeObserver) {
-        rmMangaStageObs = new ResizeObserver(() => rmMangaFit(true));
+        rmMangaStageObs = new ResizeObserver(() => {
+          rmMangaFit(true);
+          // The window's size changes: the strip's pages change theirs at once, and the place stays under the eyes
+          if (isStrip && rmResizeAnchor && rmResizeTimer) rmRestoreAnchorAt(rmResizeAnchor);
+        });
         rmMangaStageObs.observe(mStage);
       }
 
@@ -284,6 +290,7 @@
         let stripFrame = 0;
         mStage.addEventListener('scroll', () => {
           if (!stripFrame) stripFrame = requestAnimationFrame(() => { stripFrame = 0; stripPage(); });
+          rmScheduleRestSnap();
         }, { passive: true });
         mStage.addEventListener('scroll', rmOnBarScroll, { passive: true });
       } else {
@@ -554,10 +561,71 @@
     }
 
     // Brings a text card's start to the start of the vertical scroll, `frac` of the card further on.
-    function rmMangaScrollToCard(mStage, el, frac = 0) {
+    function rmMangaScrollToCard(mStage, el, frac = 0, gap = 0) {
       const sr = mStage.getBoundingClientRect();
       const er = el.getBoundingClientRect();
-      mStage.scrollLeft += (er.right - sr.right) - Math.round((frac || 0) * er.width);
+      mStage.scrollLeft += (er.right - sr.right) - Math.round((frac || 0) * er.width) + (gap || 0);
+    }
+
+    // A search's jump lights its line in manga as in a book: the sentence on a text card, its balloon on a page's
+    // picture. `line` is the index's own, as the part's blocks hold it; `nth` its copy, where the page has it twice
+    async function rmMarkMangaLine(page, line, nth = 0) {
+      const on = rmMarkTurn();
+      rmSearchUnmark();
+      if (!line) return;
+      const els = [...document.querySelectorAll(`#rm-manga-stage [data-page="${Number(page) || 1}"] :is(.rm-db-line, .rm-text-box)`)].filter(el => el.rmLine === line);
+      const el = els[nth] || els[0];
+      if (!el) return;
+      if (el.classList.contains('rm-db-line')) {
+        rmMangaCentre(el);
+        rmMangaLight(el);
+        return;
+      }
+      // Over the box, not on it: with 文字枠 off the box has no place on the screen, and a click still reaches it
+      const pageEl = el.parentElement, light = document.createElement('div');
+      light.className = 'rm-box-lit';
+      for (const k of ['left', 'top', 'width', 'height']) light.style[k] = el.style[k];
+      light.style.opacity = '0';
+      pageEl.appendChild(light);
+      rmMangaCentre(light);
+      // The light waits for the page's picture: on a slow disk it was over before the balloon was there
+      const img = new Image();
+      img.src = pageEl.rmImage;
+      await Promise.race([img.decode().catch(() => {}), new Promise(res => setTimeout(res, 5000))]);
+      if (on() && light.isConnected) rmSearchGlow(null, light);
+      else light.remove();
+    }
+    // The line at about a third of the screen, as a book's; a balloon already whole on the screen moves nothing
+    function rmMangaCentre(el) {
+      const mStage = document.getElementById('rm-manga-stage');
+      const s = mStage.getBoundingClientRect(), r = el.getBoundingClientRect(), top = s.top + rmAnchorTopPad();
+      if (el.classList.contains('rm-box-lit') && r.top >= top && r.bottom <= s.bottom) return;
+      rmBarIgnoreScrollUntil = Date.now() + 200;
+      if (mStage.classList.contains('rm-manga-vtext')) {
+        mStage.scrollLeft += r.right - Math.min(s.right - 20, s.right - 0.3 * s.width + r.width / 2);
+      } else {
+        mStage.scrollTop += r.top - Math.max(top, top + 0.3 * (s.bottom - top) - r.height / 2);
+        rmBarLastPos = mStage.scrollTop;
+      }
+    }
+    function rmMangaLight(el) {
+      if (typeof CSS === 'undefined' || !CSS.highlights || typeof Highlight === 'undefined') return;
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      rmSearchGlow(range, null, true);
+    }
+    // 続きから読む in the text view: the first line on the screen, as in a book. On a page's picture the saved place is the page
+    function rmMarkMangaPlace() {
+      const mStage = document.getElementById('rm-manga-stage');
+      if (!mStage || !rmMangaIsText(rmState.part)) return;
+      const s = mStage.getBoundingClientRect(), vText = mStage.classList.contains('rm-manga-vtext'), top = s.top + rmAnchorTopPad() - 8;
+      const el = [...mStage.querySelectorAll('.rm-db-line')].find(x => {
+        const r = x.getBoundingClientRect();
+        return vText ? (r.left + r.right) / 2 < s.right : (r.top + r.bottom) / 2 > top;
+      });
+      rmMarkTurn();
+      rmSearchUnmark();
+      if (el) rmMangaLight(el);
     }
 
     function rmGoMangaPage(pageNo) {

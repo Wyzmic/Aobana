@@ -1,5 +1,39 @@
 # Changelog
 
+## 3.6: i+1 sentences of a whole title, and ffmpeg included
+
+### Enhancements
+
+- **All i+1 sentences of a title, without a search.** Leave the search box empty, choose one or more titles and pick **i+0**, **i+1**, **i+2**, **i+3** or **0 known**: every sentence of those titles at that level is listed, in the order you sort by. A line a title repeats, such as an opening's, is listed once. With **♪** on, only the sentences with audio are listed, if a chosen title has any.
+- **ffmpeg comes with Aobana.** Copying audio, the pause between sentences, the even loudness and exports with audio work without installing it, on Android too. The downloads are 30 to 60 MB larger for it.
+
+**Reading mode**
+
+- **Image size** goes to 200%, for pictures larger than they were made. It starts at 100%; a saved 80%, the old start, becomes 100%. Manga in **Single page** has it too now.
+- Opening a manga line from a search, or from Reading mode's own search, lights it for a moment: the sentence in the text view, its text box on the page's picture. **Continue reading** lights the first line on the screen in the text view.
+
+**Mac and Safari**
+
+- Aobana now needs macOS 12 instead of 11, as the ffmpeg inside does.
+
+### Bug Fixes
+
+**Search**
+
+- A link that searches for spaces alone said that nothing was found, and added an empty line to the recent searches. It now opens the Search tab as with an empty box.
+
+**Reading mode**
+
+- Small pictures were stretched to fill the screen, in a book up to 3 times their size and in manga up to 4 times, and looked blurry. Up to 100%, a picture now shows at its own size, and smaller only where the screen has no room.
+- A picture that a book centers itself stood too far to the right in horizontal text. It now stands in the middle.
+- Going to full screen (F11) and back, or resizing the window, could move the page: manga in **Vertical strip** jumped back to the start of its page, and scrolled text moved by up to a line or two. The place now stays.
+- Zoomed in on a manga page, the text shown over a bubble was blurry. It's now sharp at every zoom.
+- The note of a missing file and the note that your place is not saved covered each other. They now stand one above the other.
+
+**The app**
+
+- With Anki closed, each press of the button that reads your known words from Anki made the error message flash. It now stands still, and so do the messages of a folder that cannot be opened or used, and of a word list that cannot be read.
+
 ## 3.5: Search filters in the box, search inside words, kanji written another way, i+0 to i+3, and new sort orders
 
 ### Enhancements

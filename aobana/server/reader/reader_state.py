@@ -62,9 +62,10 @@ _READER_PREFS_DEFAULT = {
     "scroll_height_pct": 85,
     "pad_x_px": 32,
     "pad_y_px": 12,
-    "image_scale": 80,
+    "image_scale": 100,
     "page_image": "default",
-    "page_image_scale": 80,
+    "page_image_scale": 100,
+    "image_unit": "own",
     "furigana": "on",
     "writing_mode": "auto",
     "layout": "paginated",
@@ -88,8 +89,12 @@ _READER_PREF_DIRS = ("auto", "vertical", "horizontal")
 _READER_MANGA_BOXES = ("hover", "always", "off")
 _READER_MANGA_LAYOUTS = ("single", "strip")
 # A book's images in page view: "default" as the book sets them, never past the page; "custom"
-# fitted to page_image_scale % of the page, as image_scale does in scroll view
+# sized by page_image_scale, as image_scale does in scroll view: 100 is a picture's own size, never
+# past the page; under it the largest share of the page, over it up to that much of its own size
 _READER_PAGE_IMAGE = ("default", "custom")
+# Until 3.5 the two sizes were a share of the screen and started at 80; settings saved then have no
+# image_unit, and their 80 is today's 100
+_READER_IMAGE_START_BEFORE = 80
 _READER_BOOKMARKS_MAX = 100
 _READER_BOOKMARK_NAME_MAX = 80
 
@@ -227,8 +232,8 @@ def _clamp_prefs(raw, media=""):
         ("scroll_height_pct", 10, 100, int),
         ("pad_x_px", 0, 72, int),
         ("pad_y_px", 0, 72, int),
-        ("image_scale", 25, 100, int),
-        ("page_image_scale", 25, 100, int),
+        ("image_scale", 25, 200, int),
+        ("page_image_scale", 25, 200, int),
         ("edge_click_width", 5, 40, int),
     ):
         if key in raw and not isinstance(raw[key], bool):
@@ -238,6 +243,10 @@ def _clamp_prefs(raw, media=""):
                     out[key] = round(val, 2) if cast is float else val
             except (TypeError, ValueError, OverflowError):
                 pass
+    if raw.get("image_unit") != "own":
+        for key in ("image_scale", "page_image_scale"):
+            if out[key] == _READER_IMAGE_START_BEFORE:
+                out[key] = _READER_PREFS_DEFAULT[key]
     for bkey in ("sub_timestamps", "show_progress", "edge_click_nav", "scroll_turn_page", "auto_hide_bar", "hide_bar_scroll", "fallback_notice"):
         if isinstance(raw.get(bkey), bool):
             out[bkey] = raw[bkey]

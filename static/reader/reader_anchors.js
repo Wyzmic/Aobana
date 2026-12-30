@@ -242,6 +242,8 @@
         const pages = part.pages || [];
         let page = rmState.mangaPage || 1;
         let pageFrac = 0;
+        // The room shown before the page, when the screen starts in the gap above it
+        let pageGap = 0;
         const mStage = document.getElementById('rm-manga-stage');
         if (mStage && mStage.classList.contains('rm-manga-strip')) {
           const sr = mStage.getBoundingClientRect();
@@ -253,6 +255,7 @@
               if (er.left < sr.right - 8) {
                 page = parseInt(el.dataset.page || String(page), 10) || page;
                 pageFrac = Math.max(0, Math.min(1, (er.right - sr.right) / Math.max(1, er.width)));
+                pageGap = Math.max(0, sr.right - er.right);
                 break;
               }
               continue;
@@ -260,6 +263,7 @@
             if (er.bottom > sr.top + 8) {
               page = parseInt(el.dataset.page || String(page), 10) || page;
               pageFrac = Math.max(0, Math.min(1, (sr.top - er.top) / Math.max(1, er.height)));
+              pageGap = Math.max(0, er.top - sr.top);
               break;
             }
           }
@@ -274,6 +278,7 @@
           scroll_ratio: Number(ratio.toFixed(5)),
           page,
           page_frac: Number(pageFrac.toFixed(5)),
+          page_gap: pageGap,
         };
       }
       const sc = rmScrollerEl();
@@ -561,7 +566,7 @@
       if (rmState.media === 'manga') {
         const mStage = document.getElementById('rm-manga-stage');
         const strip = mStage && mStage.classList.contains('rm-manga-strip');
-        return `${base}|${rmState.mangaPage || 0}|${strip ? Math.round(mStage.scrollTop) : ''}`;
+        return `${base}|${rmState.mangaPage || 0}|${strip ? Math.round(mStage.classList.contains('rm-manga-vtext') ? mStage.scrollLeft : mStage.scrollTop) : ''}`;
       }
       if (rmState.layout === 'paginated') return `${base}|${rmState.secIndex || 0}|${rmState.pageIndex || 0}`;
       const sc = rmScrollerEl();
@@ -603,6 +608,15 @@
     function rmResizeStartAnchor() {
       if (rmRestSnap && !rmRestSnapTimer && rmRestSnap.base === rmBaseKey()) return rmRestSnap.anchor;
       return rmLayoutAnchor();
+    }
+
+    // Whether the place still stands where it was in scroll view: a window that only got taller moved no
+    // line, and putting it back would tidy the line cut by the edge and so move the text
+    function rmPlaceHeld(anchor) {
+      if (!anchor || rmState.media === 'manga' || rmState.layout === 'paginated' || anchor.center) return false;
+      const now = rmReadAnchor();
+      return !!now && now.file === anchor.file && now.char_offset === anchor.char_offset && !now.past === !anchor.past
+        && typeof now.edge === 'number' && typeof anchor.edge === 'number' && Math.abs(now.edge - anchor.edge) < 1;
     }
 
     // A page is read from its top. When a new anchor (a place saved on another screen, the top of
@@ -666,9 +680,9 @@
           if (el) {
             rmBarIgnoreScrollUntil = Date.now() + 200;
             if (mStage.classList.contains('rm-manga-vtext') && typeof rmMangaScrollToCard === 'function') {
-              rmMangaScrollToCard(mStage, el, anchor.page_frac || 0);
+              rmMangaScrollToCard(mStage, el, anchor.page_frac || 0, anchor.page_gap || 0);
             } else {
-              const targetTop = el.offsetTop + Math.round((anchor.page_frac || 0) * el.offsetHeight);
+              const targetTop = el.offsetTop + Math.round((anchor.page_frac || 0) * el.offsetHeight - (anchor.page_gap || 0));
               mStage.scrollTop = Math.max(0, targetTop);
               rmBarLastPos = mStage.scrollTop;
             }

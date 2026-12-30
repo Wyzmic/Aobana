@@ -414,7 +414,7 @@
       const chapter = d.chapter_no ?? p.row.chapter_no ?? 0;
       const file = media === 'audio' ? d.file + String.fromCharCode(92) + chapter : d.file;
       // nth: which copy of the sentence, where its part says it more than once (/api/reader/at)
-      const target = media === 'manga' ? { file, page: p.row.page || 1 } : { file, text: doc.body.textContent || '', nth: d.nth || 0 };
+      const target = media === 'manga' ? { file, page: p.row.page || 1, line: p.row.line || '', nth: d.nth || 0 } : { file, text: doc.body.textContent || '', nth: d.nth || 0 };
       // backSeq: this page's history entry (core.js aobanaSeq), the one Back returns to
       const backSeq = (history.state && typeof history.state === 'object' && history.state.aobanaSeq) || 0;
       jumpToReadingMode({ media, folder: (customShaped(media) && d.path) || d.folder, file, target, explicitStart: true, back: 'card', backSeq, peek: true });

@@ -137,6 +137,10 @@
       return html;
     }
 
+    // A level of whole titles (core.js wholeTitles) counts the chosen ones alone: no other title shows a 0
+    function levelCounted(f) {
+      return wholeTitles() && !!(sidebarData?.folder_counts || {})[f];
+    }
     function sidebarRow(f) {
       const data = sidebarData;
       const isSelected = currentFolders.includes(f) ? 'selected' : '';
@@ -153,7 +157,7 @@
                 <span class="folder-name">${markName(name, document.getElementById('folder-filter')?.value)}</span>
                 ${folderTagHtml(media)}
               </span>
-              ${PARAMS.get('q') && hasCount ? `<span class="count-badge">${fmt(count)}</span>` : ''}
+              ${(PARAMS.get('q') ? hasCount : isSelected && levelCounted(f)) ? `<span class="count-badge">${fmt(count)}</span>` : ''}
             </a>
           </li>`;
     }
@@ -457,6 +461,6 @@
         el.textContent = t('all');
       }
       const badge = el.nextElementSibling;
-      badge.hidden = !PARAMS.get('q') || count == null;
+      badge.hidden = (!PARAMS.get('q') && !(n && currentFolders.some(levelCounted))) || count == null;
       badge.textContent = count == null ? '' : fmt(count);
     }

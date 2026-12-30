@@ -322,6 +322,13 @@ def _copies_before(before, needle):
     return n
 
 
+def _manga_nth(conn, rowid):
+    return conn.execute(
+        "SELECT COUNT(*) FROM manga m JOIN manga_pages p ON p.rowid = m.rowid, manga m0 JOIN manga_pages p0 ON p0.rowid = m0.rowid "
+        "WHERE m0.rowid = ? AND m.rowid BETWEEN ? AND ? AND m.source_id = m0.source_id AND p.page = p0.page AND m.line = m0.line",
+        (rowid, rowid - 1000, rowid - 1)).fetchone()[0]
+
+
 @app.route("/api/reader/at", methods=["GET"])
 def api_reader_at():
     media = request.args.get("media", "").strip().lower()
@@ -355,7 +362,7 @@ def api_reader_at():
     found = row is not None and row[0] == file and (not text or row[1] == text)
     offset = _reader_offset(conn, table, file, rowid) if found else 0
     # Reading mode finds the line by its text; `nth` says which copy where the part has it twice
-    nth = _reader_nth(conn, table, media, file, rowid, offset) if found and media != 'manga' else 0
+    nth = 0 if not found else _manga_nth(conn, rowid) if media == 'manga' else _reader_nth(conn, table, media, file, rowid, offset)
     # An audiobook's part in Reading mode is its chapter: the row's own, since a saved line keeps no chapter
     part = conn.execute('SELECT chapter FROM audio_lines WHERE rowid = ?', (rowid,)).fetchone() if found and media == 'audio' else None
     return jsonify({"status": "ok" if found else "line_gone", "media": media, "file": file, "folder": folder,

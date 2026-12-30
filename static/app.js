@@ -589,7 +589,7 @@
       clearPins();
       pinFolders(currentFolders);
       if (!multiPick && currentFolders.length > 1) applyFolders(currentFolders.slice(-1), true);
-      if (allResults.length === 0 && PARAMS.get('q')) setEmptyStateForFolders(currentFolders);
+      if (allResults.length === 0 && (PARAMS.get('q') || wholeTitles())) setEmptyStateForFolders(currentFolders);
       if (multiPick && pinnedFolders.length) sidebarShown = SIDEBAR_PAGE;
       if (sidebarData) { drawSidebar(); revealChosen(); }
       if (multiPick && pinnedFolders.length) { const side = document.querySelector('.sidebar'); if (side) side.scrollTop = 0; }

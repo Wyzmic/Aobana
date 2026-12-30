@@ -113,8 +113,8 @@
     .rm-topbar svg { width: 17px; height: 17px; display: block; }
 
     .rm-fallback-banner {
-      position: absolute; right: 1em; bottom: 1em; z-index: 30;
-      max-width: min(420px, calc(100% - 2em));
+      position: absolute; right: 12px; bottom: calc(12px + var(--rm-peek-room, 0px)); z-index: 30;
+      max-width: min(452px, calc(100% - 24px)); box-sizing: border-box;
       display: flex; align-items: center; gap: 0.9em; padding: 0.8em 1em;
       background: var(--bg-card); border: 1px solid var(--gold, var(--border-strong));
       border-radius: 10px; box-shadow: 0 8px 24px var(--shadow);
@@ -369,10 +369,11 @@
       max-height: 100%; max-width: 82vw; margin: auto 0.8em;
     }
     .rm-stage.rm-horizontal.rm-continuous .rm-epub-root .rm-scaled-img {
-      display: block; margin: 0.8em 0;
+      display: block; margin: 0.8em 0; margin-inline: 0 !important;
       position: relative; left: 50%; transform: translateX(-50%);
       object-fit: contain;
     }
+    .rm-stage.rm-horizontal.rm-continuous .rm-epub-root .rm-in-line { display: block !important; }
     .rm-stage.rm-vertical.rm-continuous .rm-epub-root .rm-scaled-img {
       display: block; margin: 0 0.8em;
       position: relative;
@@ -517,7 +518,7 @@
       gap: 0.8em; padding: 0.8em 0.4em 3em; box-sizing: border-box;
     }
     .rm-mokuro-canvas {
-      position: absolute; top: 0; left: 0; transform-origin: 0 0; will-change: transform;
+      position: absolute; top: 0; left: 0; transform-origin: 0 0;
       cursor: default;
     }
     .rm-mokuro-canvas.rm-dragging { cursor: grabbing; }
@@ -550,6 +551,10 @@
     .rm-text-box.rm-hovered p, .rm-text-box.rm-selkeep p { display: table; }
     @media (hover: hover) {
       .rm-text-box:hover p { display: table; }
+    }
+    .rm-box-lit {
+      position: absolute; z-index: 1000; pointer-events: none; margin: -8px; padding: 8px; box-sizing: content-box;
+      border-radius: 10px; background: color-mix(in srgb, var(--accent) 30%, transparent); box-shadow: 0 0 0 2px var(--accent);
     }
     .rm-boxes-always .rm-text-box {
       background: rgba(255, 255, 255, 0.92); border: 1px solid var(--accent-line);

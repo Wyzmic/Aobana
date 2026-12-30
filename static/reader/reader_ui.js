@@ -480,6 +480,8 @@
       ];
       const isManga = rmState.media === 'manga';
       const mangaText = isManga && rmMangaTextOnly(rmState.part);
+      // A size for each layout, as a book's
+      const mangaScaleKey = p.manga_layout === 'strip' ? 'image_scale' : 'page_image_scale';
       const isSubs = rmState.media === 'subs';
       const fixed = rmFixedPrefs();
       // Page turns exist in page view and in a manga's single pages, never in its strip.
@@ -545,14 +547,13 @@
             <span class="rm-set-label">${esc(t('rm_font'))}</span>
             ${rmFontSelectHtml(p.font_family, 'reader')}
           </div>
-          ${p.manga_layout === 'strip' ? `
           <div class="rm-set-row">
             <span class="rm-set-label">${esc(t('rm_image_scale'))}</span>
             <div class="rm-range-row">
-              <input type="range" min="25" max="100" step="5" value="${p.image_scale || 80}" oninput="rmLiveRangePref('image_scale', Number(this.value), this.nextElementSibling, this.value + '%')" onchange="rmUpdatePrefs({image_scale:Number(this.value)}, {rebuildSettings:false, endDrag:true})">
-              <span class="rm-range-val">${p.image_scale || 80}%</span>
+              <input type="range" min="${RM_IMAGE_SCALE.min}" max="${RM_IMAGE_SCALE.max}" step="${RM_IMAGE_SCALE.step}" value="${rmImageScale(p, mangaScaleKey)}" oninput="rmLiveRangePref('${mangaScaleKey}', Number(this.value), this.nextElementSibling, this.value + '%')" onchange="rmUpdatePrefs({${mangaScaleKey}:Number(this.value)}, {rebuildSettings:false, endDrag:true})">
+              <span class="rm-range-val">${rmImageScale(p, mangaScaleKey)}%</span>
             </div>
-          </div>` : ''}` : ''}`}
+          </div>` : ''}`}
           <div class="rm-set-row">
             <span class="rm-set-label">${esc(t('rm_theme'))}</span>
             <div class="rm-theme-grid">${themes.map(([v, lbl]) =>
@@ -631,8 +632,8 @@
           <div class="rm-set-row">
             <span class="rm-set-label">${esc(t('rm_image_scale'))}</span>
             <div class="rm-range-row">
-              <input type="range" min="25" max="100" step="5" value="${p.image_scale || 80}" oninput="rmLiveRangePref('image_scale', Number(this.value), this.nextElementSibling, this.value + '%')" onchange="rmUpdatePrefs({image_scale:Number(this.value)}, {rebuildSettings:false, endDrag:true})">
-              <span class="rm-range-val">${p.image_scale || 80}%</span>
+              <input type="range" min="${RM_IMAGE_SCALE.min}" max="${RM_IMAGE_SCALE.max}" step="${RM_IMAGE_SCALE.step}" value="${rmImageScale(p)}" oninput="rmLiveRangePref('image_scale', Number(this.value), this.nextElementSibling, this.value + '%')" onchange="rmUpdatePrefs({image_scale:Number(this.value)}, {rebuildSettings:false, endDrag:true})">
+              <span class="rm-range-val">${rmImageScale(p)}%</span>
             </div>
           </div>` : ''}
           ${rmState.media === 'epub' && layoutVal === 'paginated' ? rmPageImageHtml(p, v => `rmUpdatePrefs({page_image:'${v}'})`,
@@ -890,7 +891,7 @@
       if (!rmResizeAnchor || rmResizeFrame || rmState.media === 'manga' || rmState.layout === 'paginated') return;
       rmResizeFrame = requestAnimationFrame(() => {
         rmResizeFrame = 0;
-        if (rmResizeAnchor && rmResizeTimer) rmRestoreAnchorAt(rmResizeAnchor);
+        if (rmResizeAnchor && rmResizeTimer && !rmPlaceHeld(rmResizeAnchor)) rmRestoreAnchorAt(rmResizeAnchor);
       });
     }
     let rmResizeFrame = 0;
@@ -929,7 +930,8 @@
       rmMeasurePagination();
       const playing = typeof rmFollowPlace === 'function' ? rmFollowPlace() : null;
       const keep = playing ? playing.anchor : anchor;
-      if (keep) {
+      if (keep && !playing && rmPlaceHeld(keep)) rmNoteRest(keep);
+      else if (keep) {
         rmRestoreAnchor(keep);
         rmNoteRest(rmLanded && rmLanded.key === rmPositionKey() ? rmLanded.anchor : keep);
       }

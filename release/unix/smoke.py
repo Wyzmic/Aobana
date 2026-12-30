@@ -1,6 +1,6 @@
 """Start a built Aobana the way a user does, index a tiny library through the Library tab's API,
 and search it. Exit 0 only if the subtitle, the book, the manga line, the audiobook line and both
-Custom lines (a .txt and a .md) all come back.
+Custom lines (a .txt and a .md) all come back, and the audiobook line's own audio, cut by ffmpeg.
 
     python release/unix/smoke.py <command that starts Aobana> [args...]
     xvfb-run -a python release/unix/smoke.py --window <command> [args...]
@@ -20,6 +20,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import wave
 import zipfile
 
 
@@ -84,6 +85,9 @@ def make_library(root):
     with open(os.path.join(audio, "テスト朗読", "テスト朗読.srt"), "w", encoding="utf-8") as fh:
         fh.write(f"1\n00:00:01,000 --> 00:00:04,000\n{AUDIO_LINE}\n\n"
                  "2\n00:00:05,000 --> 00:00:08,000\n帰りに雨が降り出した。\n")
+    with wave.open(os.path.join(audio, "テスト朗読", "テスト朗読.wav"), "wb") as w:
+        w.setparams((1, 2, 8000, 0, "NONE", ""))
+        w.writeframes(b"".join(int(6000 * ((n % 20) / 10 - 1)).to_bytes(2, "little", signed=True) for n in range(9 * 8000)))
     return subs, books, manga, custom, audio
 
 
@@ -180,12 +184,19 @@ def main(cmd, window=False):
         print(f"smoke: 昼寝 -> {len(subs_hits)} subtitle line(s), 地図 -> {len(book_hits)} book sentence(s), "
               f"傘 -> {len(manga_hits)} manga line(s), 朝市 -> {len(audio_hits)} audiobook line(s), "
               f"桜 -> {len(txt_hits)} and 灯台 -> {len(md_hits)} Custom line(s)")
+        try:
+            with urllib.request.urlopen(f"{BASE}/api/audiobook/clip/aobana-book-{audio_hits[0]['rowid']}.ogg", timeout=60) as r:
+                clip = r.read()
+        except (OSError, IndexError) as error:
+            clip = b""
+            print(f"smoke: FAIL no audio for the audiobook line: {error}")
+        print(f"smoke: the audiobook line's audio, {len(clip)} bytes")
         update = wait_for("the update check", lambda: (lambda u: u if u.get("checked") else None)(
             get("/api/update")), 30)
         print(f"smoke: /api/update current {update['current']}, latest {update['latest']}")
         page = urllib.request.urlopen(BASE + "/", timeout=10).read().decode("utf-8")
         ok = (bool(subs_hits) and bool(book_hits) and bool(manga_hits) and bool(audio_hits) and bool(txt_hits)
-              and bool(md_hits)
+              and bool(md_hits) and clip.startswith(b"OggS")
               and "露草" in page)
         network = bool(update.get('latest')) or release_network_available()
         if not update_check_ok(update, network):

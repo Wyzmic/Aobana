@@ -3,6 +3,7 @@ import bisect
 import concurrent.futures
 import functools
 import itertools
+import json
 import math
 import multiprocessing
 import random
@@ -48,7 +49,7 @@ from aobana.search.media_tab import (
 from aobana.search.progress import (
     _ABORTED, _audio_only_now, _audio_only_search, _computing_enter, _computing_exit, _file_lookup,
     _finish_learn, _in_slice, _LAZY_READS, _lazy_step, _learn_cost, _learn_table_row, _learn_worker_ratio,
-    reader_target, _render_learn, _result_flight_join, _result_flight_release, _SEARCH_PROGRESS,
+    HEARD, reader_target, _render_learn, _result_flight_join, _result_flight_release, _SEARCH_PROGRESS,
     search_progress, _SEARCH_PROGRESS_LOCK, _search_targets, _SLICE_HI, _SLICE_LO, _work_page_now,
 )
 
@@ -1419,10 +1420,32 @@ def _matches_folder_set(m_type, raw, folder_set, colliding):
     return format_folder_key(m_type, raw, colliding) in folder_set
 
 
+def whole_titles(q, folder, file, learn):
+    chosen = [folder] if isinstance(folder, str) else folder or ()
+    return bool(not q and not file and learn and any(chosen) and learn.partition(':')[0] in iplusone.LEVELS)
+
+
+def whole_heard(targets, folder_set, folder_media):
+    if not _audio_only_now():
+        return None
+    heard = set()
+    for _, conn, m_type in targets:
+        names = _media_raw_folders(folder_set or (), m_type, folder_media) if conn is not None and HEARD.get(m_type) else ()
+        if not names:
+            continue
+        from aobana.search.audiobook import heard_now
+        if conn.execute('SELECT 1 FROM sources WHERE title IN (SELECT value FROM json_each(?)) '
+                        'AND id IN (SELECT value FROM json_each(?)) LIMIT 1',
+                        (json.dumps(sorted(names)), json.dumps(heard_now(conn)[0]))).fetchone():
+            heard.add(m_type)
+    return heard
+
+
 def _search_key(q, sort, seed, media, exact, folder_set, file, targets, folder_media=None, ruby_only=False,
                 learn=''):
     key = _result_cache_key(q, sort, seed, media, exact, None, file, targets, ruby_only, learn)
-    if not q:
+    whole = whole_titles(q, folder_set, file, learn)
+    if not q and not whole:
         return key, None
     if file:
         runs_by_media = {}
@@ -1442,11 +1465,12 @@ def _search_key(q, sort, seed, media, exact, folder_set, file, targets, folder_m
         except Exception:
             folder_media = {}
     runs_by_media = {}
+    heard = whole_heard(targets, folder_set, folder_media) if whole else None
     for table, conn, m_type in targets:
         if conn is None:
             continue
         m_folders = _media_raw_folders(folder_set, m_type, folder_media)
-        if not m_folders:
+        if not m_folders or (heard and m_type not in heard):
             runs_by_media[m_type] = []
             continue
         if m_type == "epub":
@@ -1454,11 +1478,17 @@ def _search_key(q, sort, seed, media, exact, folder_set, file, targets, folder_m
         else:
             m_runs = _source_runs(conn, table, m_type, m_folders)
         if m_runs is None:
+            if whole:
+                # Never under the whole library's key: only the chosen titles are read, by their names here
+                runs_by_media = None
+                break
             return key, None
         runs_by_media[m_type] = m_runs
-    if not runs_by_media:
+    if not runs_by_media and not whole:
         return key, None
     scoped = _result_cache_key(q, sort, seed, media, exact, tuple(sorted(folder_set)), file, targets, ruby_only, learn)
+    if whole:
+        return scoped, runs_by_media
     if scoped is not None and _result_cache_get(scoped) is not None:
         return scoped, runs_by_media
     from aobana.search import lazy_order
@@ -1766,6 +1796,11 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
         load_book_authors(db_epub)
 
     dbs = db if isinstance(db, dict) else {'subs': db_subs, 'epub': db_epub, 'manga': db_manga}
+    # i+1 with titles chosen and no word: a search of their every sentence, 完全一致 and ルビのみ without a word to act on
+    whole = whole_titles(q, folder, file, learn)
+    if whole:
+        exact = ruby_only = False
+    # ♪ with no word: the list on the left keeps every title; which of the chosen ones are read is whole_heard's
     targets = _search_targets(dbs, db_epub, media, db_manga, _audio_only_search(q))
 
     if isinstance(folder, (list, tuple)):
@@ -1778,7 +1813,7 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
         pin_list = [pins]
     else:
         pin_list = []
-    if not q:
+    if not q and not whole:
         folder = next(iter(folder_set)) if folder_set and len(folder_set) == 1 else None
 
     all_folders_list = ()
@@ -1800,7 +1835,7 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
         info["outside_media"] = []
     colliding = _colliding_folders(folder_media)
 
-    if not q:
+    if not q and not whole:
         all_folders = list(all_folders_list)
         global_counts = {f: 0 for f in all_folders}
         if not folder or not _folder_in_media(folder, folder_media):
@@ -1958,7 +1993,7 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
         form_on = kanji_forms.switches()
         strict = None if is_exact_phrase or not clean_q else kanji_forms.strict_words(clean_q, form_on)
         
-        if not clean_q and not wild:
+        if not clean_q and not wild and not whole:
             return [], {}, 0, [], False
 
         if not scan_only and folder_set:
@@ -2146,9 +2181,9 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
                 learn_vocab = learn_target = None
         if learn:
             learn_mode, learn_vocab = iplusone.resolve(learn)
-            if one_word:
+            if one_word and not whole:
                 learn_target = _learn_target(clean_q)
-            if not (learn_target or learn_pattern):
+            if not (learn_target or learn_pattern or whole):
                 learn_mode = learn_vocab = None
         if learn_target:
             if not r_terms:
@@ -2159,7 +2194,8 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
         if learn:
             if info is not None:
                 info["learn"] = {"mode": learn_mode or "off", "unsupported": learn_mode is None,
-                                 "target_known": target_known, "pattern": learn_pattern is not None}
+                                 "target_known": target_known, "pattern": learn_pattern is not None,
+                                 "titles": whole}
             if learn_mode is None:
                 learn = ''
         def pattern_words(row_bases, clean, m_type, lens):
@@ -2169,6 +2205,8 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
                                      (row_bases or '').split())
 
         def row_learn(units, row_bases, clean, row_readings, m_type, lens, only=False):
+            if whole:
+                return iplusone.analyze_line(units, learn_vocab) + (False,)
             if learn_pattern is None and not learn_target:
                 return iplusone.analyze(units, (), learn_vocab, target_known=False) + (False,)
             others = iplusone.same_kana(units, row_readings, learn_target, row_kana) if row_kana else ()
@@ -2212,6 +2250,9 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
             grouped = sort == "recommended"
 
             def pass1(r, m_type):
+                if whole:
+                    units = iplusone.row_units(r[5], r[3], m_type or 'subs', r[1])
+                    return plain_pass1(r, m_type) if iplusone.matches_level_line(learn_mode, units, learn_vocab) else None
                 got = plain_pass1(r, m_type)
                 if got is None:
                     return None
@@ -2271,6 +2312,8 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
                     last_file[0] = r[2]
                 return (*got, last_file[0])
 
+        heard = whole_heard(targets, folder_set, folder_media) if whole else None
+        unheard = heard is not None and not heard
         cache_key, runs = _search_key(q, sort, seed, media, exact, folder_set, file, targets, folder_media, ruby_only, learn)
         if info is not None:
             info["list"] = list_name(cache_key)
@@ -2278,10 +2321,12 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
             cache_key = None
             runs = None
         scan_targets = targets
-        if runs is not None:
+        if runs is not None or whole:
             scan_targets = [t for t in targets if t[1] is not None
-                            and (runs.get(t[2]) if file else _media_raw_folders(folder_set or (), t[2], folder_media))]
-            if info is not None:
+                            and (runs.get(t[2]) if file else _media_raw_folders(folder_set or (), t[2], folder_media))
+                            and not (heard and t[2] not in heard)]
+            # Of whole titles there are no other titles' counts to ask for
+            if info is not None and not whole:
                 info["scoped"] = True
         cached = _result_cache_get(cache_key)
         if cached is None and cache_key is not None:
@@ -2348,7 +2393,7 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
                 where_params.extend(w_params)
 
         def kept_wheres(table_name, wheres, where_params):
-            if table_name == 'audio' and _audio_only_now():
+            if table_name == 'audio' and _audio_only_now() and not unheard:
                 from aobana.search.audiobook import heard_where, timed_where
                 heard_sql, heard_params = heard_where(next(c for t, c, _ in targets if t == 'audio'), "audio.source_id")
                 wheres.append(heard_sql)
@@ -2474,13 +2519,15 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
                 file_sql, file_params = _file_where(table_name, file, targets)
                 wheres.append(file_sql)
                 where_params.extend(file_params)
-            elif folder and not q:
+            elif folder and not q and not whole:
                 folder_sql, folder_params = folder_prefix_where("file", folder)
                 wheres.append(folder_sql)
                 where_params.extend(folder_params)
             if scan_bounds is not None:
                 wheres.append(f"{table_name}.rowid BETWEEN ? AND ?")
                 where_params.extend(scan_bounds)
+            if whole and not wheres:
+                wheres.append("1")
             match = None
             if r_terms or r_neg or (wild and table_name in leads):
                 match = (f"SELECT count(*) FROM {table_name} WHERE {' AND '.join(wheres)}", where_params,
@@ -2490,9 +2537,13 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
                 match = (f"SELECT count(*) FROM {table_name} WHERE {wheres[0]}", where_params[:n_params], "match")
             return wheres, where_params, match
 
-        def _count_sql(table_name, m_type):
+        def _count_sql(table_name, m_type, conn):
             match = build_where(table_name)[2]
             m_runs = runs.get(m_type) if isinstance(runs, dict) else runs
+            if whole and m_runs:
+                # Every row of the chosen titles is read
+                return (f"SELECT count(*) FROM {_row_store(conn, table_name) or table_name} WHERE rowid BETWEEN ? AND ?",
+                        {"params": [], "runs": [(lo, hi) for lo, hi, _ in m_runs]}, "match")
             if match is not None and match[2] == "reading" and table_name in leads:
                 s_sql, s_params, _ = build_where(table_name, (_SLICE_LO, _SLICE_HI))[2]
                 spec = {"kanji": leads[table_name], "slice": s_params}
@@ -2512,7 +2563,7 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
                      "pass_start": None,
                      "workers": 1, "delay": search_delay, "max_workers": search_workers, "limit": limit,
                      "expected_rows": None, "sort": sort,
-                     "counts": [(t, *_count_sql(t, m)) for t, c, m in scan_targets if c is not None]}
+                     "counts": [(t, *_count_sql(t, m, c)) for t, c, m in scan_targets if c is not None]}
             with _SEARCH_PROGRESS_LOCK:
                 _SEARCH_PROGRESS[cache_key] = entry
             progress.append(cache_key)
@@ -2522,7 +2573,7 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
         # A plain one-word search of many rows reads only the rows its page needs (lazy_order); any other
         # search, or one it cannot answer, takes the whole scan below with the same answers
         lazy_out = None
-        if cached is None and runs is None and not scan_only and cache_key is not None:
+        if cached is None and runs is None and not scan_only and cache_key is not None and not whole:
             from aobana.search import lazy_order
             if entry is not None and abort_flag is not None:
                 entry.update(phase="lazy", lazy_start=time.monotonic(), lazy_done=0, lazy_counted=None)
@@ -2560,7 +2611,7 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
         scan_raw_lines = set() if scan_only else None
         total_seen = 0
         parallel_ok = (not scan_only and search_workers > 1 and sort != "chrono"
-                       and runs is None and not file)
+                       and runs is None and not file and not whole)
         deadline = search_started + search_delay
         for table_name, db_conn, m_type in (scan_targets if cached is None else ()):
             if db_conn is None: continue
@@ -2581,7 +2632,7 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
             plain_cols = cols
             target_folders = (_media_raw_folders(folder_set, m_type, folder_media) if (folder_set and not scan_only)
                               else ({split_folder_key(f)[1] for f in folder_set} if folder_set else None))
-            f_filter = target_folders if runs is not None else None
+            f_filter = target_folders if runs is not None or whole else None
             m_runs = runs.get(m_type) if isinstance(runs, dict) else (runs if m_type == "epub" else None)
             run_clause, run_params = where_clause, where_params
             if m_runs is not None and table_name in leads:
@@ -2693,7 +2744,7 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
                 entry["sql_seconds"][table_name] = spent
                 entry["table_runs"][table_name] = (spent, entry.get("parallel_start") is not None, seen)
                 alone = not (computing and computing[-1]["shared"])
-                if alone:
+                if alone and not whole:
                     _learn_table_row(sort, table_name, "reading" if r_terms or r_neg else
                                      "match" if "MATCH" in wheres[0] else "like",
                                      entry.get("parallel_start") is not None, spent, seen)
@@ -2725,6 +2776,12 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
             _subs_media_order(valid_results, dbs['subs'])
         if dbs.get('custom') is not None:
             _custom_source_order(valid_results, dbs['custom'])
+        if whole and cached is None:
+            # A line a title repeats (an opening's words in every episode) shows once here too, at its first place
+            once = {}
+            for x in valid_results:
+                once.setdefault((x[_LEAN_MEDIA], x[_LEAN_FOLDER], x[_LEAN_LINE]), x)
+            valid_results = list(once.values())
     else:
         valid_results.sort(key=lambda x: x[_LEAN_SCORE], reverse=True)
     if cached is None and learn_mode == 'first' and sort not in ("recommended",) + DIFFICULTY_SORTS:
@@ -2759,7 +2816,7 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
         entry.update(phase="render", render_start=time.monotonic(), render_rows=len(cached_page or ()))
         with _SEARCH_PROGRESS_LOCK:
             entry["render_alone"] = len(_SEARCH_PROGRESS) == 1
-        if lazy_out is None:
+        if lazy_out is None and not whole:
             _finish_learn(entry)
     paginated_chunk = cached_page
     if q and lazy_out is not None:
@@ -2813,6 +2870,9 @@ def _search_results(db, q, folders, sort, folder, exact, abort_flag, limit, offs
         all_folders = sorted(global_counts.keys(), key=lambda f: global_counts[f], reverse=True)
         global_total = sum(global_counts.values())
     else:
+        # Whole titles: every title stays listed, the chosen ones with their sentences of this level
+        all_folders = list(all_folders_list)
+        global_counts = {**{f: 0 for f in all_folders}, **folder_counts}
         global_total = get_db_total(dbs, db_epub, media, db_manga)
     has_more = (offset + limit) < n_valid
     if entry is not None:

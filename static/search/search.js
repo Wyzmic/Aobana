@@ -12,7 +12,8 @@
       const q = PARAMS.get('q');
       setTitle(q ? t('title_results', { q }) : t('tab_search'));
       sidebarTrouble = null;
-      searchUnanswered = q ? { inPage } : null;
+      const whole = wholeTitles(), searches = q || whole;
+      searchUnanswered = searches ? { inPage } : null;
 
       if (currentSearchController) {
           currentSearchController.abort();
@@ -22,18 +23,25 @@
       searchGen++;
       hasMoreResults = false;
       stopSearchEta();
-      const holding = !!(inPage && q && allResults.length);
+      const holding = !!(inPage && searches && allResults.length);
       if (!holding) updateCountNote(null);
 
-      if (!q) {
+      if (!searches) {
         document.getElementById('main-loading').style.display = 'none';
+        // The last title of a level let go: its sentences leave with it, or its error line, and the room held for them
+        const left = document.getElementById('results');
+        left.style.minHeight = '';
+        if (allResults.length) { allResults = []; renderBatches(); setupLoadMoreSentinel(); }
+        else left.innerHTML = '';
+        document.getElementById('empty-state').style.display = 'none';
+        updateLearnNote(null);
         cancelServerSearch(0);
         showSearchHistory(inPage);
         return;
       }
       renderFilterNote();
 
-      saveToHistory(q, PARAMS.get('exact') === 'on', PARAMS.get('ruby_only') === 'on');
+      if (q) saveToHistory(q, PARAMS.get('exact') === 'on', PARAMS.get('ruby_only') === 'on');
       store.set('aobana_last_search', window.location.pathname + window.location.search);
 
       document.getElementById('history-state').style.display = 'none';
@@ -96,7 +104,7 @@
           empty.textContent = t('db_dir_missing', { path: data.db_dir_missing });
         }
         // A search with no line at all: the ordinary 'no results', and no other level tried
-        if (LEARN !== 'off' && LEARN !== 'first' && data.learn && !data.learn.unsupported && !data.learn.no_lines && !currentFolders.length) {
+        if (!whole && LEARN !== 'off' && LEARN !== 'first' && data.learn && !data.learn.unsupported && !data.learn.no_lines && !currentFolders.length) {
           // an empty level switches to the nearest one with sentences, and says so
           if (!inPage && !(data.results || []).length && switchLearnLevel(data.learn.target_known)) return;
           const empty = document.getElementById('empty-state');
@@ -400,7 +408,7 @@
       } catch (e) { return null; }
     }
     window.addEventListener('pagehide', () => {
-      if (TAB !== 'search' || new URLSearchParams(location.search).get('q')) return;
+      if (TAB !== 'search' || (new URLSearchParams(location.search).get('q') || '').trim()) return;
       try { sessionStorage.setItem(tabPlaceKey(), JSON.stringify({ at: tabPlaceHere(), y: Math.round(window.scrollY), all: historyAll })); } catch (e) {}
     });
     function historyHtml(history) {
@@ -503,6 +511,8 @@
         [kind('reading'), helpExample('名＝めい', t('help_ex_mei')) + helpExample('名＝な', t('help_ex_na')) + helpExample('入る＝いる', t('help_ex_iru'))],
         [kind('ruby'), helpExample('丸＝がん', t('help_ex_ruby'), true)],
         [esc(t('help_titles')), `<span class="folder-hint">${esc(tTouch(folderHintKey()))}</span>`],
+        // Only where the i+1 menu is (learn.js#renderLearnControl): with no list of known words there is none to pick from
+        ...(KNOWN.available ? [['i+1', `<span>${esc(t('help_learn'))}</span>`]] : []),
       ];
       // 検索のコツ: the kinds put together
       const tips = [['one', 'おいしい "食べて"'], ['form', '見る -"見て"'], ['word', '名＝な -名前'], ['between', 'しか*ない -"しかない"'], ['reading', '人気＝ひとけ ない']]
@@ -873,7 +883,7 @@
       const res = await apiPost('/api/library', { search_audio_only: on }).catch(() => ({}));
       if (res.error || res.ok === false) return;
       showAudioOnly(on);
-      if (!PARAMS.get('q')) return;
+      if (!PARAMS.get('q') && !wholeTitles()) return;
       dropSearchReturn();
       location.reload();
     }

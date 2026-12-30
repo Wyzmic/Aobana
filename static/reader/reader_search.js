@@ -445,7 +445,7 @@
       document.querySelectorAll('#rm-search-list .rm-search-row.active').forEach(el => el.classList.remove('active'));
       document.querySelector(`#rm-search-list .rm-search-row[data-i="${i}"]`)?.classList.add('active');
       rmToggleSearch(false);
-      const text = rmSearchText(r), nth = rmState.media === 'manga' ? 0 : await rmSearchNth(i);
+      const text = rmSearchText(r), nth = await rmSearchNth(i);
       // Another row chosen, another search made or the reader closed meanwhile: that goes on, this ends
       if (rmSearch.at !== i || rmSearch.rows[i] !== r || !isReadingModeOpen()) return;
       const beforePos = rmCapturePos();
@@ -465,7 +465,8 @@
         if (anchor) { anchor.center = true; rmRestoreAnchor(anchor); rmUpdateProgressUI(); }
       }
       if (rmState.textMissed) rmToast(t('rm_place_gone'));
-      else if (rmState.media !== 'manga') await rmMarkLanded(text, nth);
+      else if (rmState.media === 'manga') rmMarkMangaLine(r.page, r.line, nth);
+      else await rmMarkLanded(text, nth);
       rmPushLinkHistory(beforePos, rmCapturePos());
       saveMediaState();
       rmSaveProgressNow(false);
@@ -660,8 +661,10 @@
       }
     }
 
-    function rmSearchGlow(range) {
-      const hl = rmLitBare(range) ? null : new Highlight(range);
+    // `box`: a manga balloon's light, an element of its own; `over`: a line on a card with a ground of its own
+    function rmSearchGlow(range, box = null, over = false) {
+      const hl = box || (!over && rmLitBare(range)) ? null : new Highlight(range);
+      if (box) rmLitBox = box;
       if (hl) rmHitTints();
       rmSearchLit = range;
       const still = motionOff();
@@ -677,7 +680,8 @@
         const step = t >= end ? 0 : Math.max(1, Math.round(a * RM_HIT_STEPS));
         if (!hl) {
           if (!step) { rmSearchUnmark(); return; }
-          rmLitDraw(range, 0.3 * a);
+          if (box) box.style.opacity = String(Math.round(a * 1000) / 1000);
+          else rmLitDraw(range, 0.3 * a);
           rmSearchMarkRaf = requestAnimationFrame(frame);
           return;
         }

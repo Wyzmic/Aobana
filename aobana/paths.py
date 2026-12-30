@@ -1034,12 +1034,41 @@ def silence_scan(cfg=None):
     return (load_config() if cfg is None else cfg).get("silence_scan") is not False
 
 
+def own_ffmpeg():
+    exe = os.path.join(BASE_DIR, "ffmpeg", "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    return exe if os.path.isfile(exe) else None
+
+
+_FFMPEG_RUNS = {}
+
+
+def _ffmpeg_runs(exe):
+    if exe not in _FFMPEG_RUNS:
+        import subprocess
+        try:
+            _FFMPEG_RUNS[exe] = subprocess.run(
+                [exe, "-version"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode == 0
+        except subprocess.TimeoutExpired:
+            # Slow (a virus scan, a cold disk) is not broken
+            _FFMPEG_RUNS[exe] = True
+        except OSError:
+            _FFMPEG_RUNS[exe] = False
+    return _FFMPEG_RUNS[exe]
+
+
 def ffmpeg_path(cfg=None):
     import shutil
     saved = (load_config() if cfg is None else cfg).get("ffmpeg_path")
     if isinstance(saved, str) and saved and os.path.isfile(saved):
         return saved
-    return shutil.which("ffmpeg")
+    own = own_ffmpeg()
+    return own if own and _ffmpeg_runs(own) else shutil.which("ffmpeg")
+
+
+def ffmpeg_there():
+    own = own_ffmpeg()
+    return bool(own and _FFMPEG_RUNS.get(own, True)) or ffmpeg_path() is not None
 
 
 SUBTITLE_TAG_MODES = ("hide", "label", "line")

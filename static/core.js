@@ -652,6 +652,8 @@
     document.documentElement.style.setProperty('--no-more', JSON.stringify(t('no_more')));
 
     const PARAMS = new URLSearchParams(window.location.search);
+    // A link that searches for spaces alone is one with no word, as the box and the server read it
+    if (PARAMS.has('q') && !PARAMS.get('q').trim()) PARAMS.set('q', '');
     const TAB = PARAMS.get('view') === 'saved' ? 'saved'
               : ['search', 'saved', 'media', 'library', 'settings', 'guide'].includes(PARAMS.get('tab')) ? PARAMS.get('tab') : 'search';
     // 時系列順 both ways, and 易しい順 / 難しい順 by the known words (shown only with a list)
@@ -696,6 +698,10 @@
     const LEARN = !KNOWN.available ? 'off' : LEARNS.includes(PARAMS.get('learn')) ? PARAMS.get('learn')
                 : (LEARNS.includes(store.get('learn')) ? store.get('learn') : 'off');
     let currentFolders = TAB === 'search' ? PARAMS.getAll('folder').filter(Boolean) : [];
+    // No word, titles chosen and a level picked (i+0 to i+3, 既知語なし): a search of their every sentence
+    function wholeTitles(folders = currentFolders) {
+      return TAB === 'search' && !PARAMS.get('q') && folders.length > 0 && LEARN !== 'off' && LEARN !== 'first';
+    }
     let pinnedFolders = [];
     try { pinnedFolders = JSON.parse(sessionStorage.getItem('pinnedFolders') || '[]'); } catch (e) {}
     if (!Array.isArray(pinnedFolders)) pinnedFolders = [];

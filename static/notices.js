@@ -228,7 +228,7 @@
       { tab: 'settings', id: 'forms', v: '3.5', pane: 'general' },
       { tab: 'settings', id: 'known_kana', v: '3.5', pane: 'data' },
       { tab: 'guide', id: 'search', v: '3.5' },
-      { tab: 'guide', id: 'known', v: '3.5' },
+      { tab: 'guide', id: 'known', v: '3.6' },
       { tab: 'guide', id: 'cards', v: '3.5' },
       { tab: 'guide', id: 'media', v: '3.5' },
       { tab: 'guide', id: 'reader', v: '3.5' },

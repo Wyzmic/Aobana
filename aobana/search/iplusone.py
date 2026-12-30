@@ -717,6 +717,19 @@ def matches_level(mode, tokens, target, vocab, target_known, typed=None, reading
     return got is not None and got[0] == n
 
 
+def analyze_line(tokens, vocab):
+    _, known, total = analyze(tokens, (), vocab)
+    return total - known == 1, known, total
+
+
+def matches_level_line(mode, tokens, vocab):
+    n = LEVELS[mode]
+    _, known, total = analyze(tokens, (), vocab, stop_at=n)
+    if not total:
+        return False
+    return known == 0 and total > 1 if n is None else total - known == n
+
+
 def matches_level_words(mode, tokens, words, vocab, readings='', clean_text=''):
     return any(matches_level(mode, tokens, target, vocab, known, None, readings, clean_text)
                for target, known in _pattern_targets(words, vocab))

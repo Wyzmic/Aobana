@@ -21,9 +21,10 @@
       scroll_height_pct: 85,
       pad_x_px: 32,
       pad_y_px: 12,
-      image_scale: 80,
+      image_scale: 100,
       page_image: 'default',
-      page_image_scale: 80,
+      page_image_scale: 100,
+      image_unit: 'own',
       furigana: 'on',
       writing_mode: 'auto',
       layout: 'paginated',
@@ -97,21 +98,26 @@
           </div>`;
     }
     // The size of a book's images in page view: 既定 draws each as the book sets it, never past the
-    // page; 指定 fits each in that share of the page, as 画像の大きさ does in scroll view
-    // (reader_layout.js rmResizeEpubImages), and starts where scroll view's does, at 80%
-    const RM_PAGE_IMAGE = { min: 25, max: 100, step: 5, start: 80 };
-    function rmPageImageScale(p) {
-      const v = Number(p && p.page_image_scale);
-      return Number.isFinite(v) && v >= RM_PAGE_IMAGE.min && v <= RM_PAGE_IMAGE.max ? Math.round(v) : RM_PAGE_IMAGE.start;
+    // page; 指定 sizes each by its slider, as 画像の大きさ does in scroll view (rmImageLimits)
+    const RM_IMAGE_SCALE = { min: 25, max: 200, step: 5, start: 100 };
+    function rmImageScale(p, key = 'image_scale') {
+      const v = Number(p && p[key]);
+      return Number.isFinite(v) && v >= RM_IMAGE_SCALE.min && v <= RM_IMAGE_SCALE.max ? Math.round(v) : RM_IMAGE_SCALE.start;
+    }
+    // What 画像の大きさ lets a picture have, in books and manga: 100% is its own size. Up to 100% it is
+    // the largest share of the room, and nothing goes over its own size; past 100% a picture may grow
+    // to that much of its own size, within the whole room
+    function rmImageLimits(pct) {
+      return { share: Math.min(1, pct / 100), grow: Math.max(1, pct / 100) };
     }
     // One row for Reading mode's panel and Settings: 既定 / 指定, and with 指定 its slider under them
     function rmPageImageHtml(p, setJs, rangeEvents, label = 'rm_image_scale') {
       const custom = p.page_image === 'custom';
-      const s = rmPageImageScale(p);
+      const s = rmImageScale(p, 'page_image_scale');
       const btns = [['default', 'rm_image_default'], ['custom', 'rm_image_custom']].map(([v, key]) =>
         `<button type="button" class="seg-btn ${(custom ? 'custom' : 'default') === v ? 'active' : ''}" onclick="${setJs(v)}">${esc(t(key))}</button>`).join('');
       const range = custom ? `<div class="rm-range-row">
-              <input type="range" min="${RM_PAGE_IMAGE.min}" max="${RM_PAGE_IMAGE.max}" step="${RM_PAGE_IMAGE.step}" value="${s}" aria-label="${esc(t(label))}" ${rangeEvents}>
+              <input type="range" min="${RM_IMAGE_SCALE.min}" max="${RM_IMAGE_SCALE.max}" step="${RM_IMAGE_SCALE.step}" value="${s}" aria-label="${esc(t(label))}" ${rangeEvents}>
               <span class="rm-range-val">${s}%</span>
             </div>` : '';
       return `<div class="rm-set-row rm-page-image">
@@ -615,6 +621,10 @@
       try {
         const saved = JSON.parse(store.get(`${RM_PREFS_KEY}_${m}`) || 'null');
         if (saved && typeof saved === 'object') {
+          // As the server does (reader_state.py): 80 from when it was a share of the screen is 100 now
+          if (saved.image_unit !== 'own') {
+            for (const key of ['image_scale', 'page_image_scale']) if (saved[key] === 80) delete saved[key];
+          }
           rmPrefsCache[m] = { ...rmDefaultPrefs(m), ...saved };
           return { ...rmPrefsCache[m], ...fixed };
         }
@@ -633,7 +643,7 @@
       } catch (e) {}
     }
     // Settings that leave the text where it is. On wide screens, text edge zones stop at the text
-    // hitbox edge while manga leaves RM_EDGE_ROOM so changing the % setting never reflows content.
+    // hitbox edge; a manga page takes all the room and they go up to RM_EDGE_ROOM over it, so changing the % setting never reflows content.
     const RM_NO_RELAYOUT_KEYS = new Set(['theme', 'furigana', 'manga_boxes', 'edge_click_width', 'edge_click_nav', 'scroll_turn_page', 'fallback_notice', 'line_pause', 'line_pause_s']);
     const RM_EDGE_ROOM = 0.12;
     let rmDragAnchor = null;

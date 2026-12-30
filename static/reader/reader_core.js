@@ -593,10 +593,12 @@
           else if (toast) rmToast(toast);
           // A card's sentence is lit where it opened, as a jump from the reader's search is
           if (placed && target.text && !target.anchor_v && !rmState.textMissed && media !== 'manga') rmMarkLanded(target.text, target.nth || 0);
+          else if (placed && target.line && media === 'manga') rmMarkMangaLine(target.page, target.line, target.nth || 0);
           // 保存's 移動 to a reading note: what the note holds lit (reader_search.js rmMarkNote)
           else if (placed && target.anchor_v && target.lit === 'note' && media !== 'manga' && typeof rmMarkNote === 'function') rmMarkNote(target);
           // 続きから読む: the saved place lit (reader_search.js rmMarkSavedPlace)
-          else if (resumed && media !== 'manga' && rmState.layout !== 'paginated' && typeof rmMarkSavedPlace === 'function') rmMarkSavedPlace(resumed);
+          else if (resumed && media === 'manga') rmMarkMangaPlace();
+          else if (resumed && rmState.layout !== 'paginated' && typeof rmMarkSavedPlace === 'function') rmMarkSavedPlace(resumed);
         }
         try {
           const base = (history.state && typeof history.state === 'object') ? history.state : {};
@@ -973,7 +975,11 @@
           if (br.width > 0) {
             const gapL = Math.max(0, br.left - rect.left);
             const gapR = Math.max(0, rect.right - br.right);
-            if (!rmPhoneLayout() || Math.min(gapL, gapR) >= 16) {
+            // The zones stop at the page. In a tall window it leaves no room beside it: there they go over its edge
+            if (!rmPhoneLayout()) {
+              left = Math.min(left, Math.max(gapL, rect.width * RM_EDGE_ROOM));
+              right = Math.min(right, Math.max(gapR, rect.width * RM_EDGE_ROOM));
+            } else if (Math.min(gapL, gapR) >= 16) {
               left = Math.min(left, gapL);
               right = Math.min(right, gapR);
             }
